@@ -32,7 +32,7 @@ extension NSWindow {
 }
 
 enum LauncherKey: UInt32, CaseIterable {
-    case search = 1, clipboard, capture, imageTranslation, lockScreen, ocr, document
+    case search = 1, clipboard, capture, imageTranslation, lockScreen, ocr, document, recording
 
     var setting: String {
         switch self {
@@ -43,6 +43,7 @@ enum LauncherKey: UInt32, CaseIterable {
         case .lockScreen: "lock_screen_hotkey"
         case .ocr: "ocr_hotkey"
         case .document: "document_hotkey"
+        case .recording: "recording_hotkey"
         }
     }
 
@@ -55,6 +56,7 @@ enum LauncherKey: UInt32, CaseIterable {
         case .lockScreen: Shortcut(key: kVK_ANSI_L, flags: cmdKey)!
         case .ocr: Shortcut(key: kVK_ANSI_O, flags: controlKey | cmdKey)!
         case .document: Shortcut(key: kVK_ANSI_D, flags: controlKey | cmdKey)!
+        case .recording: Shortcut(key: kVK_ANSI_R, flags: controlKey | cmdKey)!
         }
     }
 
@@ -64,7 +66,7 @@ enum LauncherKey: UInt32, CaseIterable {
         case .imageTranslation: .translation
         case .ocr: .ocr
         case .document: .document
-        case .search, .clipboard, .lockScreen: nil
+        case .search, .clipboard, .lockScreen, .recording: nil
         }
     }
 }
@@ -73,6 +75,7 @@ extension Hit {
     var captureKey: LauncherKey? {
         switch self {
         case .screenshot: .capture
+        case .recording: .recording
         case .imageTranslation: .imageTranslation
         case .ocr: .ocr
         case .document: .document
@@ -139,11 +142,13 @@ struct Shortcut: Equatable, Sendable {
 
     @MainActor var title: String {
         let prefix = Self.modifierKeys.compactMap { Int(modifiers) & $0.1 != 0 ? $0.2 : nil }.joined()
-        let key = Int(keyCode)
-        if let index = Self.functionKeys.firstIndex(of: key) {
-            return prefix.isEmpty ? "F\(index + 1)" : "\(prefix) F\(index + 1)"
-        }
-        return "\(prefix) \(Self.specialKeys[key] ?? printableKey())"
+        let name = Self.keyName(Int(keyCode))
+        return prefix.isEmpty ? name : "\(prefix) \(name)"
+    }
+
+    @MainActor static func keyName(_ key: Int) -> String {
+        if let index = functionKeys.firstIndex(of: key) { return "F\(index + 1)" }
+        return specialKeys[key] ?? printableKey(key)
     }
 
     @MainActor var isSystemShortcut: Bool {
@@ -171,9 +176,10 @@ struct Shortcut: Equatable, Sendable {
     }
 
     // Use the physical keyboard layout even when a Chinese input method is active.
-    @MainActor private func printableKey() -> String {
+    @MainActor private static func printableKey(_ keyCode: Int) -> String {
         let fallback = "Key \(keyCode)"
-        guard let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+        guard let code = UInt16(exactly: keyCode),
+              let source = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
               let ptr = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return fallback }
         defer { withExtendedLifetime(source) {} }
         let data = Unmanaged<CFData>.fromOpaque(ptr).takeUnretainedValue()
@@ -182,7 +188,7 @@ struct Shortcut: Equatable, Sendable {
         var dead: UInt32 = 0
         var length = 0
         var chars = [UniChar](repeating: 0, count: 8)
-        let status = UCKeyTranslate(layout, UInt16(keyCode), UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()),
+        let status = UCKeyTranslate(layout, code, UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()),
                                     OptionBits(kUCKeyTranslateNoDeadKeysMask), &dead, chars.count, &length, &chars)
         guard status == noErr, length > 0 else { return fallback }
         return String(utf16CodeUnits: chars, count: length).uppercased()

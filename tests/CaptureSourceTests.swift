@@ -1,6 +1,15 @@
 import AppKit
 
 @MainActor func testCaptureSource() throws {
+    let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let date = Date()
+    let movie = ScreenRecording.destination(in: directory, at: date)
+    precondition(movie.pathExtension == "mov" && movie.deletingLastPathComponent() == directory)
+    try Data([1]).write(to: movie)
+    precondition(ScreenRecording.destination(in: directory, at: date) != movie)
+
     let display = CGRect(x: -1440, y: -210, width: 1440, height: 900)
     let inside = CGRect(x: -1300, y: -150, width: 900, height: 610)
     let area = CaptureSource.area(of: inside, on: display)
@@ -27,6 +36,14 @@ import AppKit
     precondition(CaptureSource.scrollRegion(selection.offsetBy(dx: 150, dy: 0), in: left!.selection) == nil)
     precondition(CaptureSource.scrollRegion(.zero, in: screenBounds) == nil)
 
+    precondition(ScreenRecording.alignedRegion(screenBounds) == screenBounds)
+    precondition(ScreenRecording.alignedRegion(selection) == CGRect(x: 1231, y: 802, width: 92, height: 86))
+    let corner = CGRect(x: 1768, y: 0, width: 32, height: 32)
+    precondition(ScreenRecording.alignedRegion(corner) == corner)
+    precondition(ScreenRecording.alignedRegion(CGRect(x: 0.5, y: 0, width: 32, height: 64)) == nil)
+    precondition(ScreenRecording.alignedRegion(CGRect(x: 64, y: 0, width: -64, height: 64)) == nil)
+    precondition(ScreenRecording.alignedRegion(.null) == nil)
+
     // A 2× window must crop in its own backing pixels, even on a 1× secondary display.
     let context = CGContext(data: nil, width: 12, height: 8, bitsPerComponent: 8, bytesPerRow: 0,
                             space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
@@ -37,6 +54,17 @@ import AppKit
     let result = CaptureSource.cropped(source, to: CGRect(x: 1, y: 1, width: 2, height: 1),
                                        in: CGSize(width: 6, height: 4))!
     precondition(result.width == 4 && result.height == 2)
+    try ScreenshotController.save(source, in: directory, at: date)
+    try ScreenshotController.save(result, in: directory, at: date)
+    let screenshots = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        .filter { $0.pathExtension == "png" }
+    let widths = try screenshots.map { NSBitmapImageRep(data: try Data(contentsOf: $0))?.pixelsWide }
+    precondition(widths.count == 2 && widths.contains(12) && widths.contains(4))
+    do {
+        try ScreenshotController.save(source, in: movie, at: date)
+        preconditionFailure("Saving under a regular file must fail")
+    } catch is CocoaError {}
+
     context.draw(result, in: CGRect(x: 0, y: 6, width: 4, height: 2))
     precondition(context.data!.load(as: UInt32.self) == UInt32.max)
 

@@ -8,7 +8,7 @@ enum SettingsPage: String, CaseIterable {
     case widgets = "小组件"
     case applications = "应用管理"
     case windows = "窗口管理"
-    case capture = "截图"
+    case capture = "截图与录屏"
     case files = "文件搜索"
     case clipboard = "剪贴板"
     case model = "大模型"
@@ -476,7 +476,7 @@ private struct SettingsView: View {
                     .font(.caption).foregroundStyle(LumenStyle.secondary)
             }
             if switcher.style == .row && !canCapture {
-                Button("窗口预览需要屏幕录制权限，前往截图设置…") { navigation.page = .capture }
+                Button("窗口预览需要屏幕录制权限，前往「截图与录屏」…") { navigation.page = .capture }
                     .buttonStyle(.link)
             }
             if switcher.enabled && !switcher.active {
@@ -513,6 +513,21 @@ private struct SettingsView: View {
             shortcutRow("截图快捷键", launcher.captureShortcut, for: .capture)
                 .frame(minHeight: 64)
             Divider()
+            shortcutRow("录屏快捷键", launcher.recordingShortcut, for: .recording)
+                .frame(minHeight: 64)
+            if launcher.recordingShortcut == nil {
+                Text(launcher.recordingError ?? "录屏快捷键未注册，请选择可用的组合。")
+                    .font(.caption).foregroundStyle(.orange).padding(.bottom, 10)
+            }
+            Divider()
+            HStack {
+                caption("按键显示", "仅控制平时的按键显示，录屏时需在工具条单独开启")
+                Spacer()
+                Toggle("按键显示", isOn: Binding(get: { launcher.keyDisplay.enabled }, set: { enabled in
+                    update { try launcher.keyDisplay.setEnabled(enabled) }
+                })).labelsHidden().toggleStyle(.switch).tint(LumenStyle.primary).accessibilityLabel("按键显示")
+            }.frame(minHeight: 64)
+            Divider()
             shortcutRow("OCR 快捷键", launcher.ocrShortcut, for: .ocr)
                 .frame(minHeight: 64)
             if launcher.ocrShortcut == nil {
@@ -530,7 +545,7 @@ private struct SettingsView: View {
             imageTranslationShortcut
             Divider()
             HStack {
-                caption("屏幕录制权限", "用于截图、OCR、文档矫正、画框翻译和窗口预览")
+                caption("屏幕录制权限", "用于截图、录屏、OCR、文档矫正、画框翻译和窗口预览")
                 Spacer()
                 Label(canCapture ? "已授权" : "未授权", systemImage: canCapture ? "checkmark.circle.fill" : "info.circle")
                     .font(.system(size: 12)).foregroundStyle(canCapture ? Color.green : .orange)
@@ -551,7 +566,9 @@ private struct SettingsView: View {
         } else if launcher.captureShortcut == nil {
             Text("截图快捷键未注册，请选择可用的组合。").foregroundStyle(.orange)
         }
-        Text(canCapture ? "拖动框选区域，或单击窗口。选区确定后即可标注。" : "首次截图时，请按系统提示允许 Lumen 录制屏幕。授权后可能需要重新打开 Lumen。")
+        Text(canCapture ? "拖动框选区域，或单击窗口。选区确定后即可标注。" : "首次截图或录屏时，请按系统提示允许 Lumen 录制屏幕。授权后可能需要重新打开 Lumen。")
+            .font(.system(size: 13)).foregroundStyle(LumenStyle.secondary).fixedSize(horizontal: false, vertical: true)
+        Text("录屏时点按窗口选择应用、拖动框选区域，或按 F 选择全屏。工具条可分别开关系统声音、麦克风和按键显示。回车开始，再按录屏快捷键停止。截图和录屏保存到「下载」文件夹。")
             .font(.system(size: 13)).foregroundStyle(LumenStyle.secondary).fixedSize(horizontal: false, vertical: true)
         Text("OCR 会把截图钉在选区原位，在本机识别文字。可直接在截图上选取并复制文字。")
             .font(.system(size: 13)).foregroundStyle(LumenStyle.secondary).fixedSize(horizontal: false, vertical: true)

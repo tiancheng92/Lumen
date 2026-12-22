@@ -80,6 +80,8 @@ private extension Hit {
         if let tool = developerTool { return (tool.icon, tool.help, "打开工具") }
         switch self {
         case .screenshot: return ("viewfinder", "截取区域、窗口或整个屏幕", "开始截图")
+        case .recording: return ("record.circle", "录制应用、区域或全屏，可分别开启系统声音和麦克风", "录屏")
+        case .keyDisplay: return ("keyboard", "在桌面显示按键，录屏时由工具条单独控制", "切换按键显示")
         case .ocr: return ("text.viewfinder", "框选后原位钉住截图，直接选取和复制图中文字", "框选识字")
         case .document: return ("doc.viewfinder", "框选屏幕中的文档，调整四角并校正透视", "框选文档")
         case .lockScreen: return ("lock.fill", "立即锁定这台 Mac，保持应用运行", "锁定屏幕")
@@ -285,6 +287,7 @@ struct PanelView: View {
     }
 
     private func commandKeys(_ hit: Hit) -> String? {
+        if hit == .keyDisplay { return launcher.keyDisplay.enabled ? "已开启" : "已关闭" }
         guard launcher.scope == .commands else { return nil }
         if let key = hit.captureKey { return launcher.binding(for: key)?.title ?? "" }
         if hit == .lockScreen { return launcher.lockScreenShortcut?.title ?? "" }
@@ -442,7 +445,11 @@ struct PanelView: View {
                 HStack(spacing: 8) {
                     Button { launcher.open() } label: {
                         HStack(spacing: 7) {
-                            Text(hit.commandDetails?.action ?? "打开" + hit.kind.title)
+                            if hit == .keyDisplay {
+                                Text(launcher.keyDisplay.enabled ? "关闭按键显示" : "开启按键显示")
+                            } else {
+                                Text(hit == .recording ? launcher.recordingAction : hit.commandDetails?.action ?? "打开" + hit.kind.title)
+                            }
                             Text("↵").lumenKey()
                         }
                     }

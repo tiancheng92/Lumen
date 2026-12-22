@@ -6,13 +6,29 @@ struct CaptureSource {
     let screen: NSScreen
     let image: CGImage
     let windows: [CGRect]
+    private let display: SCDisplay?
     private let targets: [(window: SCWindow, crop: CGRect)]
 
-    init(screen: NSScreen, image: CGImage, windows: [CGRect], targets: [(SCWindow, CGRect)] = []) {
+    init(screen: NSScreen, image: CGImage, windows: [CGRect], targets: [(SCWindow, CGRect)] = [], display: SCDisplay? = nil) {
         self.screen = screen
         self.image = image
         self.windows = windows
         self.targets = targets
+        self.display = display
+    }
+
+    static func requestAccess() -> Bool {
+        if CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() { return true }
+        let alert = NSAlert()
+        alert.messageText = "需要屏幕录制权限"
+        alert.informativeText = "请在系统设置中允许 Lumen 录制屏幕，才能截图或录屏。若系统提示重新打开，请重新启动 Lumen 后再试。"
+        alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "取消")
+        if alert.runModal() == .alertFirstButtonReturn,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+        return false
     }
 
     private static func shareableContent() async throws -> SCShareableContent {
@@ -50,7 +66,7 @@ struct CaptureSource {
                         area(of: window.frame, on: display.frame).map { ($0.selection, (window, $0.crop)) }
                     }
                     return (i, CaptureSource(screen: screen, image: image, windows: matches.map(\.0),
-                                             targets: matches.map(\.1)))
+                                             targets: matches.map(\.1), display: display))
                 }
             }
             var sources: [Int: CaptureSource] = [:]
@@ -97,6 +113,23 @@ struct CaptureSource {
         let selection = CGRect(x: visible.minX - display.minX, y: display.maxY - visible.maxY,
                                width: visible.width, height: visible.height)
         return (selection, visible.offsetBy(dx: -window.minX, dy: -window.minY))
+    }
+
+    func application(at index: Int) -> SCRunningApplication? {
+        targets.indices.contains(index) ? targets[index].window.owningApplication : nil
+    }
+
+    func recordingFilter(application pid: pid_t?) throws -> SCContentFilter {
+        guard let display, CGDisplayIsActive(display.displayID) != 0,
+              CGDisplayBounds(display.displayID) == display.frame else {
+            throw LumenError("显示器已切换，请重新录屏。")
+        }
+        guard let pid else { return SCContentFilter(display: display, excludingWindows: []) }
+        guard let app = targets.lazy.compactMap({ $0.window.owningApplication }).first(where: { $0.processID == pid }),
+              NSRunningApplication(processIdentifier: pid)?.isTerminated == false else {
+            throw LumenError("所选应用已退出，请重新选择。")
+        }
+        return SCContentFilter(display: display, including: [app], exceptingWindows: [])
     }
 
     func windowImage(at index: Int) async throws -> CGImage {

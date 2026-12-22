@@ -44,4 +44,4 @@ sign_helper Lumen1Password local.lumen.launcher.1password
 sign_helper LumenOCR local.lumen.launcher.ocr
 codesign --force --sign "$hash" --options runtime --entitlements macos/Lumen.entitlements --timestamp=none "$target"
 codesign --verify --deep --strict --verbose=2 \
-    -R='entitlement ["com.apple.security.personal-information.calendars"] exists and entitlement ["com.apple.security.automation.apple-events"] exists' "$target"
+    -R='entitlement ["com.apple.security.personal-information.calendars"] exists and entitlement ["com.apple.security.automation.apple-events"] exists and entitlement ["com.apple.security.device.audio-input"] exists' "$target"

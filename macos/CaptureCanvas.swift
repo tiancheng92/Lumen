@@ -1,4 +1,5 @@
 import AppKit
+import ScreenCaptureKit
 
 enum CaptureHandle: CaseIterable {
     case nw, ne, sw, se, left, right, top, bottom
@@ -49,7 +50,18 @@ enum CaptureHandle: CaseIterable {
 
 final class CaptureCanvas: NSView, NSTextFieldDelegate {
     private let source: CaptureSource
-    private let mode: CaptureMode
+    let mode: CaptureMode
+    private var recordingApp: SCRunningApplication?
+    private(set) var selectingRegion = false
+    var recordingAudio: RecordingAudio { session.recordingAudio }
+    var recordingKeys: Bool { session.recordingKeys }
+    private var hasToolbar: Bool { mode == .screenshot || mode == .recording }
+    private var canPickWindow: Bool { hasToolbar && !selectingRegion }
+    var recordingTarget: ScreenRecording.Target? {
+        guard mode == .recording, let selection else { return nil }
+        if let recordingApp { return .application(recordingApp.processID) }
+        return selection == bounds ? .display : .region(selection)
+    }
     private let session = ScreenshotController.shared
     private var image: CGImage
     private var extent: CGRect
@@ -102,6 +114,10 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
             setAccessibilityLabel("OCR 文字识别，拖动框选，松开后将图片固定在原处，可选取图中文字，Esc 取消")
         case .document:
             setAccessibilityLabel("文档矫正，框选文档并留出四角，松开后预览，Esc 取消")
+        case .recording:
+            setAccessibilityLabel("录屏，点按窗口选择应用，拖动框选区域，F 全屏，回车开始，Esc 取消")
+            addSubview(toolbar)
+            toolbar.place(by: bounds)
         case .screenshot:
             setAccessibilityLabel("截图，拖动框选，点按窗口，右键取色，F 全屏，Esc 取消")
             toolbar.isHidden = true
@@ -151,19 +167,20 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
 
     func updateHover() {
         let p = localMouse
-        if mode == .screenshot && session.editor == nil && bounds.contains(p) {
+        if canPickWindow && session.editor == nil && bounds.contains(p) {
             hover = source.windows.firstIndex { $0.contains(p) }
             showLoupe(at: p, magnified: true)
         } else {
             hover = nil
             loupe.isHidden = true
         }
+        if mode == .recording { refresh() }
         needsDisplay = true
     }
 
     private func pixel(at point: CGPoint) -> CapturePixel? {
         guard loading == nil, input == nil,
-              mode != .screenshot || toolbar.isHidden || !toolbar.frame.contains(point) else { return nil }
+              !hasToolbar || toolbar.isHidden || !toolbar.frame.contains(point) else { return nil }
         if isLongImage && !viewport.contains(point) { return nil }
         if let pixel = CapturePixel(image: image, at: point, in: extent) { return pixel }
         // A single-window capture leaves the rest of the frozen desktop visible.
@@ -182,6 +199,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
     }
 
     private func snap(_ point: CGPoint) -> CGPoint {
+        let scale = mode == .recording ? 1 : self.scale
         let x = (point.x * scale).rounded() / scale, y = (point.y * scale).rounded() / scale
         return CGPoint(x: max(extent.minX, min(extent.maxX, x)), y: max(extent.minY, min(extent.maxY, y)))
     }
@@ -189,6 +207,11 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
     private func refresh(reset: Bool = false) {
         needsDisplay = true
         loupe.isHidden = true
+        if mode == .recording {
+            toolbar.isHidden = drag != nil || (session.editor != nil && session.editor !== self)
+            if !toolbar.isHidden { toolbar.place(by: selection ?? bounds, reset: reset) }
+            return
+        }
         guard mode == .screenshot else { return }
         toolbar.isHidden = selection == nil || drag != nil || loading != nil
         if let selection, !toolbar.isHidden { toolbar.place(by: selection, reset: reset) }
@@ -227,6 +250,40 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         refresh(reset: true)
     }
 
+    func showRecordingApps(from sender: NSButton) {
+        let menu = NSMenu()
+        var seen = Set<pid_t>()
+        for i in source.windows.indices {
+            guard let app = source.application(at: i), seen.insert(app.processID).inserted else { continue }
+            let item = menu.addItem(withTitle: app.applicationName, action: #selector(chooseRecordingApp), keyEquivalent: "")
+            item.target = self
+            item.tag = i
+            if app.processID == recordingApp?.processID { item.state = .on }
+        }
+        guard !menu.items.isEmpty else { notice("此屏幕上没有可录制的应用窗口"); return }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 6), in: sender)
+    }
+
+    @objc private func chooseRecordingApp(_ item: NSMenuItem) { selectApp(at: item.tag) }
+
+    private func selectApp(at index: Int) {
+        guard let app = source.application(at: index) else { notice("无法识别此窗口所属的应用"); return }
+        message = nil
+        selectingRegion = false
+        recordingApp = app
+        choose(source.windows[index])
+    }
+
+    private func confirmRecording() {
+        guard session.editor === self, let target = recordingTarget, drag == nil else { return }
+        if case .region(let rect) = target, ScreenRecording.alignedRegion(rect) == nil {
+            notice("录屏区域太小，请将宽高都调到至少 \(Int(ScreenRecording.minimumSide)) 点")
+            return
+        }
+        session.cancel()
+        session.startRecording(source, target, recordingAudio, recordingKeys)
+    }
+
     private func captureWindow(_ i: Int) {
         let rect = source.windows[i]
         session.select(self)
@@ -258,6 +315,8 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         finishText(discard: true)
         message = nil
         selection = nil
+        recordingApp = nil
+        selectingRegion = false
         tool = .select
         drag = nil
         if isLongImage {
@@ -278,12 +337,12 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         let p = convert(event.locationInWindow, from: nil)
         if session.editor == nil {
             if window?.isKeyWindow == false { window?.makeKey() }
-            let i = mode == .screenshot ? source.windows.firstIndex { $0.contains(p) } : nil
+            let i = canPickWindow ? source.windows.firstIndex { $0.contains(p) } : nil
             if hover != i { hover = i; needsDisplay = true }
             NSCursor.crosshair.set()
         }
         showLoupe(at: p, magnified: session.editor == nil)
-        if mode == .screenshot, let selection, !toolbar.frame.contains(p) {
+        if hasToolbar, recordingApp == nil, let selection, !toolbar.frame.contains(p) {
             // At the screen edge a preview can overlap the crop. Let the pointer reach the image underneath.
             let reveal = input == nil && noteFrame?.intersection(selection).contains(p) == true
             if reveal != revealUnderNotes { revealUnderNotes = reveal; needsDisplay = true }
@@ -312,6 +371,10 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         window?.makeFirstResponder(self)
         let p = convert(event.locationInWindow, from: nil)
         if isLongImage && !viewport.insetBy(dx: -6, dy: -6).contains(p) { return }
+        if mode == .recording, let selection {
+            if event.clickCount == 2, selection.contains(p) { confirmRecording(); return }
+            if recordingApp != nil || !selection.insetBy(dx: -6, dy: -6).contains(p) { resetSelection() }
+        }
         anchor = snap(p)
         if let selection {
             if let handle = CaptureHandle.hit(p, in: selection) {
@@ -334,7 +397,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
                 return
             }
         } else {
-            hover = mode == .screenshot ? source.windows.firstIndex { $0.contains(p) } : nil
+            hover = canPickWindow ? source.windows.firstIndex { $0.contains(p) } : nil
             drag = .create
         }
         refresh()
@@ -381,7 +444,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
             loupe.isHidden = true
             session.editDocument(document, on: self)
         case .create:
-            if mode != .screenshot {
+            if !hasToolbar {
                 // Recognition and translation require an explicit region, never a window or screen fallback.
                 guard let selection, selection.width >= 4, selection.height >= 4 else {
                     resetSelection()
@@ -395,6 +458,10 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
             if let selection {
                 if selection.width * scale < 1 || selection.height * scale < 1 { resetSelection(); return }
                 choose(selection)
+            } else if mode == .recording {
+                refresh()
+                if let hover { selectApp(at: hover) }
+                else { notice("请拖动框选录屏区域，或按 F 选择全屏") }
             } else if let hover { captureWindow(hover) }
             else { choose(bounds) }
         case .mark: marks.end(); refresh()
@@ -444,8 +511,31 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
     func perform(_ item: CaptureToolbar.Item) {
         finishText()
         message = nil
+        if mode == .recording {
+            switch item {
+            case .region:
+                resetSelection()
+                selectingRegion = true
+                hover = nil
+                refresh(reset: true)
+                notice("拖动框选录屏区域    ·    ↵ 开始录制")
+            case .display:
+                recordingApp = nil
+                selectingRegion = false
+                choose(bounds)
+            case .systemAudio, .microphone, .showKeys:
+                do { try session.toggleRecordingOption(item) }
+                catch { notice("录屏设置未更改，请重试") }
+                refresh()
+            case .record: confirmRecording()
+            case .cancel: session.cancel()
+            default: break
+            }
+            return
+        }
         do {
             switch item {
+            case .application, .region, .display, .systemAudio, .microphone, .showKeys, .record: return
             case .tool(let value):
                 marks.deselect()
                 tool = value
@@ -602,6 +692,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         let key = event.charactersIgnoringModifiers?.lowercased()
         if mode != .screenshot {
             if key == "w" { session.cancel() }
+            if mode == .recording, key == "a", drag == nil { perform(.display) }
             return true
         }
         if input != nil {
@@ -622,15 +713,23 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
 
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { session.cancel(); return }
-        guard mode == .screenshot, loading == nil, drag == nil else { return }
+        guard hasToolbar, loading == nil, drag == nil else { return }
         let key = event.charactersIgnoringModifiers?.lowercased()
+        if mode == .recording {
+            if key == "f" { perform(.display); return }
+            if event.keyCode == 36 || event.keyCode == 76 {
+                if !event.isARepeat { confirmRecording() }
+                return
+            }
+            guard recordingApp == nil, (123...126).contains(event.keyCode) else { return }
+        }
         if session.editor == nil {
             if key == "f" { choose(bounds) }
             if event.keyCode == 36 || event.keyCode == 76 { choose(bounds); output(.copy) }
             return
         }
         guard let selection else { session.editor?.window?.makeKey(); return }
-        let step = (event.modifierFlags.contains(.shift) ? 10 : CGFloat(1)) / scale
+        let step = (event.modifierFlags.contains(.shift) ? 10 : CGFloat(1)) / (mode == .recording ? 1 : scale)
         switch event.keyCode {
         case 36, 76: perform(.copy)
         case 49: space = true
@@ -683,7 +782,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
             context.setStrokeColor(LumenStyle.blue.cgColor)
             context.setLineWidth(1.5)
             context.stroke(r.insetBy(dx: 0.75, dy: 0.75))
-            if selection != nil && drag == nil {
+            if selection != nil && drag == nil && recordingApp == nil {
                 for handle in CaptureHandle.allCases {
                     let p = handle.point(in: r)
                     let dot = CGRect(x: p.x - 3.5, y: p.y - 3.5, width: 7, height: 7)
@@ -695,7 +794,11 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
             let width = Int(((r.maxX - extent.minX) * scale).rounded() - ((r.minX - extent.minX) * scale).rounded())
             let height = Int(((extent.maxY - r.minY) * scale).rounded() - ((extent.maxY - r.maxY) * scale).rounded())
             let y = r.maxY + 34 > usable.maxY ? r.maxY - 32 : r.maxY + 7
-            if !isLongImage { badge("\(width) × \(height) px", at: CGPoint(x: r.minX, y: y)) }
+            if !isLongImage {
+                let app = mode == .recording ? recordingApp ?? hover.flatMap(source.application(at:)) : nil
+                badge(app.map { "应用 · \($0.applicationName)" } ?? "\(width) × \(height) px",
+                      at: CGPoint(x: r.minX, y: y))
+            }
         }
         context.restoreGState()
         if let notes, let frame = noteFrame, drag == nil, !revealUnderNotes {
@@ -719,12 +822,23 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
                 NSColor.white.withAlphaComponent(0.6).setFill()
                 NSBezierPath(roundedRect: bar, xRadius: 2, yRadius: 2).fill()
             }
+        } else if mode == .recording {
+            let hint: String
+            switch recordingTarget {
+            case .application: hint = "仅录制 \(recordingApp?.applicationName ?? "所选应用") 在此屏幕上的窗口    ·    ↵ 开始    ·    右键重选"
+            case .display: hint = "录制整个屏幕    ·    ↵ 开始    ·    右键重选    ·    Esc 取消"
+            case .region: hint = "拖动选区移动，拖动边框调整大小    ·    ↵ 开始    ·    右键重选"
+            case nil: hint = "录屏    ·    点按窗口选应用    ·    拖动框选区域    ·    F 全屏    ·    Esc 取消"
+            }
+            if drag == nil, session.editor == nil || session.editor === self {
+                badge(message ?? hint, at: CGPoint(x: usable.midX, y: usable.maxY - 64), centered: true)
+            }
         } else if mode != .screenshot && session.editor == nil {
             let hint = switch mode {
             case .document: "文档矫正    ·    拖动框选整页，四角留出少许边距    ·    Esc 取消"
             case .ocr: "OCR 文字识别    ·    拖动框选    ·    松开后原位贴图，可选取文字    ·    Esc 取消"
             case .translation: "画框翻译    ·    拖动选择文字    ·    松开翻译并置顶    ·    Esc 取消"
-            case .screenshot: ""
+            case .screenshot, .recording: ""
             }
             badge(message ?? hint, at: CGPoint(x: usable.midX, y: usable.maxY - 64), centered: true)
         } else if let text = message ?? (session.editor == nil ? "拖动框选    ·    点按窗口    ·    右键取色    ·    F 全屏    ·    Esc 取消" : nil) {
@@ -739,7 +853,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         let w = ceil(size.width) + (centered ? 30 : 18), h: CGFloat = centered ? 34 : 24
         let x = min(max(usable.minX + 6, p.x - (centered ? w / 2 : 0)), usable.maxX - w - 6)
         var rect = CGRect(x: x, y: min(max(usable.minY + 6, p.y), usable.maxY - h - 6), width: w, height: h)
-        if !centered, mode == .screenshot, !toolbar.isHidden, toolbar.frame.intersects(rect), let selection {
+        if !centered, hasToolbar, !toolbar.isHidden, toolbar.frame.intersects(rect), let selection {
             rect.origin.y = max(usable.minY + 4, selection.maxY - h - 8)
         }
         NSColor(white: 0.08, alpha: 0.92).setFill()

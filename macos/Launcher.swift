@@ -9,6 +9,7 @@ final class Launcher {
     let appShortcuts: AppShortcuts
     private(set) var appSearchOptions: [String: AppSearchOptions]
     let appSwitcher: AppSwitcher
+    let keyDisplay: KeyDisplay
     let calculator: Calculator
     let passwordList = PasswordListCache()
     private(set) var passwordAccounts: [String]
@@ -35,6 +36,12 @@ final class Launcher {
     weak var field: NSTextField?
     var showClipboard: () -> Void = {}
     var takeScreenshot: (CaptureMode) -> Void = { _ in }
+    var toggleRecording: () -> Void = {}
+    var recording: ScreenRecording?
+    var recordingAction: String {
+        guard let recording else { return "开始录屏" }
+        return recording.isStopping ? "正在保存…" : "停止录屏"
+    }
     var lockScreen: () -> Void = {}
     var showSettings: () -> Void = {}
     var showWindowSettings: () -> Void = {}
@@ -44,6 +51,8 @@ final class Launcher {
     var shortcut: Shortcut?
     var captureShortcut: Shortcut?
     var captureError: String?
+    var recordingShortcut: Shortcut?
+    var recordingError: String?
     var imageTranslationShortcut: Shortcut?
     var imageTranslationError: String?
     var ocrShortcut: Shortcut?
@@ -74,6 +83,7 @@ final class Launcher {
         appShortcuts = try AppShortcuts(store: store)
         appSearchOptions = try store.appSearchOptions()
         appSwitcher = try AppSwitcher(store: store)
+        keyDisplay = try KeyDisplay(store: store)
         let accounts = try store.get("onepassword_accounts")
         passwordAccounts = (try? Self.parsePasswordAccounts(accounts)) ?? []
         let delay = Int(try store.get("pop_to_root_seconds")) ?? 0
@@ -175,6 +185,7 @@ final class Launcher {
         case .search: shortcut
         case .clipboard: clipboard.shortcut
         case .capture: captureShortcut
+        case .recording: recordingShortcut
         case .imageTranslation: imageTranslationShortcut
         case .ocr: ocrShortcut
         case .document: documentShortcut
@@ -187,9 +198,11 @@ final class Launcher {
     }
 
     func handleScreenShortcut(_ key: Shortcut, repeating: Bool) -> Bool {
-        guard let action = boundAction(for: key), action == .lockScreen || action.captureMode != nil else { return false }
+        guard let action = boundAction(for: key),
+              action == .lockScreen || action == .recording || action.captureMode != nil else { return false }
         guard !repeating, !ShortcutRecorder.reportConflictIfRecording() else { return true }
         if let mode = action.captureMode { takeScreenshot(mode) }
+        else if action == .recording { toggleRecording() }
         else { lockScreen() }
         return true
     }
@@ -476,6 +489,12 @@ final class Launcher {
                     } else if scope == .all, Search.documentAliases.contains(term) {
                         if rows.count == limit { rows.removeLast() }
                         rows.insert(.document, at: 0)
+                    } else if scope == .all, Search.recordingAliases.contains(term) {
+                        if rows.count == limit { rows.removeLast() }
+                        rows.insert(.recording, at: 0)
+                    } else if scope == .all, Search.keyDisplayAliases.contains(where: { $0.hasPrefix(term) }) {
+                        if rows.count == limit { rows.removeLast() }
+                        rows.insert(.keyDisplay, at: Search.keyDisplayAliases.contains(term) ? 0 : rows.endIndex)
                     } else if scope == .all, Search.captureAliases.contains(where: { $0.hasPrefix(term) }) {
                         if rows.count == limit { rows.removeLast() }
                         rows.insert(.screenshot, at: Search.captureAliases.contains(term) ? 0 : rows.endIndex)
@@ -680,6 +699,16 @@ final class Launcher {
             else if hit == .google { beginInline(hit, command: text) }
             else if hit == .switchApps { appSwitcher.show() }
             else if hit == .lockScreen { lockScreen() }
+            else if hit == .recording {
+                panel?.dismiss(restoreFocus: true, immediately: true)
+                toggleRecording()
+            }
+            else if hit == .keyDisplay {
+                do {
+                    try keyDisplay.setEnabled(!keyDisplay.enabled)
+                    hide(restoreFocus: true)
+                } catch { message = error.localizedDescription }
+            }
             else if let mode = hit.captureKey?.captureMode {
                 panel?.dismiss(restoreFocus: true, immediately: true)
                 takeScreenshot(mode)

@@ -3,6 +3,17 @@ import AppKit
 @MainActor func testCaptureEditor() throws {
     let bounds = CGRect(x: 0, y: 0, width: 900, height: 600)
     let r = CGRect(x: 100, y: 80, width: 480, height: 360)
+    for area in [r, bounds, bounds.offsetBy(dx: -1600, dy: 450), CGRect(x: 30, y: -80, width: 32, height: 32)] {
+        let hud = KeycapPanel.placement(CGSize(width: 315, height: 48), in: area)
+        precondition(!hud.isEmpty && area.contains(hud))
+        precondition(area.maxX - hud.maxX == hud.minY - area.minY && hud.midY < area.midY)
+    }
+    let hud = KeycapPanel.placement(CGSize(width: 180, height: 48), in: bounds)
+    let below = KeycapPanel.preview(hud, in: bounds, avoiding: r)!
+    precondition(below.maxY < r.minY && below.maxX == r.maxX)
+    precondition(KeycapPanel.preview(hud, in: bounds, avoiding: bounds) == nil)
+    let bottom = CGRect(x: 0, y: 0, width: 900, height: 360)
+    precondition(KeycapPanel.preview(hud, in: bounds, avoiding: bottom)!.minY > bottom.maxY)
     for handle in CaptureHandle.allCases {
         precondition(CaptureHandle.hit(handle.point(in: r), in: r) == handle)
         for delta in [-1200.0, 1200.0] {
@@ -52,15 +63,103 @@ import AppKit
         precondition(menu.items.compactMap { $0.representedObject as? String } == [
             "rgb(255, 0, 0)", "hsl(0, 100%, 50%)"
         ])
-        func drag(_ start: CGPoint, _ end: CGPoint) {
+        func drag(_ start: CGPoint, _ end: CGPoint, on canvas: CaptureCanvas? = nil) {
+            let target = canvas ?? view
             func event(_ type: NSEvent.EventType, _ p: CGPoint) -> NSEvent {
                 NSEvent.mouseEvent(with: type, location: p, modifierFlags: [], timestamp: 0, windowNumber: 0,
                                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
             }
-            view.mouseDown(with: event(.leftMouseDown, start))
-            view.mouseDragged(with: event(.leftMouseDragged, end))
-            view.mouseUp(with: event(.leftMouseUp, end))
+            target.mouseDown(with: event(.leftMouseDown, start))
+            target.mouseDragged(with: event(.leftMouseDragged, end))
+            target.mouseUp(with: event(.leftMouseUp, end))
         }
+        let session = ScreenshotController.shared
+        let oldStore = session.store
+        let directory = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+        let store = try Store(directory: directory)
+        session.store = store
+        defer {
+            session.store = oldStore
+            session.loadRecordingOptions()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        session.loadRecordingOptions()
+        let recording = CaptureCanvas(source: capture, mode: .recording)
+        let controls = recording.subviews.first { $0 is CaptureToolbar }!
+        let actions = controls.subviews.flatMap(\.subviews).compactMap { $0 as? CaptureButton }
+        let start = actions.first { $0.primary }!
+        precondition(actions.count == 8 && !start.isEnabled && recording.recordingTarget == nil)
+        let systemAudio = actions.first { $0.title == "系统声音" }!
+        let microphone = actions.first { $0.title == "麦克风" }!
+        let keys = actions.first { $0.title == "按键" }!
+        let keyDefault = try store.get("recording_show_keys")
+        precondition(keyDefault == "0" && !recording.recordingKeys && !keys.selected && keys.image != nil)
+        try store.set("desktop_show_keys", "1")
+        let display = try KeyDisplay(store: store)
+        let overlay = try display.beginRecording(on: screen, target: .display, showKeys: false)
+        precondition(display.enabled && overlay == nil)
+        try display.setEnabled(false)
+        display.endRecording()
+        precondition(!display.enabled)
+        precondition(keys.toolTip == "按键已关闭")
+        precondition(recording.recordingAudio == RecordingAudio() && !systemAudio.selected && !microphone.selected)
+        let second = CaptureCanvas(source: capture, mode: .recording)
+        second.setFrameSize(CGSize(width: 480, height: 320))
+        let compact = CaptureToolbar(canvas: second)
+        compact.place(by: second.bounds)
+        precondition(second.bounds.contains(compact.frame))
+        let compactKeys = compact.subviews.flatMap(\.subviews).compactMap { $0 as? CaptureButton }.first { $0.title == "按键" }!
+        precondition(compactKeys.imagePosition == .imageOnly && !compactKeys.selected)
+        keys.performClick(nil)
+        compact.place(by: second.bounds)
+        precondition(keys.selected && keys.toolTip == "按键已开启" && second.recordingKeys && compactKeys.selected)
+        precondition(!systemAudio.selected && !microphone.selected)
+        systemAudio.performClick(nil)
+        precondition(systemAudio.selected && !microphone.selected && second.recordingAudio.system)
+        microphone.performClick(nil)
+        precondition(systemAudio.selected && microphone.selected && second.recordingAudio.microphone)
+        systemAudio.performClick(nil)
+        session.loadRecordingOptions()
+        precondition(recording.recordingAudio == RecordingAudio(microphone: true) && recording.recordingKeys)
+        precondition(!systemAudio.selected && microphone.selected && !start.isEnabled)
+        var recorded: [ScreenRecording.Target] = []
+        var audio: [RecordingAudio] = []
+        var showKeys: [Bool] = []
+        session.startRecording = { recorded.append($1); audio.append($2); showKeys.append($3) }
+        defer { session.startRecording = { _, _, _, _ in } }
+        drag(.zero, .zero, on: recording)
+        precondition(!controls.isHidden && recording.recordingTarget == nil)
+        recording.perform(.record)
+        drag(CGPoint(x: 60, y: 50), CGPoint(x: 70, y: 60), on: recording)
+        recording.perform(.record)
+        precondition(recorded.isEmpty)
+        recording.perform(.region)
+        precondition(!start.isEnabled && recording.selectingRegion)
+        drag(CGPoint(x: 220, y: 220), CGPoint(x: 20, y: 20), on: recording)
+        drag(CGPoint(x: 220, y: 20), CGPoint(x: 250, y: 10), on: recording)
+        let region = ScreenRecording.Target.region(CGRect(x: 20, y: 10, width: 230, height: 210))
+        precondition(start.isEnabled && recording.recordingTarget == region && recorded.isEmpty)
+        recording.perform(.record)
+        precondition(recorded == [region] && session.editor == nil)
+        precondition(audio == [RecordingAudio(microphone: true)] && showKeys == [true])
+        recording.perform(.display)
+        precondition(recording.recordingTarget == .display)
+        recording.perform(.cancel)
+        precondition(recorded == [region] && session.editor == nil)
+        recording.perform(.display)
+        keys.performClick(nil)
+        microphone.performClick(nil)
+        systemAudio.performClick(nil)
+        recording.perform(.record)
+        precondition(recorded == [region, .display] && session.editor == nil)
+        precondition(audio.last == RecordingAudio(system: true) && showKeys == [true, false])
+        let disabled = try store.get("recording_show_keys")
+        precondition(disabled == "0")
+        try store.set("recording_system_audio", "invalid")
+        try store.set("recording_show_keys", "invalid")
+        session.loadRecordingOptions()
+        precondition(session.recordingAudio == RecordingAudio() && !session.recordingKeys)
+
         drag(CGPoint(x: 220, y: 220), CGPoint(x: 20, y: 20))
         precondition(view.selection == CGRect(x: 20, y: 20, width: 200, height: 200))
         let selectedMenu = view.colorMenu(at: colorPoint)

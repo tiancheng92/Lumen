@@ -1,13 +1,22 @@
 import AppKit
 import UniformTypeIdentifiers
 
-enum CaptureMode { case screenshot, translation, ocr, document }
+enum CaptureMode { case screenshot, recording, translation, ocr, document }
+
+struct RecordingAudio: Sendable, Equatable {
+    var system = false
+    var microphone = false
+}
 
 @MainActor
 final class ScreenshotController: NSObject {
     static let shared = ScreenshotController()
     weak var store: Store?
     var translationSettings: () -> Void = {}
+    var startRecording: (CaptureSource, ScreenRecording.Target, RecordingAudio, Bool) -> Void = { _, _, _, _ in }
+    private(set) var recordingAudio = RecordingAudio()
+    private(set) var recordingKeys = false
+    private(set) var mode: CaptureMode?
     private var loading: Task<Void, Never>?
     private var panels = [CapturePanel]()
     private var scroll: CaptureScroll?
@@ -15,22 +24,13 @@ final class ScreenshotController: NSObject {
     private var previous: NSRunningApplication?
     private(set) weak var previousWindow: NSWindow?
     weak var editor: CaptureCanvas?
-    var isActive: Bool { loading != nil || !panels.isEmpty }
+    var isActive: Bool { mode != nil }
 
     func start(_ mode: CaptureMode = .screenshot) {
         guard !isActive else { cancel(); return }
-        guard CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() else {
-            let alert = NSAlert()
-            alert.messageText = "需要屏幕录制权限"
-            alert.informativeText = "请在系统设置中允许 Lumen 录制屏幕。截图只在你发起时读取画面。若系统提示重新打开，请重新启动 Lumen 后再截图。"
-            alert.addButton(withTitle: "打开系统设置")
-            alert.addButton(withTitle: "取消")
-            if alert.runModal() == .alertFirstButtonReturn,
-               let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                NSWorkspace.shared.open(url)
-            }
-            return
-        }
+        guard CaptureSource.requestAccess() else { return }
+        if mode == .recording { loadRecordingOptions() }
+        self.mode = mode
         loading = Task {
             defer { if !Task.isCancelled { loading = nil } }
             do {
@@ -48,9 +48,32 @@ final class ScreenshotController: NSObject {
                     name: NSWorkspace.screensDidSleepNotification, object: nil)
                 present()
             } catch {
-                if !Task.isCancelled { NSAlert(error: error).runModal() }
+                guard !Task.isCancelled else { return }
+                self.mode = nil
+                NSAlert(error: error).runModal()
             }
         }
+    }
+
+    func loadRecordingOptions() {
+        recordingAudio = RecordingAudio(system: (try? store?.get("recording_system_audio")) == "1",
+                                        microphone: (try? store?.get("recording_microphone")) == "1")
+        recordingKeys = (try? store?.get("recording_show_keys")) == "1"
+    }
+
+    func toggleRecordingOption(_ item: CaptureToolbar.Item) throws {
+        guard let store else { throw LumenError("录屏设置不可用。") }
+        func toggle(_ value: inout Bool, _ key: String) throws {
+            try store.set(key, value ? "0" : "1")
+            value.toggle()
+        }
+        switch item {
+        case .systemAudio: try toggle(&recordingAudio.system, "recording_system_audio")
+        case .microphone: try toggle(&recordingAudio.microphone, "recording_microphone")
+        case .showKeys: try toggle(&recordingKeys, "recording_show_keys")
+        default: return
+        }
+        for panel in panels { (panel.contentView as? CaptureCanvas)?.updateHover() }
     }
 
     private func present() {
@@ -67,6 +90,7 @@ final class ScreenshotController: NSObject {
     }
 
     func cancel() {
+        mode = nil
         loading?.cancel()
         loading = nil
         scroll?.stop()
@@ -173,35 +197,61 @@ final class ScreenshotController: NSObject {
                 return
             }
         case .save:
-            panels.forEach { $0.orderOut(nil) }
-            guard Self.save(image) else { present(); return }
+            do { try Self.save(image) }
+            catch {
+                editor?.notice("未能保存到「下载」：\(error.localizedDescription)")
+                return
+            }
         }
         cancel()
     }
 
+    private static func pngData(_ image: CGImage) throws -> Data {
+        guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+            throw LumenError("截图无法编码为 PNG。")
+        }
+        return png
+    }
+
     static func copy(_ image: CGImage, to board: NSPasteboard = .general) -> Bool {
-        guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else { return false }
+        guard let png = try? pngData(image) else { return false }
         board.clearContents()
         return board.setData(png, forType: .png)
     }
 
-    @discardableResult static func save(_ image: CGImage) -> Bool {
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.png]
-        panel.canCreateDirectories = true
+    private static func screenshotName(_ date: Date) -> String {
         let format = DateFormatter()
         format.dateFormat = "yyyy-MM-dd HH.mm.ss"
-        panel.nameFieldStringValue = "截图 " + format.string(from: Date()) + ".png"
-        guard panel.runModal() == .OK, let url = panel.url else { return false }
-        do {
-            guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
-                throw LumenError("截图无法编码为 PNG。")
+        return "截图 " + format.string(from: date)
+    }
+
+    static func save(_ image: CGImage, in directory: URL = .downloadsDirectory, at date: Date = .now) throws {
+        let png = try pngData(image)
+        let base = screenshotName(date)
+        var name = base
+        var suffix = 2
+        while true {
+            do {
+                try png.write(to: directory.appending(path: name + ".png"), options: .withoutOverwriting)
+                return
+            } catch let error as CocoaError where error.code == .fileWriteFileExists {
+                name = "\(base) (\(suffix))"
+                suffix += 1
             }
-            try png.write(to: url, options: .atomic)
-            return true
+        }
+    }
+
+    static func saveAs(_ image: CGImage) {
+        let panel = NSSavePanel()
+        panel.directoryURL = .downloadsDirectory
+        panel.allowedContentTypes = [.png]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = screenshotName(.now) + ".png"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try pngData(image).write(to: url, options: .atomic)
         } catch {
             NSAlert(error: error).runModal()
-            return false
         }
     }
 }
@@ -219,6 +269,7 @@ private final class CapturePanel: NSPanel {
         super.init(contentRect: source.screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         title = switch mode {
         case .screenshot: "Lumen 截图"
+        case .recording: "Lumen 录屏"
         case .translation: "Lumen 画框翻译"
         case .ocr: "Lumen 框选 OCR"
         case .document: "Lumen 文档矫正"
@@ -340,5 +391,5 @@ final class CapturePin: NSPanel {
     }
 
     @objc private func copyPin() { if !ScreenshotController.copy(image) { NSSound.beep() } }
-    @objc private func savePin() { ScreenshotController.save(image) }
+    @objc private func savePin() { ScreenshotController.saveAs(image) }
 }

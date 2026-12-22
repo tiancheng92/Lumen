@@ -22,7 +22,7 @@ func testActions(_ launcher: Launcher) throws {
     let app = Hit(title: "示例", path: "/Applications/Example.app", kind: .app)
     let system = Hit(title: "访达", path: "/System/Library/CoreServices/Finder.app", kind: .app)
     let file = Hit(title: "说明", path: "/tmp/Readme", kind: .file)
-    let commands: [Hit] = [.uninstall, .translate, .screenshot, .google, .imageTranslation, .ocr, .document, .lockScreen]
+    let commands: [Hit] = [.uninstall, .translate, .screenshot, .recording, .keyDisplay, .google, .imageTranslation, .ocr, .document, .lockScreen]
     launcher.hits = [system, app, file] + commands
     launcher.text = "示例"
     for command in commands {
@@ -32,6 +32,24 @@ func testActions(_ launcher: Launcher) throws {
     let capture = Shortcut(rawValue: try launcher.store.get(LauncherKey.capture.setting))
     precondition(capture == Shortcut(event: event(kVK_ANSI_S, [.control, .option])))
     precondition(capture != .standard && capture != .clipboardDefault)
+    let recording = Shortcut(event: event(kVK_ANSI_R, [.control, .command]))!
+    let savedRecording = try launcher.store.get(LauncherKey.recording.setting)
+    precondition(Shortcut(rawValue: savedRecording) == recording && recording == LauncherKey.recording.fallback)
+    precondition(LauncherKey.allCases.filter { $0.fallback == recording } == [.recording])
+    precondition(WindowCommand.allCases.allSatisfy { $0.defaultShortcut != recording && $0.hotKeyID != LauncherKey.recording.rawValue })
+    var recordingToggles = 0
+    launcher.toggleRecording = { recordingToggles += 1 }
+    launcher.recordingShortcut = recording
+    precondition(launcher.handleScreenShortcut(recording, repeating: false) && recordingToggles == 1)
+    precondition(launcher.handleScreenShortcut(recording, repeating: true) && recordingToggles == 1)
+    precondition(launcher.handleScreenShortcut(recording, repeating: false) && recordingToggles == 2)
+    launcher.recordingShortcut = nil
+    precondition(!launcher.handleScreenShortcut(recording, repeating: false) && recordingToggles == 2)
+    precondition(Hit.recording.captureKey == .recording && LauncherKey.recording.captureMode == nil)
+    launcher.selected = launcher.hits.firstIndex(of: .recording)!
+    launcher.open()
+    precondition(recordingToggles == 3)
+    launcher.toggleRecording = {}
     precondition(["截图", "jietu", "screenshot", "capture"].allSatisfy(Search.captureAliases.contains))
     let translate = Shortcut(rawValue: try launcher.store.get(LauncherKey.imageTranslation.setting))
     precondition(translate == Shortcut(event: event(kVK_ANSI_T, [.control, .option])))

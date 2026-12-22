@@ -11,7 +11,7 @@ cargo build --manifest-path core/Cargo.toml --release --locked --lib --bin Lumen
 cp "$CARGO_TARGET_DIR/release/LumenOCR" "$build/LumenOCR"
 (cd onepassword && go build -mod=readonly -trimpath -ldflags='-s -w' -o "$build/Lumen1Password" .)
 bash scripts/paddleocr.sh "$build"
-swiftflags=(-swift-version 6 -import-objc-header macos/Lumen.h
+swiftflags=(-swift-version 6 -target "$(uname -m)-apple-macosx$MACOSX_DEPLOYMENT_TARGET" -import-objc-header macos/Lumen.h
     -L "$CARGO_TARGET_DIR/release" -llumen -framework CoreServices)
 if [[ ${1:-} == test ]]; then
     cargo test --manifest-path core/Cargo.toml --locked

@@ -8,7 +8,9 @@ import Carbon.HIToolbox
         precondition(scope.next(backwards: false).next(backwards: true) == scope)
     }
     let commands = try Search.query("", scope: .commands, limit: 1, ticket: 0)
-    precondition(commands.count == 15 + WindowCommand.allCases.count && commands.allSatisfy { $0.kind == .command })
+    precondition(commands.count == 17 + WindowCommand.allCases.count && commands.allSatisfy { $0.kind == .command })
+    let savedKeyDisplay = try launcher.store.get("desktop_show_keys")
+    precondition(savedKeyDisplay == "0" && !launcher.keyDisplay.enabled)
     precondition(Set(commands.map(\.path)).count == commands.count && !commands.contains(.calculation))
     precondition(commands.filter { $0 == .processes }.count == 1)
     precondition(commands.filter { $0 == .document }.count == 1)
@@ -34,6 +36,10 @@ import Carbon.HIToolbox
         precondition(Search.processQuery(input) == nil, input)
     }
     for (query, expected) in [("截图", Hit.screenshot), ("JieTu", .screenshot), ("截图翻译", .imageTranslation),
+                              ("录屏", .recording), ("屏幕录制", .recording), ("luping", .recording),
+                              ("Record", .recording), ("Screen Recording", .recording),
+                              ("按键显示", .keyDisplay), ("显示按键", .keyDisplay), ("键盘显示", .keyDisplay),
+                              ("KeyCast", .keyDisplay), ("anjianxianshi", .keyDisplay),
                               ("OCR", .ocr), ("框选 OCR", .ocr), ("文字识别", .ocr),
                               ("tr", .translate), ("gs", .google), ("卸载", .uninstall), ("切换", .switchApps),
                               ("1p", .passwords), ("密码", .passwords), ("1Password", .passwords),

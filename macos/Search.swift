@@ -31,6 +31,8 @@ struct Hit: Decodable, Sendable, Equatable {
     static let uninstall = Hit(title: "卸载应用", path: "lumen:uninstall", kind: .command)
     static let translate = Hit(title: "翻译", path: "lumen:translate", kind: .command)
     static let screenshot = Hit(title: "截图", path: "lumen:screenshot", kind: .command)
+    static let recording = Hit(title: "录屏", path: "lumen:recording", kind: .command)
+    static let keyDisplay = Hit(title: "按键显示", path: "lumen:key-display", kind: .command)
     static let ocr = Hit(title: "框选 OCR", path: "lumen:ocr", kind: .command)
     static let document = Hit(title: "文档矫正", path: "lumen:document", kind: .command)
     static let lockScreen = Hit(title: "锁定屏幕", path: "lumen:lock-screen", kind: .command)
@@ -59,6 +61,8 @@ enum Search {
     static let translationAliases = ["翻译", "fy", "fanyi", "tr", "translate"]
     static let switchAliases = ["切换应用", "应用切换", "切换窗口", "switchapps", "switchwindows", "qiehuanyingyong"]
     static let captureAliases = ["截图", "截屏", "jietu", "jieping", "screenshot", "capture"]
+    static let recordingAliases = ["录屏", "屏幕录制", "录制屏幕", "luping", "record", "screenrecording"]
+    static let keyDisplayAliases = [Hit.keyDisplay.title, "显示按键", "键盘显示", "keycast", "anjianxianshi"]
     static let ocrAliases = ["ocr", "框选ocr", "屏幕取词", "文字识别", "识别文字", "提取文字", "截图识字"]
     static let documentAliases = [Hit.document.title, "文档校正", "透视矫正", "透视校正", "文档扫描", "扫描文档",
                                   "扫描", "scan", "docscan", "documentscan", "saomiao", "wendangjiaozheng"]
@@ -81,7 +85,8 @@ enum Search {
     }
 
     private static let commands: [(Hit, [String])] = [
-        (.screenshot, captureAliases), (.translate, translationAliases),
+        (.screenshot, captureAliases), (.recording, recordingAliases), (.keyDisplay, keyDisplayAliases),
+        (.translate, translationAliases),
         (.ocr, ocrAliases), (.document, documentAliases),
         (.imageTranslation, imageTranslationAliases + ["huakuangfanyi", "imagetranslation"]),
         (.google, ["gs", "google"]), (.switchApps, switchAliases),

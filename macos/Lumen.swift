@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 import Carbon.HIToolbox
 
 @main @MainActor
@@ -8,6 +9,8 @@ final class Lumen: NSObject, NSApplicationDelegate {
     private var settings: SettingsWindow?
     private var clipboardTimer: Timer?
     private var keys: [UInt32: EventHotKeyRef] = [:]
+    private var quittingAfterRecording = false
+    private var preparingRecording: Task<Void, Never>?
 
     static func main() {
         if CommandLine.arguments.dropFirst() == ["--prepare-ocr"] {
@@ -31,12 +34,19 @@ final class Lumen: NSObject, NSApplicationDelegate {
             let workspace = NSWorkspace.shared
             workspace.notificationCenter.addObserver(self, selector: #selector(appActivated),
                 name: NSWorkspace.didActivateApplicationNotification, object: nil)
+            workspace.notificationCenter.addObserver(self, selector: #selector(appTerminated),
+                name: NSWorkspace.didTerminateApplicationNotification, object: nil)
             for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
-                         NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.didTerminateApplicationNotification] {
-                workspace.notificationCenter.addObserver(self, selector: #selector(clearPasswords), name: name, object: nil)
+                         NSWorkspace.sessionDidResignActiveNotification] {
+                workspace.notificationCenter.addObserver(self, selector: #selector(sessionInactive), name: name, object: nil)
             }
-            DistributedNotificationCenter.default().addObserver(self, selector: #selector(clearPasswords),
+            DistributedNotificationCenter.default().addObserver(self, selector: #selector(sessionInactive),
                 name: .init("com.apple.screenIsLocked"), object: nil, suspensionBehavior: .deliverImmediately)
+            for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
+                workspace.notificationCenter.addObserver(self, selector: #selector(sessionActive), name: name, object: nil)
+            }
+            DistributedNotificationCenter.default().addObserver(self, selector: #selector(sessionActive),
+                name: .init("com.apple.screenIsUnlocked"), object: nil, suspensionBehavior: .deliverImmediately)
             launcher.rememberWindowTarget(workspace.frontmostApplication)
             panel.clipboardSettings = { [weak self] in self?.openSettings(.clipboard) }
             panel.translationSettings = { [weak self] in self?.openSettings(.translation) }
@@ -52,6 +62,8 @@ final class Lumen: NSObject, NSApplicationDelegate {
             launcher.showWindowSettings = { [weak self] in self?.openSettings(.windows) }
             launcher.showClipboard = { [weak self] in self?.toggleClipboard() }
             launcher.lockScreen = { [weak self] in self?.lockScreen() }
+            launcher.toggleRecording = { [weak self] in self?.toggleRecording() }
+            ScreenshotController.shared.startRecording = { [weak self] in self?.startRecording($0, target: $1, audio: $2, showKeys: $3) }
             launcher.takeScreenshot = { mode in
                 guard !ScreenshotController.shared.isActive else { return }
                 // Let AppKit close the status menu before freezing the screen.
@@ -66,6 +78,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
                 }
             }
             launcher.showUninstall = { [weak self] in self?.panel.showUninstall($0) }
+            launcher.keyDisplay.resume()
             monitorClipboard()
             if !Self.launchedAtLogin { launcher.show() }
             launcher.appSwitcher.updateTap()
@@ -95,6 +108,10 @@ final class Lumen: NSObject, NSApplicationDelegate {
                     guard !ShortcutRecorder.reportConflictIfRecording() else { return }
                     if id.id == LauncherKey.lockScreen.rawValue {
                         delegate.lockScreen()
+                        return
+                    }
+                    if id.id == LauncherKey.recording.rawValue {
+                        delegate.panel.launcher.toggleRecording()
                         return
                     }
                     if let mode = LauncherKey(rawValue: id.id)?.captureMode {
@@ -150,6 +167,12 @@ final class Lumen: NSObject, NSApplicationDelegate {
                     }
                     try register(choice, for: .document)
                 } catch { launcher.documentError = error.localizedDescription }
+                do {
+                    guard let choice = Shortcut(rawValue: try store.get(LauncherKey.recording.setting)) else {
+                        throw LumenError("请重新设置录屏快捷键。")
+                    }
+                    try register(choice, for: .recording)
+                } catch { launcher.recordingError = error.localizedDescription }
             }
             let mainKey = Shortcut(rawValue: try store.get(LauncherKey.search.setting))
             if let choice = Shortcut(rawValue: try store.get(LauncherKey.clipboard.setting)), choice != mainKey {
@@ -179,14 +202,23 @@ final class Lumen: NSObject, NSApplicationDelegate {
         clipboardTimer?.tolerance = 0.05
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let recording = panel?.launcher.recording else { return .terminateNow }
+        quittingAfterRecording = true
+        recording.stop()
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         clipboardTimer?.invalidate()
         panel?.launcher.clipboard.clearSensitive()
+        panel?.launcher.keyDisplay.suspend()
         panel?.launcher.appSwitcher.stop()
         panel?.launcher.windows.stopAnimation()
     }
 
     @objc private func appActivated(_ notification: Notification) {
+        panel.launcher.keyDisplay.clear()
         panel.launcher.rememberWindowTarget(notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
     }
 
@@ -220,17 +252,108 @@ final class Lumen: NSObject, NSApplicationDelegate {
 
     @objc private func capture() { panel.launcher.takeScreenshot(.screenshot) }
 
+    @objc private func toggleKeyDisplay() {
+        let display = panel.launcher.keyDisplay
+        do { try display.setEnabled(!display.enabled) }
+        catch { NSAlert(error: error).runModal() }
+    }
+
+    @objc private func toggleRecording(_ item: NSMenuItem? = nil) {
+        if let preparingRecording { preparingRecording.cancel(); return }
+        let launcher = panel.launcher
+        // The recording may have ended while the status menu was open.
+        if let item, (item.representedObject as? ScreenRecording) !== launcher.recording { return }
+        if let recording = launcher.recording {
+            recording.stop(reveal: true)
+            updateStatusItem()
+            return
+        }
+        if ScreenshotController.shared.mode == .recording { ScreenshotController.shared.cancel() }
+        else { launcher.takeScreenshot(.recording) }
+    }
+
+    private func startRecording(_ source: CaptureSource, target: ScreenRecording.Target, audio: RecordingAudio, showKeys: Bool) {
+        let launcher = panel.launcher
+        guard launcher.recording == nil, !quittingAfterRecording, preparingRecording == nil else { return }
+        preparingRecording = Task { [self] in
+            defer { preparingRecording = nil }
+            if audio.microphone && AVCaptureDevice.authorizationStatus(for: .audio) != .authorized,
+               !(await AVCaptureDevice.requestAccess(for: .audio)) {
+                guard !Task.isCancelled else { return }
+                let alert = NSAlert()
+                alert.messageText = "未获麦克风权限，录屏未开始"
+                alert.informativeText = "请在系统设置中允许 Lumen 使用麦克风，或关闭录屏工具条的麦克风后重试。"
+                alert.addButton(withTitle: "打开系统设置")
+                alert.addButton(withTitle: "取消")
+                if alert.runModal() == .alertFirstButtonReturn,
+                   let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                    NSWorkspace.shared.open(url)
+                }
+                return
+            }
+            guard !Task.isCancelled else { return }
+            do {
+                let overlay = try launcher.keyDisplay.beginRecording(on: source.screen, target: target, showKeys: showKeys)
+                try Task.checkCancellation()
+                launcher.recording = try ScreenRecording(source: source, target: target, audio: audio, overlay: overlay) { [weak self] result in
+                    guard let self else { return }
+                    let reveal = launcher.recording?.revealOnFinish == true
+                    launcher.recording = nil
+                    launcher.keyDisplay.endRecording()
+                    self.updateStatusItem()
+                    switch result {
+                    case .success(let url):
+                        if reveal && !self.quittingAfterRecording { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                    case .failure(let error): NSAlert(error: error).runModal()
+                    }
+                    if self.quittingAfterRecording { NSApp.reply(toApplicationShouldTerminate: true) }
+                }
+                updateStatusItem()
+            } catch {
+                launcher.keyDisplay.endRecording()
+                if !Task.isCancelled { NSAlert(error: error).runModal() }
+            }
+        }
+    }
+
+    private func updateStatusItem() {
+        guard let button = statusItem.button else { return }
+        let launcher = panel.launcher
+        if let recording = launcher.recording {
+            button.image = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "正在录屏")
+            button.contentTintColor = .systemRed
+            let shortcut = launcher.recordingShortcut.map { "或按 \($0.title)" } ?? ""
+            button.toolTip = recording.isStopping ? "正在保存录屏…" : "正在录屏，右键选择「停止录屏」\(shortcut)"
+        } else {
+            button.image = LumenMark.template()
+            button.contentTintColor = nil
+            button.toolTip = "Lumen · 流光一闪  \(launcher.shortcut?.title ?? "")\n右键打开设置"
+        }
+    }
+
+    @objc private func sessionActive() { panel.launcher.keyDisplay.resume() }
+
+    @objc private func sessionInactive() {
+        panel.launcher.keyDisplay.suspend()
+        clearPasswords()
+        preparingRecording?.cancel()
+        if ScreenshotController.shared.mode == .recording { ScreenshotController.shared.cancel() }
+        panel.launcher.recording?.stop()
+    }
+
     @objc private func translateImage() { panel.launcher.takeScreenshot(.translation) }
 
     @objc private func recognizeImage() { panel.launcher.takeScreenshot(.ocr) }
 
     @objc private func correctDocument() { panel.launcher.takeScreenshot(.document) }
 
-    @objc private func clearPasswords(_ notification: Notification? = nil) {
-        if let notification, notification.name == NSWorkspace.didTerminateApplicationNotification,
-           (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier != PasswordFill.bundle {
-            return
-        }
+    @objc private func appTerminated(_ notification: Notification) {
+        guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+        if panel.launcher.recording?.applicationPID == app.processIdentifier { panel.launcher.recording?.stop() }
+        if app.bundleIdentifier == PasswordFill.bundle { clearPasswords() }
+    }
+
+    private func clearPasswords() {
         panel.launcher.passwordList.clear()
         Task { await PasswordSDK.shared.close() }
         panel.launcher.clipboard.clearSensitive()
@@ -284,6 +407,10 @@ final class Lumen: NSObject, NSApplicationDelegate {
         case .capture:
             launcher.captureShortcut = choice
             launcher.captureError = nil
+        case .recording:
+            launcher.recordingShortcut = choice
+            launcher.recordingError = nil
+            updateStatusItem()
         case .imageTranslation:
             launcher.imageTranslationShortcut = choice
             launcher.imageTranslationError = nil
@@ -298,7 +425,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
             launcher.lockScreenError = nil
         case .search:
             launcher.shortcut = choice
-            statusItem.button?.toolTip = "Lumen · 流光一闪  \(choice.title)\n右键打开设置"
+            updateStatusItem()
         }
     }
 
@@ -319,6 +446,14 @@ final class Lumen: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "剪贴板历史    " + hint, action: #selector(toggleClipboard), keyEquivalent: "").target = self
         let captureHint = panel.launcher.captureShortcut?.title ?? ""
         menu.addItem(withTitle: "截图…    " + captureHint, action: #selector(capture), keyEquivalent: "").target = self
+        let recordingHint = panel.launcher.recordingShortcut?.title ?? ""
+        let recordingItem = menu.addItem(withTitle: panel.launcher.recordingAction + "    " + recordingHint,
+            action: panel.launcher.recording?.isStopping == true ? nil : #selector(toggleRecording), keyEquivalent: "")
+        recordingItem.target = self
+        recordingItem.representedObject = panel.launcher.recording
+        let keyDisplay = menu.addItem(withTitle: "桌面按键显示", action: #selector(toggleKeyDisplay), keyEquivalent: "")
+        keyDisplay.target = self
+        keyDisplay.state = panel.launcher.keyDisplay.enabled ? .on : .off
         let ocrHint = panel.launcher.ocrShortcut?.title ?? ""
         menu.addItem(withTitle: Hit.ocr.title + "…    " + ocrHint, action: #selector(recognizeImage), keyEquivalent: "").target = self
         let documentHint = panel.launcher.documentShortcut?.title ?? ""

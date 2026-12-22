@@ -439,6 +439,7 @@ enum Integration {
         try await testProcessInspector()
         try await testProcessFlow()
         try testCaptureSource()
+        try await testCaptureAudio()
         try testCaptureMarks()
         try testCaptureEditor()
         try await testCaptureDocument()
