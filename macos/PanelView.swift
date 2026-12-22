@@ -1,0 +1,484 @@
+import SwiftUI
+
+struct WindowDragArea: NSViewRepresentable {
+    final class DragView: NSView {
+        private var anchor = NSPoint.zero
+
+        override func mouseDown(with event: NSEvent) {
+            anchor = event.locationInWindow
+            window?.performDrag(with: event)
+        }
+
+        // AppKit continues delivering drag events if the window server didn't take over.
+        override func mouseDragged(with event: NSEvent) {
+            guard let point = event.cgEvent?.unflippedLocation else { return }
+            window?.setFrameOrigin(NSPoint(x: point.x - anchor.x, y: point.y - anchor.y))
+        }
+    }
+
+    func makeNSView(context: Context) -> DragView { DragView() }
+    func updateNSView(_ view: DragView, context: Context) {}
+}
+
+private struct SearchField: NSViewRepresentable {
+    let launcher: Launcher
+    static let font = NSFont.systemFont(ofSize: 19)
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        let launcher: Launcher
+        init(_ launcher: Launcher) { self.launcher = launcher }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField,
+                  (field.currentEditor() as? NSTextView)?.hasMarkedText() != true else { return }
+            launcher.editField(field.stringValue)
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(launcher) }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = NSTextField()
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = Self.font
+        field.usesSingleLineMode = true
+        field.cell?.isScrollable = true
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.delegate = context.coordinator
+        launcher.field = field
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        let draft = launcher.inlineCommand
+        let value = draft?.input ?? launcher.text
+        // While editing, the field editor can be ahead of the search model.
+        if field.currentEditor() == nil, field.stringValue != value {
+            field.stringValue = value
+        }
+        let ink: NSColor = launcher.appearance.scheme == .dark ? .white : .black
+        if field.textColor != ink { field.textColor = ink }
+        let prompt = switch launcher.scope {
+        case .all: "搜索应用、文件或文件夹"
+        case .commands: "搜索命令，如截图、翻译、窗口管理"
+        case .apps: "搜索应用名称、别名、拼音或首字母"
+        case .files: "输入文件名、扩展名或路径"
+        }
+        let placeholder = draft.map { $0.hit == .google ? "输入搜索词" : "输入要翻译的文本" } ?? prompt
+        field.setAccessibilityLabel(placeholder)
+        field.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
+            .font: Self.font, .foregroundColor: ink.withAlphaComponent(0.42)
+        ])
+    }
+}
+
+private extension Hit {
+    var commandDetails: (icon: String, help: String, action: String)? {
+        guard kind == .command else { return nil }
+        if let tool = developerTool { return (tool.icon, tool.help, "打开工具") }
+        switch self {
+        case .screenshot: return ("viewfinder", "截取区域、窗口或整个屏幕", "开始截图")
+        case .ocr: return ("text.viewfinder", "框选后原位钉住截图，直接选取和复制图中文字", "框选识字")
+        case .document: return ("doc.viewfinder", "框选屏幕中的文档，调整四角并校正透视", "框选文档")
+        case .lockScreen: return ("lock.fill", "立即锁定这台 Mac，保持应用运行", "锁定屏幕")
+        case .imageTranslation: return ("text.viewfinder", "框选屏幕文字，翻译成语言一并置顶译图", "画框翻译")
+        case .translate: return ("character.bubble", "使用大模型翻译文本", "打开翻译")
+        case .uninstall: return ("trash", "预览应用及关联文件", "选择应用")
+        case .brew: return ("server.rack", "查看和控制本机 Homebrew 服务", "管理服务")
+        case .processes: return ("waveform.path.ecg", "按名称、PID 或端口查找并结束进程", "查看进程")
+        case .passwords: return ("lock.shield", "查找登录或密码，打开并填充或复制字段", "搜索 1Password")
+        case .google: return ("globe", "在默认浏览器中用 Google 搜索", "打开快捷搜索")
+        case .switchApps: return ("square.stack.3d.up.fill", "按最近使用顺序切换正在运行的应用", "切换应用")
+        default: return windowCommand.map { ($0.symbol, $0.rawValue, "调整窗口") }
+        }
+    }
+}
+
+private struct ResultRow: View {
+    let hit: Hit
+    let selected: Bool
+    let running: Bool
+    let favorite: Bool
+    let commandKeys: String?
+    @State private var hovered = false
+
+    var body: some View {
+        let command = hit.commandDetails
+        HStack(spacing: 11) {
+            if let command {
+                Image(systemName: command.icon)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white).frame(width: 24, height: 24)
+                    .background(hit == .uninstall ? Color.red : LumenStyle.primary, in: RoundedRectangle(cornerRadius: 6))
+            } else {
+                Image(nsImage: NSWorkspace.shared.icon(forFile: hit.path))
+                    .resizable().frame(width: 24, height: 24)
+                    .overlay(alignment: .bottom) {
+                        if running {
+                            Circle().fill(Color.primary.opacity(0.42)).frame(width: 3, height: 3).offset(y: 4)
+                        }
+                    }
+                    .accessibilityHidden(true)
+            }
+            Text(verbatim: hit.title).font(.system(size: 14))
+                .foregroundStyle(LumenStyle.ink).truncationMode(.middle).layoutPriority(1)
+            if hit.detectedInput != nil {
+                Text("自动识别").font(.system(size: 11, weight: .medium)).foregroundStyle(.tint)
+                    .padding(.horizontal, 7).padding(.vertical, 3).background(.tint.opacity(0.12), in: Capsule())
+            }
+            if hit.kind == .folder || hit.kind == .file {
+                Text(verbatim: (hit.url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath)
+                    .truncationMode(.middle).frame(minWidth: 110, alignment: .leading)
+            }
+            Spacer(minLength: 0)
+            if favorite {
+                Image(systemName: "star.fill").font(.system(size: 12))
+                    .foregroundStyle(.yellow).accessibilityLabel("已收藏")
+            }
+            if let commandKeys {
+                if !commandKeys.isEmpty { Text(commandKeys).lumenKey().fixedSize() }
+            } else {
+                Text(hit.kind.title).fixedSize()
+            }
+        }
+        .font(.system(size: 13.5)).foregroundStyle(LumenStyle.secondary)
+        .lineLimit(1).padding(.leading, 7).padding(.trailing, 9).frame(height: 38)
+        .background(selected ? LumenStyle.selection : Color.primary.opacity(hovered ? 0.05 : 0),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .contentShape(Rectangle()).onHover { hovered = $0 }
+        .help(command?.help ?? hit.path)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(running ? "正在运行" : "")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var searchPaused = false
+}
+
+// orderOut keeps SwiftUI tasks alive. Restart them independently of the card layout.
+private struct SearchTask<ID: Equatable>: ViewModifier {
+    @Environment(\.searchPaused) private var paused
+    let id: ID
+    let action: @MainActor @Sendable () async -> Void
+
+    func body(content: Content) -> some View {
+        content.task(id: paused ? nil : id) {
+            if !paused && !Task.isCancelled { await action() }
+        }
+    }
+}
+
+extension View {
+    func searchTask(id: some Equatable = true, _ action: @escaping @MainActor @Sendable () async -> Void) -> some View {
+        modifier(SearchTask(id: id, action: action))
+    }
+}
+
+struct PanelView: View {
+    let launcher: Launcher
+    private static let mark = LumenMark.template(size: 24)
+    @Namespace private var scopes
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header.background(WindowDragArea())
+                .overlay(alignment: .bottom) { Divider() }
+            if launcher.widgets.layout.visible, launcher.text.isEmpty, launcher.scope == .all,
+               !launcher.widgets.layout.items.isEmpty {
+                Group {
+                    if launcher.widgetStripReady {
+                        WidgetStrip(widgets: launcher.widgets)
+                    } else {
+                        // Keep the field responsive during activation and reserve the cards' space.
+                        Color.clear.frame(height: WidgetStrip.height).searchTask {
+                            try? await Task.sleep(for: .seconds(LumenStyle.openDuration))
+                            if !Task.isCancelled { launcher.widgetStripReady = true }
+                        }
+                    }
+                }
+                .padding([.horizontal, .top], 8)
+            }
+            content.frame(maxWidth: .infinity, maxHeight: .infinity)
+                .modifier(PageMotion(depth: 0, panel: launcher.panel))
+                .opacity(launcher.previewedFile == nil ? 1 : 0)
+                .allowsHitTesting(launcher.previewedFile == nil)
+                .accessibilityHidden(launcher.previewedFile != nil)
+                .overlay {
+                    if let hit = launcher.previewedFile {
+                        FilePreview(url: hit.url)
+                    }
+                }
+            if let hit = launcher.previewedFile {
+                FilePreviewFooter(launcher: launcher, hit: hit).lumenFooter()
+            } else {
+                footer.lumenFooter()
+            }
+        }
+        .frame(width: SearchPanel.size.width, height: SearchPanel.size.height)
+        .actionMenu(launcher.actions)
+        .onChange(of: launcher.previewedFile != nil) { _, previewing in
+            if !previewing, !launcher.actions.isPresented, let panel = launcher.panel,
+               panel.searchVisible, panel.isKeyWindow, let field = launcher.field,
+               field.currentEditor() == nil { panel.makeFirstResponder(field) }
+        }
+        .onChange(of: launcher.actions.isPresented) { _, visible in
+            if !visible, launcher.panel?.searchVisible == true, launcher.panel?.isKeyWindow == true { launcher.panel?.makeFirstResponder(launcher.field) }
+        }
+        .lumenPanel(launcher.appearance)
+        .searchTask(id: launcher.folders.roots.isEmpty) { await launcher.observeIndex() }
+        .environment(\.searchPaused, launcher.searchPaused)
+    }
+
+    private var header: some View {
+        let draft = launcher.inlineCommand
+        let border = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        return HStack(spacing: 9) {
+            Image(nsImage: Self.mark).renderingMode(.template)
+                .foregroundStyle(.secondary).accessibilityHidden(true).allowsHitTesting(false)
+            if let draft, let details = draft.hit.commandDetails {
+                Text(draft.hit.title).font(.system(size: 19, weight: .medium)).foregroundStyle(LumenStyle.secondary)
+                Image(systemName: details.icon).font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white).frame(width: 23, height: 23)
+                    .background(LumenStyle.primary, in: RoundedRectangle(cornerRadius: 6))
+                    .accessibilityHidden(true)
+            }
+            SearchField(launcher: launcher)
+                .padding(.leading, draft == nil ? 2 : 9).padding(.trailing, draft == nil ? 0 : 9)
+                .frame(height: draft == nil ? 26 : 32)
+                .frame(width: draft.map {
+                    let width = (String($0.input.prefix(100)) as NSString).size(withAttributes: [.font: SearchField.font]).width
+                    return min($0.hit == .google ? 510 : 570, max(170, width + 34))
+                })
+                .background(Color.primary.opacity(draft == nil ? 0 : 0.06), in: border)
+                .overlay(border.strokeBorder(LumenStyle.accent.opacity(draft == nil ? 0 : 0.6)).allowsHitTesting(false))
+            if draft != nil {
+                Spacer(minLength: 0)
+            } else {
+                HStack(spacing: 1) {
+                    ForEach(Scope.allCases, id: \.self) { scope in
+                        Button { launcher.selectScope(scope) } label: {
+                            Text(scope.title).lumenSegment(selected: launcher.scope == scope, in: scopes)
+                        }
+                        .buttonStyle(.plain).focusable(false)
+                    }
+                    Text("⇥").lumenKey().foregroundStyle(LumenStyle.secondary).padding(.leading, 5)
+                }
+                .font(.system(size: 13, weight: .medium)).fixedSize()
+                .help("按 Tab 切换搜索范围，按 ⇧Tab 反向切换")
+            }
+        }
+        .padding(.leading, 15).padding(.trailing, 20).frame(height: 61)
+    }
+
+    private var sectionTitle: String {
+        guard launcher.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "搜索结果" }
+        switch launcher.scope {
+        case .all: return "推荐与应用"
+        case .commands: return "内置命令"
+        case .apps: return "全部应用 · \(launcher.hits.count)"
+        case .files: return "常用位置"
+        }
+    }
+
+    private func commandKeys(_ hit: Hit) -> String? {
+        guard launcher.scope == .commands else { return nil }
+        if let key = hit.captureKey { return launcher.binding(for: key)?.title ?? "" }
+        if hit == .lockScreen { return launcher.lockScreenShortcut?.title ?? "" }
+        if hit == .google { return "gs" }
+        if let tool = hit.developerTool { return tool.rawValue }
+        if hit == .translate { return "tr" }
+        if hit == .switchApps, launcher.appSwitcher.active { return "⌘ Tab" }
+        if let command = hit.windowCommand, !launcher.windows.conflicts.contains(command) {
+            return launcher.windows.shortcuts[command]?.title ?? ""
+        }
+        return ""
+    }
+
+    private func section(_ title: String) -> some View {
+        Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(LumenStyle.secondary)
+            .padding(.horizontal, 8).frame(maxWidth: .infinity, alignment: .leading).frame(height: 27)
+    }
+
+    @ViewBuilder private var content: some View {
+        if launcher.hits.isEmpty {
+            VStack(spacing: 12) {
+                Image(systemName: "sparkle.magnifyingglass").font(.system(size: 32)).foregroundStyle(LumenStyle.secondary)
+                Text(launcher.scope == .commands ? "没有找到匹配的命令" : launcher.status.scanning ? "正在建立索引…" : "没有找到匹配项")
+                    .font(.system(size: 16, weight: .medium))
+                Text("试试更短的关键词，或按 Tab 切换搜索范围").font(.system(size: 13)).foregroundStyle(LumenStyle.secondary)
+            }
+        } else {
+            let browsing = launcher.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let count = browsing ? launcher.hits.prefix { $0.kind == .app && launcher.favoritePaths.contains($0.path) }.count : 0
+            VStack(spacing: 0) {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            section(launcher.calculator.result?.title ?? (count > 0 ? "收藏" : sectionTitle)).id("list-top")
+                            // Each keystroke can replace every hit. Reuse the visible row positions.
+                            ForEach(Array(launcher.hits.enumerated()), id: \.offset) { index, hit in
+                                if hit == .calculation {
+                                    if let result = launcher.calculator.result {
+                                        Button {
+                                            launcher.selected = index
+                                            launcher.calculator.copy()
+                                        } label: {
+                                            CalculationRow(result: result, selected: launcher.selected == index)
+                                        }
+                                        .buttonStyle(.plain).focusable(false).disabled(result.output == nil)
+                                        .accessibilityHint("按 Command 回车复制结果")
+                                    }
+                                } else {
+                                    if browsing, launcher.scope == .commands, hit == WindowCommand.allCases.first?.hit {
+                                        section("窗口管理").padding(.top, 6)
+                                    } else if index > 0, index == count || (index == 1 && launcher.hits.first == .calculation) {
+                                        section(sectionTitle).padding(.top, 6)
+                                    }
+                                    Button {
+                                        launcher.selected = index
+                                        launcher.open()
+                                    } label: {
+                                        ResultRow(hit: hit, selected: launcher.inlineCommand == nil && launcher.selected == index,
+                                                  running: hit.kind == .app && launcher.runningPaths.contains(hit.path),
+                                                  favorite: hit.kind == .app && launcher.favoritePaths.contains(hit.path),
+                                                  commandKeys: commandKeys(hit))
+                                    }
+                                    .buttonStyle(.plain).focusable(false).id(index)
+                                    .overlay {
+                                        if hit.kind != .command {
+                                            SecondaryClick { launcher.showActions(for: hit) }
+                                        }
+                                    }
+                                    .accessibilityAction(named: "操作") { launcher.showActions(for: hit) }
+                                }
+                            }
+                        }.padding(.horizontal, 8)
+                    }
+                    .onChange(of: launcher.selected) { _, selection in
+                        if launcher.hits.indices.contains(selection) {
+                            if selection == 0 { proxy.scrollTo("list-top") }
+                            else { proxy.scrollTo(selection) }
+                        }
+                    }
+                    .onChange(of: launcher.hits) { _, _ in
+                        if launcher.selected == 0 { proxy.scrollTo("list-top", anchor: .top) }
+                    }
+                }
+            }
+        }
+    }
+
+    private var footer: some View {
+        HStack(spacing: 11) {
+            HStack(spacing: 1) {
+                Button(action: launcher.showSettings) {
+                    Image(systemName: "gearshape").frame(width: 31, height: 30)
+                }
+                .accessibilityLabel("设置").help("打开设置  ⌘,")
+                Button(action: launcher.showClipboard) {
+                    Image(systemName: "clipboard").frame(width: 31, height: 30)
+                }
+                .accessibilityLabel("剪贴板历史")
+                .help("剪贴板历史  " + (launcher.clipboard.shortcut?.title ?? ""))
+            }
+            .font(.system(size: 14, weight: .medium)).buttonStyle(LumenButton(.icon))
+            if let draft = launcher.inlineCommand {
+                Button(action: launcher.cancelInline) {
+                    HStack(spacing: 5) {
+                        Text(draft.hit == .google ? "退出快捷搜索" : "退出快捷翻译")
+                        Text("Esc").lumenKey()
+                    }
+                }
+                if let message = launcher.message {
+                    Text(message).foregroundStyle(.orange).help(message)
+                }
+            } else if let message = launcher.message {
+                Text(message).foregroundStyle(.orange).help(message)
+            } else if launcher.inlineCandidate == .google {
+                Label("使用默认浏览器", systemImage: "globe")
+            } else if launcher.hits.indices.contains(launcher.selected), launcher.hits[launcher.selected].windowCommand != nil {
+                Label(launcher.windowTarget?.localizedName ?? "请先选中要调整的窗口", systemImage: "macwindow")
+            } else if launcher.scope == .commands {
+                if launcher.hits.indices.contains(launcher.selected), let details = launcher.hits[launcher.selected].commandDetails {
+                    Text(details.help)
+                }
+            } else if launcher.status.scanning {
+                Text("索引中 · \(launcher.status.count.formatted())")
+            } else if launcher.status.errors > 0 {
+                Label("索引有错误", systemImage: "exclamationmark.circle").foregroundStyle(.orange)
+                    .help("已索引 \(launcher.status.count) 项，\(launcher.status.errors) 个索引错误")
+            } else {
+                Text("已索引 \(launcher.status.count.formatted()) 项")
+            }
+            Spacer(minLength: 0)
+            if let draft = launcher.inlineCommand {
+                let google = draft.hit == .google
+                let empty = draft.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                Button(action: launcher.submitInline) {
+                    HStack(spacing: 7) {
+                        Text(google ? "用 Google 搜索" : (empty ? "打开翻译页" : "用大模型翻译"))
+                        Text("↵").lumenKey()
+                    }.font(.system(size: 13))
+                }
+                .buttonStyle(LumenButton(.primary))
+                .disabled(google && empty)
+                .help(google ? "在默认浏览器中用 Google 搜索" : "在翻译页使用大模型翻译原文")
+            } else if launcher.hits.indices.contains(launcher.selected), launcher.hits[launcher.selected] == .calculation {
+                Button { launcher.calculator.copy() } label: {
+                    HStack(spacing: 5) {
+                        Text(launcher.calculator.copied ? "已复制" : "复制结果")
+                            .padding(.trailing, 3)
+                        Text("⌘").lumenKey()
+                        Text("↵").lumenKey()
+                    }.font(.system(size: 13))
+                }.buttonStyle(LumenButton(.primary)).disabled(launcher.calculator.result?.output == nil)
+                .help("复制不带单位和千位分隔符的数值")
+            } else if launcher.hits.indices.contains(launcher.selected) {
+                let hit = launcher.hits[launcher.selected]
+                HStack(spacing: 8) {
+                    Button { launcher.open() } label: {
+                        HStack(spacing: 7) {
+                            Text(hit.commandDetails?.action ?? "打开" + hit.kind.title)
+                            Text("↵").lumenKey()
+                        }
+                    }
+                    .buttonStyle(LumenButton(.primary))
+                    if hit == launcher.inlineCandidate {
+                        Button { launcher.beginInline(hit, command: launcher.text) } label: {
+                            HStack(spacing: 5) {
+                                Text(hit == .google ? "输入搜索词" : "输入原文")
+                                Text("⇥").lumenKey()
+                            }
+                        }.buttonStyle(LumenButton(.secondary)).help("按 Tab 或在命令后输入空格")
+                    } else if hit.kind != .command {
+                        if hit.supportsFilePreview {
+                            Button { launcher.previewedFile = launcher.filePreviewCandidate } label: {
+                                HStack(spacing: 5) {
+                                    Text("预览")
+                                    Text("空格").lumenKey()
+                                }
+                            }
+                            .buttonStyle(LumenButton(.secondary))
+                            .disabled(launcher.filePreviewCandidate == nil)
+                            .help("按空格快速预览，按 ⇧空格输入空格")
+                        }
+                        Button { launcher.showActions(for: hit) } label: {
+                            HStack(spacing: 3) {
+                                Text("操作").padding(.trailing, 4)
+                                Text("⌘").lumenKey()
+                                Text("K").lumenKey()
+                            }
+                        }.buttonStyle(LumenButton(.secondary))
+                    }
+                }
+                .font(.system(size: 13)).fixedSize()
+            }
+        }
+        .buttonStyle(.plain).focusable(false)
+        .font(.system(size: 12)).foregroundStyle(LumenStyle.secondary).lineLimit(1)
+    }
+}

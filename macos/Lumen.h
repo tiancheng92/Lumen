@@ -1,0 +1,25 @@
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct {
+    uintptr_t count;
+    uintptr_t errors;
+    uintptr_t revision;
+    bool scanning;
+} LumenStatus;
+
+bool lumen_start(const char *folders_json, const char *data_directory, bool rebuild);
+bool lumen_catalog(const char *catalog_json);
+LumenStatus lumen_status(void);
+void lumen_request(uint64_t ticket);
+char *lumen_calculate(const char *query);
+char *lumen_format_json(const char *input, bool pretty, bool *valid);
+char *lumen_search(const char *query, uint8_t scope, uintptr_t limit, uint64_t ticket);
+char *lumen_uninstall_scan(const char *request);
+bool lumen_clip_matches(const uint8_t *bytes, uintptr_t length, const char *query);
+// A private, tightly packed 32-bit copy for screen text recognition.
+bool lumen_filter_watermarks(uint8_t *pixels, int32_t width, int32_t height);
+// Packed 8-bit gray, top row first. Positive = scroll distance, 0 = unchanged, -1 = no reliable overlap.
+int32_t lumen_scroll_match(const uint8_t *previous, const uint8_t *next, int32_t width, int32_t height,
+                           int32_t *top, int32_t *bottom);
+void lumen_free(char *result);

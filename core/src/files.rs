@@ -1,0 +1,977 @@
+mod snapshot;
+
+use super::{Status, TICKET};
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::{IncrementalIgnore, WalkBuilder};
+use notify::{Event, EventKind, RecursiveMode, Watcher, event::ModifyKind};
+use snapshot::Snapshot;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock, RwLock, atomic::Ordering, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+struct Entry {
+    text: Box<str>,
+    name_len: usize,
+    mask: u32,
+    directory: bool,
+}
+
+// Missing bits rule out a match. Collisions still go through the literal UTF-8 search.
+fn byte_mask(text: &str) -> u32 {
+    text.bytes()
+        .fold(0, |mask, b| mask | 1u32.wrapping_shl(u32::from(b)))
+}
+
+impl Entry {
+    fn new(name: &str, directory: bool) -> Self {
+        let mut text = name.to_lowercase();
+        let mask = byte_mask(&text);
+        // Store a differing lowercase spelling after the original in the same allocation.
+        if text != name {
+            text.insert_str(0, name);
+        }
+        Self {
+            text: text.into_boxed_str(),
+            name_len: name.len(),
+            mask,
+            directory,
+        }
+    }
+
+    fn name(&self) -> &str {
+        &self.text[..self.name_len]
+    }
+
+    fn lowercase(&self) -> &str {
+        if self.name_len == self.text.len() {
+            &self.text
+        } else {
+            &self.text[self.name_len..]
+        }
+    }
+}
+
+fn split_path(path: &str) -> (&str, &str) {
+    path.split_at(path.rfind('/').map_or(0, |i| i + 1))
+}
+
+fn prefix(dir: &str) -> String {
+    format!("{}/", dir.trim_end_matches('/'))
+}
+
+#[derive(Default)]
+struct State {
+    folders: BTreeMap<String, Vec<Entry>>,
+    order: OnceLock<Vec<(usize, Range<usize>)>>,
+    count: usize,
+    incomplete: BTreeSet<PathBuf>,
+    scanning: bool,
+    errors: usize,
+    revision: usize,
+}
+
+impl State {
+    fn folders_mut(&mut self) -> &mut BTreeMap<String, Vec<Entry>> {
+        // The cached ranges index both the ordered folders and their children.
+        self.order.take();
+        &mut self.folders
+    }
+
+    fn clear(&mut self) {
+        self.folders_mut().clear();
+        self.count = 0;
+    }
+
+    fn insert(&mut self, path: &str, directory: bool) {
+        let folders = self.folders_mut();
+        if directory {
+            folders.entry(prefix(path)).or_default();
+        }
+        let (parent, name) = split_path(path);
+        let children = match folders.get_mut(parent) {
+            Some(children) => children,
+            None => folders.entry(parent.to_owned()).or_default(),
+        };
+        let entry = Entry::new(name, directory);
+        if children.last().is_none_or(|last| last.name() < name) {
+            children.push(entry);
+        } else {
+            match children.binary_search_by(|item| item.name().cmp(name)) {
+                Ok(i) => {
+                    children[i] = entry;
+                    return;
+                }
+                Err(i) => children.insert(i, entry),
+            }
+        }
+        self.count += 1;
+    }
+
+    fn remove(&mut self, path: &str, root: bool) {
+        if path == "/" {
+            self.clear();
+            return;
+        }
+        let (parent, name) = split_path(path);
+        let removed = self.folders_mut().get_mut(parent).and_then(|items| {
+            let i = items.binary_search_by(|item| item.name().cmp(name)).ok()?;
+            Some(items.remove(i))
+        });
+        self.count -= usize::from(removed.is_some());
+        if root || removed.is_some_and(|entry| entry.directory) {
+            // In UTF-8 byte order, all descendants fall between "dir/" and "dir0".
+            self.count -= self
+                .folders_mut()
+                .extract_if(prefix(path)..format!("{path}0"), |_, _| true)
+                .map(|(_, children)| children.len())
+                .sum::<usize>();
+        }
+    }
+}
+
+// Adjacent directories interrupt their parents' filename order: a, a.txt, a/b, a0.
+fn path_order(folders: &[(&String, &Vec<Entry>)]) -> Vec<(usize, Range<usize>)> {
+    let mut order = Vec::with_capacity(folders.len());
+    let mut stack = Vec::new();
+    for i in 0..folders.len() {
+        stack.push((i, 0));
+        while let Some((folder, start)) = stack.last_mut() {
+            let (parent, children) = folders[*folder];
+            let stop = folders
+                .get(i + 1)
+                .and_then(|(next, _)| next.strip_prefix(parent.as_str()));
+            let end = stop.map_or(children.len(), |name| {
+                *start + children[*start..].partition_point(|entry| entry.name() < name)
+            });
+            if end > *start {
+                order.push((*folder, *start..end));
+            }
+            if end < children.len() {
+                *start = end;
+                break;
+            }
+            stack.pop();
+        }
+    }
+    order
+}
+
+pub struct Exclusions {
+    paths: BTreeSet<PathBuf>,
+    patterns: Vec<String>,
+    matcher: Gitignore,
+}
+
+impl Exclusions {
+    pub fn new(paths: Vec<PathBuf>, patterns: Vec<String>) -> Option<Self> {
+        let mut builder = GitignoreBuilder::new("/");
+        builder.allow_unclosed_class(false);
+        for pattern in &patterns {
+            if pattern.trim().is_empty()
+                || pattern.starts_with(['!', '#'])
+                || pattern.contains(['\0', '\r', '\n'])
+            {
+                return None;
+            }
+            // Exclude the directory itself as well as its contents for a trailing /**.
+            let glob = pattern
+                .strip_suffix("**")
+                .filter(|dir| dir.ends_with('/'))
+                .unwrap_or(pattern);
+            builder.add_line(None, glob).ok()?;
+        }
+        let matcher = builder.build().ok()?;
+        if matcher.len() != patterns.len() {
+            return None;
+        }
+        Some(Self {
+            paths: paths.into_iter().collect(),
+            patterns,
+            matcher,
+        })
+    }
+
+    fn contains(&self, path: &Path, directory: bool) -> bool {
+        self.paths.contains(path) || self.matcher.matched(path, directory).is_ignore()
+    }
+}
+
+pub struct FileIndex {
+    state: Arc<RwLock<State>>,
+    stop: mpsc::Sender<Option<notify::Result<Event>>>,
+}
+
+impl FileIndex {
+    pub fn start(
+        roots: Vec<PathBuf>,
+        mut exclusions: Exclusions,
+        cache: Option<PathBuf>,
+        rebuild: bool,
+    ) -> Self {
+        let state = Arc::new(RwLock::new(State {
+            scanning: true,
+            ..State::default()
+        }));
+        let (tx, rx) = mpsc::channel();
+        let index = Self {
+            state: state.clone(),
+            stop: tx.clone(),
+        };
+        thread::spawn(move || {
+            exclusions.paths = exclusions.paths.into_iter().map(canonical).collect();
+            let blocked = Arc::new(exclusions);
+            let selected: BTreeSet<_> = roots
+                .into_iter()
+                .filter(|p| !p.is_symlink())
+                .map(canonical)
+                .filter(|p| {
+                    !p.ancestors()
+                        .any(|dir| dir.ends_with(".git") || blocked.contains(dir, true))
+                })
+                .collect();
+            let mut roots = Vec::new();
+            let mut watches = Vec::new();
+            for path in &selected {
+                if let Some(parent) = path.ancestors().skip(1).find(|p| selected.contains(*p)) {
+                    // An outer walk skips e.g. ~/Library, but can still watch its selected subfolders.
+                    if !path.ancestors().take_while(|p| *p != parent).any(excluded) {
+                        continue;
+                    }
+                } else {
+                    watches.push(path);
+                }
+                roots.push(path.clone());
+            }
+            let cache = cache.map(|path| Snapshot::new(path, &roots, &blocked));
+            if roots.is_empty() || Arc::strong_count(&state) == 1 {
+                if let Some(cache) = cache {
+                    cache.clear(&state);
+                }
+                state.write().unwrap().scanning = false;
+                return;
+            }
+            // Subscribe first so a rename during the initial walk is not lost.
+            let scopes = roots.clone();
+            let ignored = blocked.clone();
+            let mut global = ignore::gitignore::gitconfig_excludes_path();
+            let mut watcher =
+                notify::recommended_watcher(move |mut event: notify::Result<Event>| {
+                    if let Ok(e) = &mut event
+                        && e.paths.iter().any(|path| {
+                            Some(path) == global.as_ref()
+                                || path.ends_with(".gitconfig")
+                                || path.ends_with(".config/git/config")
+                        })
+                    {
+                        global = ignore::gitignore::gitconfig_excludes_path();
+                        e.paths.clone_from(&scopes);
+                        let _ = tx.send(Some(event));
+                        return;
+                    }
+                    if event
+                        .as_mut()
+                        .ok()
+                        .is_none_or(|e| relevant(e, &scopes, &ignored))
+                    {
+                        let _ = tx.send(Some(event));
+                    }
+                });
+            if let Ok(watcher) = &mut watcher {
+                let mut paths = watcher.paths_mut();
+                for root in watches {
+                    if paths.add(root, RecursiveMode::Recursive).is_err() {
+                        state.write().unwrap().errors += 1;
+                    }
+                }
+                if paths.commit().is_err() {
+                    state.write().unwrap().errors += 1;
+                }
+            } else {
+                state.write().unwrap().errors += 1;
+            }
+            // A manual rebuild leaves the old snapshot in place until atomic replacement.
+            let reusable = cache.as_ref().filter(|_| !rebuild);
+            let restored = reusable.and_then(|cache| cache.load(&state, &roots, &blocked));
+            if restored.is_none() {
+                state.write().unwrap().clear();
+                if let Some(cache) = reusable {
+                    cache.clear(&state);
+                }
+                for root in &roots {
+                    scan(&state, root, &blocked);
+                }
+            }
+            if restored != Some(false)
+                && let Some(cache) = &cache
+            {
+                cache.save(&state);
+            }
+            state.write().unwrap().scanning = false;
+
+            let mut pending = false;
+            let mut next_save = Instant::now();
+            loop {
+                // Coalesce bursts and never rewrite a large snapshot for every file event.
+                let first = if pending {
+                    let delay = next_save
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_secs(2));
+                    match rx.recv_timeout(delay) {
+                        Ok(event) => event,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(cache) = &cache {
+                                cache.save(&state);
+                            }
+                            next_save = Instant::now() + Duration::from_secs(60);
+                            pending = false;
+                            continue;
+                        }
+                    }
+                } else {
+                    rx.recv().ok().flatten()
+                };
+                let Some(first) = first else { return };
+                thread::sleep(Duration::from_millis(80));
+                let mut changed = BTreeSet::new();
+                for event in std::iter::once(Some(first)).chain(rx.try_iter()) {
+                    let Some(event) = event else { return };
+                    let Ok(event) = event else {
+                        state.write().unwrap().errors += 1;
+                        continue;
+                    };
+                    changed.extend(event.paths);
+                }
+                if changed.is_empty() {
+                    continue;
+                }
+                refresh(&state, &roots, &blocked, changed);
+                pending = cache.is_some();
+                state.write().unwrap().revision += 1;
+            }
+        });
+        index
+    }
+
+    pub fn visit(&self, query: &str, ticket: u64, mut f: impl FnMut(&str, &str, &str, bool)) {
+        let by_path = query.contains('/');
+        let required = query
+            .split_whitespace()
+            .map(byte_mask)
+            .fold(0, |a, b| a | b);
+        let mut folded = String::new();
+        let state = self.state.read().unwrap();
+        let folders: Vec<_> = state.folders.iter().collect();
+        let order = state.order.get_or_init(|| path_order(&folders));
+        for (folder, range) in order {
+            let (parent, children) = folders[*folder];
+            let mut needed = required;
+            if by_path {
+                if parent.is_ascii() {
+                    folded.clear();
+                    folded.push_str(parent);
+                    folded.make_ascii_lowercase();
+                } else {
+                    folded = parent.to_lowercase();
+                }
+                needed &= !byte_mask(&folded);
+            }
+            let prefix_len = folded.len();
+            for entry in &children[range.clone()] {
+                if ticket != TICKET.load(Ordering::Relaxed) {
+                    return;
+                }
+                if entry.mask & needed != needed {
+                    continue;
+                }
+                let name = entry.lowercase();
+                let target = if by_path {
+                    folded.truncate(prefix_len);
+                    folded.push_str(name);
+                    &folded
+                } else {
+                    name
+                };
+                f(parent, entry.name(), target, entry.directory);
+            }
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        let state = self.state.read().unwrap();
+        Status {
+            count: state.count,
+            scanning: state.scanning,
+            errors: state.errors,
+            revision: state.revision,
+        }
+    }
+
+    pub fn is_directory(&self, path: &str) -> Option<bool> {
+        let (parent, name) = split_path(path);
+        let state = self.state.read().unwrap();
+        let items = state.folders.get(parent)?;
+        let i = items.binary_search_by(|item| item.name().cmp(name)).ok()?;
+        Some(items[i].directory)
+    }
+}
+
+// Keep the resolved parent even for excluded directories that do not exist yet.
+fn canonical(path: PathBuf) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(mut absolute) = ancestor.canonicalize() {
+            if ancestor != path {
+                absolute.push(path.strip_prefix(ancestor).unwrap());
+            }
+            return absolute;
+        }
+    }
+    path
+}
+
+impl Drop for FileIndex {
+    fn drop(&mut self) {
+        let _ = self.stop.send(None);
+    }
+}
+
+const IGNORE_FILES: [&str; 3] = [".gitignore", ".ignore", ".git/info/exclude"];
+
+fn relevant(event: &mut Event, roots: &[PathBuf], blocked: &Exclusions) -> bool {
+    if event.need_rescan() {
+        event.paths = roots.to_vec();
+        return true;
+    }
+    let names_changed = matches!(
+        event.kind,
+        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+    );
+    event.paths.retain_mut(|path| {
+        if let Some(file) = IGNORE_FILES.iter().find(|file| path.ends_with(file)) {
+            for _ in Path::new(file).components() {
+                path.pop();
+            }
+            true
+        } else {
+            names_changed
+        }
+    });
+    // A parent move or a rescan must also refresh explicitly selected subtrees.
+    for root in roots {
+        if event.paths.iter().any(|p| root != p && root.starts_with(p)) {
+            event.paths.push(root.clone());
+        }
+    }
+    event.paths.retain(|path| {
+        !path
+            .ancestors()
+            .take_while(|&p| !roots.iter().any(|r| r == p))
+            .any(|p| excluded(p) || blocked.contains(p, p != path))
+    });
+    !event.paths.is_empty()
+}
+
+fn is_app_bundle(name: &str) -> bool {
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("app"))
+}
+
+fn excluded(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules" | "target" | "__pycache__" | "DerivedData" | "build" | "dist" | "Caches"
+        )
+        || is_app_bundle(name)
+        || name.ends_with(".photoslibrary")
+        || (name == "Library" && path.parent() == std::env::home_dir().as_deref())
+        || (name == "mod" && path.ends_with("go/pkg/mod"))
+}
+
+fn scan(state: &Arc<RwLock<State>>, root: &Path, blocked: &Arc<Exclusions>) {
+    if let Some(path) = root.to_str() {
+        state
+            .write()
+            .unwrap()
+            .folders_mut()
+            .entry(prefix(path))
+            .or_default();
+    }
+    let mut batch = Vec::with_capacity(512);
+    let flush = |batch: &mut Vec<(String, bool)>| {
+        let mut state = state.write().unwrap();
+        for (path, dir) in batch.drain(..) {
+            state.insert(&path, dir);
+        }
+    };
+    walk(state, root, blocked, None, |path, dir| {
+        batch.push((path, dir));
+        if batch.len() == batch.capacity() {
+            flush(&mut batch);
+        }
+    });
+    flush(&mut batch);
+}
+
+fn walk(
+    state: &Arc<RwLock<State>>,
+    root: &Path,
+    blocked: &Arc<Exclusions>,
+    depth: Option<usize>,
+    mut add: impl FnMut(String, bool),
+) {
+    if root.is_symlink() {
+        return;
+    }
+    let blocked = blocked.clone();
+    let walker = WalkBuilder::new(root)
+        .max_depth(depth)
+        .sort_by_file_name(|a, b| a.cmp(b))
+        .require_git(false)
+        .filter_entry(move |e| {
+            !excluded(e.path())
+                && !blocked.contains(e.path(), e.file_type().is_some_and(|t| t.is_dir()))
+        })
+        .build();
+    for entry in walker {
+        if Arc::strong_count(state) == 1 {
+            return;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(mut error) => {
+                while let ignore::Error::WithDepth { err, .. } = error {
+                    error = *err;
+                }
+                let retry = match error {
+                    ignore::Error::WithPath { path, .. } if path.is_dir() => path,
+                    ignore::Error::WithPath { path, .. } => {
+                        path.parent().unwrap_or(root).to_owned()
+                    }
+                    _ => root.to_owned(),
+                };
+                let mut state = state.write().unwrap();
+                state.errors += 1;
+                state.incomplete.insert(retry);
+                continue;
+            }
+        };
+        if entry.depth() == 0 || !entry.file_type().is_some_and(|t| t.is_file() || t.is_dir()) {
+            continue;
+        }
+        let dir = entry.file_type().unwrap().is_dir();
+        if let Ok(path) = entry.into_path().into_os_string().into_string() {
+            add(path, dir);
+        }
+    }
+}
+
+fn refresh(
+    state: &Arc<RwLock<State>>,
+    roots: &[PathBuf],
+    blocked: &Arc<Exclusions>,
+    changed: BTreeSet<PathBuf>,
+) {
+    let mut matchers = WalkBuilder::from_iter(roots)
+        .require_git(false)
+        .build_matchers();
+    let mut previous: Option<PathBuf> = None;
+    for path in changed {
+        if Arc::strong_count(state) == 1 {
+            return;
+        }
+        if previous.as_ref().is_some_and(|p| path.starts_with(p)) && !roots.contains(&path) {
+            continue;
+        }
+        if let Some(matcher) = matchers
+            .iter_mut()
+            .rev()
+            .find(|m| path.starts_with(m.root()))
+        {
+            update(state, matcher, &path, blocked);
+        }
+        previous = Some(path);
+    }
+}
+
+fn update(
+    state: &Arc<RwLock<State>>,
+    matcher: &mut IncrementalIgnore,
+    path: &Path,
+    blocked: &Arc<Exclusions>,
+) {
+    let root = matcher.root();
+    let Some(key) = path.to_str() else { return };
+    state.write().unwrap().remove(key, path == root);
+    let Ok(meta) = path.symlink_metadata() else {
+        return;
+    };
+    let dir = meta.is_dir();
+    if !(meta.is_file() || dir)
+        || blocked.contains(path, dir)
+        || matcher
+            .matched(path.strip_prefix(root).unwrap(), dir)
+            .is_ignore()
+    {
+        return;
+    }
+    if path != matcher.root() {
+        state.write().unwrap().insert(key, dir);
+    }
+    if dir {
+        scan(state, path, blocked);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn folded_paths_and_recent_files_keep_original_names_and_order() {
+        let mut state = State::default();
+        for path in [
+            "/İ/目录",
+            "/İ/目录/A.TXT",
+            "/İ/目录/b.txt",
+            "/Next/数据.pdf",
+        ] {
+            state.insert(path, path == "/İ/目录");
+        }
+        let index = FileIndex {
+            state: Arc::new(RwLock::new(state)),
+            stop: mpsc::channel().0,
+        };
+        let mut catalog = crate::Catalog::default();
+        for path in ["/missing", "/İ/目录/b.txt", "/İ/目录/A.TXT", "/İ/目录"] {
+            catalog.usage.insert(path.into(), 40);
+        }
+        let paths = |query: &str, limit| {
+            crate::search(&catalog, Some(&index), query, 2, limit, 0)
+                .into_iter()
+                .map(|hit| hit.path)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(paths("i\u{307}/目录/a", 10), ["/İ/目录/A.TXT"]);
+        assert_eq!(paths("目录/\t b.txt", 10), ["/İ/目录/b.txt"]);
+        assert_eq!(paths("next/数据", 10), ["/Next/数据.pdf"]);
+        assert!(paths("目录/b.pdf", 10).is_empty());
+        assert!(paths("目录 txt", 10).is_empty());
+        assert!(paths("!", 10).is_empty());
+        assert_eq!(paths("", 2), ["/İ/目录", "/İ/目录/A.TXT"]);
+        assert_eq!(paths("", 10).len(), 3);
+    }
+
+    #[test]
+    fn directory_groups_keep_path_order_across_edits_and_usage_ties() {
+        let index = FileIndex {
+            state: Arc::new(RwLock::new(State::default())),
+            stop: mpsc::channel().0,
+        };
+        let paths = || {
+            let mut paths = Vec::new();
+            index.visit("", 0, |parent, name, _, _| {
+                paths.push(format!("{parent}{name}"))
+            });
+            assert_eq!(index.status().count, paths.len());
+            paths
+        };
+        let expected = [
+            "/a", "/a.txt", "/a/b", "/a/b+", "/a/b/c", "/a/b0", "/a0", "/字",
+        ];
+        for path in expected.into_iter().rev() {
+            index
+                .state
+                .write()
+                .unwrap()
+                .insert(path, matches!(path, "/a" | "/a/b"));
+        }
+        assert_eq!(paths(), expected);
+        let mut catalog = crate::Catalog::default();
+        catalog.usage.insert("/a/b0".into(), 100);
+        assert_eq!(
+            crate::search(&catalog, Some(&index), "b", 2, 1, 0)[0].path,
+            "/a/b"
+        );
+        catalog.usage.insert("/a.txt".into(), 100);
+        assert_eq!(
+            crate::search(&catalog, Some(&index), "a", 2, 1, 0)[0].path,
+            "/a"
+        );
+        index.state.write().unwrap().remove("/a/b", false);
+        assert_eq!(paths(), ["/a", "/a.txt", "/a/b+", "/a/b0", "/a0", "/字"]);
+        assert_eq!(
+            crate::search(&catalog, Some(&index), "b", 2, 1, 0)[0].path,
+            "/a/b0"
+        );
+        index.state.write().unwrap().insert("/a/b+", false);
+        index.state.write().unwrap().insert("/a/İ", false);
+        assert_eq!(
+            paths(),
+            ["/a", "/a.txt", "/a/b+", "/a/b0", "/a/İ", "/a0", "/字"]
+        );
+        index.state.write().unwrap().remove("/a", false);
+        assert_eq!(paths(), ["/a.txt", "/a0", "/字"]);
+        index.state.write().unwrap().remove("/", true);
+        assert!(paths().is_empty());
+    }
+
+    fn wait_for(index: &FileIndex, wanted: &[(&str, bool)]) {
+        let start = Instant::now();
+        loop {
+            let mut actual = Vec::new();
+            index.visit("", 0, |_, _, name, dir| {
+                actual.push((name.to_owned(), dir));
+            });
+            let got: Vec<_> = actual.iter().map(|(n, d)| (n.as_str(), *d)).collect();
+            if got == wanted && !index.status().scanning {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{got:?} != {wanted:?}, {:?}",
+                index.status()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn explicit_library_events_use_the_nearest_scope() {
+        let library = std::env::home_dir().unwrap().join("Library");
+        let cloud = library.join("Mobile Documents");
+        let roots = [PathBuf::from("/"), cloud.clone()];
+        let blocked = Exclusions::new(vec![cloud.join("Private")], vec![]).unwrap();
+        let mut event = Event::new(EventKind::Create(notify::event::CreateKind::File))
+            .add_path(library.join("ignored"))
+            .add_path(cloud.join("Private/secret"))
+            .add_path(cloud.join("visible"));
+        assert!(relevant(&mut event, &roots, &blocked));
+        assert_eq!(event.paths, [cloud.join("visible")]);
+    }
+
+    #[test]
+    fn explicit_scope_below_an_ignored_parent_survives_rescans() {
+        let dir = std::env::temp_dir().join(format!("lumen-nested-{}", std::process::id()));
+        let base = dir.join("build");
+        let nested = base.join("Mobile Documents");
+        let private = nested.join("Private");
+        fs::create_dir_all(private.join("Nested")).unwrap();
+        for folder in [nested.join(".hidden"), nested.join("Skip.app")] {
+            fs::create_dir(&folder).unwrap();
+            fs::write(folder.join("secret"), []).unwrap();
+        }
+        fs::write(private.join("Nested/secret"), []).unwrap();
+        fs::write(base.join("ignored"), []).unwrap();
+        fs::write(nested.join("first"), []).unwrap();
+        let index = FileIndex::start(
+            vec![dir.clone(), nested.clone(), private.join("Nested")],
+            Exclusions::new(vec![private.clone()], vec![]).unwrap(),
+            None,
+            false,
+        );
+        wait_for(&index, &[("first", false)]);
+        fs::create_dir(nested.join("folder")).unwrap();
+        fs::write(nested.join("folder/new"), []).unwrap();
+        fs::write(private.join("Nested/extra"), []).unwrap();
+        wait_for(
+            &index,
+            &[("first", false), ("folder", true), ("new", false)],
+        );
+        fs::write(dir.join(".ignore"), "*.tmp\n").unwrap();
+        fs::write(dir.join("visible"), []).unwrap();
+        let expected = [
+            ("first", false),
+            ("folder", true),
+            ("new", false),
+            ("visible", false),
+        ];
+        wait_for(&index, &expected);
+        fs::rename(&base, dir.join("dist")).unwrap();
+        wait_for(&index, &[("visible", false)]);
+        fs::rename(dir.join("dist"), &base).unwrap();
+        wait_for(&index, &expected);
+        drop(index);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn switching_scopes_replaces_watches_and_respects_exclusions() {
+        let dir = std::env::temp_dir().join(format!("lumen-scopes-{}", std::process::id()));
+        let hidden = dir.join("A");
+        let sibling = dir.join("AB");
+        let future = dir.join("Future");
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(&hidden).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        fs::write(hidden.join("private"), []).unwrap();
+        let configure = |roots: &[&Path], excluded: &[&Path]| {
+            let json = serde_json::json!({ "roots": roots, "excluded": excluded });
+            let arg = std::ffi::CString::new(json.to_string()).unwrap();
+            let directory = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+            unsafe { crate::lumen_start(arg.as_ptr(), directory.as_ptr(), false) }
+        };
+        let current = || crate::FILES.read().unwrap().clone().unwrap();
+        assert!(configure(&[&hidden], &[]));
+        wait_for(&current(), &[("private", false)]);
+        let previous = Arc::downgrade(&current().state);
+        assert!(!configure(&[&dir], &[Path::new("relative")]));
+        assert_eq!(crate::lumen_status().count, 1);
+        assert!(configure(
+            &[&hidden, &dir, &dir, &sibling],
+            &[&hidden, &future]
+        ));
+        let index = current();
+        wait_for(&index, &[("ab", true)]);
+        fs::create_dir(&future).unwrap();
+        for folder in [&hidden, &sibling, &future] {
+            fs::write(folder.join("new"), []).unwrap();
+        }
+        wait_for(&index, &[("ab", true), ("new", false)]);
+        fs::rename(&sibling, hidden.join("moved")).unwrap();
+        wait_for(&index, &[]);
+        assert!(previous.upgrade().is_none());
+        fs::write(dir.join(".ignore"), []).unwrap();
+        fs::write(dir.join("visible"), []).unwrap();
+        wait_for(&index, &[("visible", false)]);
+        drop(index);
+        assert!(configure(&[&hidden], &[&dir]));
+        wait_for(&current(), &[]);
+        assert!(configure(&[], &[]));
+        assert!(!crate::lumen_status().scanning);
+        assert!(crate::FILES.read().unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn local_ignore_files_reload_and_stay_relative() {
+        let dir = std::env::temp_dir().join(format!("lumen-rules-{}", std::process::id()));
+        let project = dir.join("project");
+        fs::create_dir_all(project.join(".git/info")).unwrap();
+        fs::write(dir.join("keep"), []).unwrap();
+        fs::write(project.join("private"), []).unwrap();
+        fs::write(project.join("keep"), []).unwrap();
+        fs::write(project.join(".gitignore"), "/keep\n").unwrap();
+        fs::write(project.join(".git/info/internal"), []).unwrap();
+        let index = FileIndex::start(
+            vec![dir.clone(), project.join(".git/info")],
+            Exclusions::new(vec![], vec![]).unwrap(),
+            None,
+            false,
+        );
+        let visible = [("keep", false), ("project", true)];
+        wait_for(
+            &index,
+            &[("keep", false), ("project", true), ("private", false)],
+        );
+        fs::write(project.join(".git/info/exclude"), "private\n").unwrap();
+        wait_for(&index, &visible);
+        fs::remove_file(project.join(".gitignore")).unwrap();
+        wait_for(
+            &index,
+            &[("keep", false), ("project", true), ("keep", false)],
+        );
+        fs::write(project.join(".gitignore"), "keep\n*.secret\n").unwrap();
+        wait_for(&index, &visible);
+        fs::write(project.join("late.secret"), []).unwrap();
+        fs::write(project.join("public"), []).unwrap();
+        wait_for(
+            &index,
+            &[("keep", false), ("project", true), ("public", false)],
+        );
+        drop(index);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exclusion_patterns_match_names_and_directory_paths() {
+        assert!(Exclusions::new(vec![], vec!["broken[".into()]).is_none());
+        let rules = Exclusions::new(
+            vec![],
+            vec![
+                "**/.raycast*/worktrees/**".into(),
+                "**/.local/share/opencode/worktree/**".into(),
+                "**/Library/Application Support/**".into(),
+                "**/Mobile Documents/**/Application Support/**".into(),
+                "**/[Cc]aches/**".into(),
+            ],
+        )
+        .unwrap();
+        for path in [
+            "/Users/me/.raycast/worktrees",
+            "/Users/me/.raycast-beta/worktrees",
+            "/Users/me/.local/share/opencode/worktree",
+            "/Users/me/Library/Application Support",
+            "/Mobile Documents/Project/Data/Application Support",
+            "/data/caches",
+            "/Caches",
+        ] {
+            assert!(rules.contains(Path::new(path), true), "{path}");
+            assert!(!rules.contains(Path::new(path), false));
+        }
+        assert!(!rules.contains(Path::new("/data/Application Support"), true));
+    }
+
+    #[test]
+    fn names_follow_ignore_rules_and_directory_moves() {
+        let dir = std::env::temp_dir().join(format!("lumen-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        for folder in [
+            "Notes",
+            "node_modules",
+            ".hidden",
+            "Skip.app",
+            "Mixed.App",
+            "Ignored",
+        ] {
+            fs::create_dir(dir.join(folder)).unwrap();
+            fs::write(dir.join(folder).join("文件.MD"), []).unwrap();
+        }
+        fs::write(dir.join(".gitignore"), "Ignored/\n*.log\n").unwrap();
+        fs::write(dir.join(".ignore"), "*.tmp\n").unwrap();
+        fs::write(dir.join("Notes/x.tmp"), []).unwrap();
+        symlink(dir.join("Notes"), dir.join("Alias")).unwrap();
+        let index = FileIndex::start(
+            vec![dir.clone()],
+            Exclusions::new(vec![], vec!["*.temp".into(), "**/temp/**".into()]).unwrap(),
+            None,
+            false,
+        );
+        wait_for(&index, &[("notes", true), ("文件.md", false)]);
+        assert_eq!(index.status().count, 2);
+        assert_eq!(index.status().errors, 0);
+        assert_eq!(
+            index.is_directory(dir.join("Notes").canonicalize().unwrap().to_str().unwrap()),
+            Some(true)
+        );
+        let mut visited = 0;
+        index.visit("", 1, |_, _, _, _| visited += 1);
+        assert_eq!(visited, 0);
+        let revision = index.status().revision;
+        fs::rename(dir.join("Notes"), dir.join("New")).unwrap();
+        wait_for(&index, &[("new", true), ("文件.md", false)]);
+        assert!(index.status().revision > revision);
+        fs::write(dir.join("New/a.log"), []).unwrap();
+        fs::write(dir.join("New/b.temp"), []).unwrap();
+        fs::create_dir(dir.join("New/temp")).unwrap();
+        fs::write(dir.join("New/temp/hidden"), []).unwrap();
+        fs::write(dir.join("New/B.txt"), []).unwrap();
+        wait_for(
+            &index,
+            &[("new", true), ("b.txt", false), ("文件.md", false)],
+        );
+        fs::remove_dir_all(dir.join("New")).unwrap();
+        wait_for(&index, &[]);
+        drop(index);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

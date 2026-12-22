@@ -1,0 +1,219 @@
+import AppKit
+
+@MainActor func waitForSearch(_ history: ClipboardHistory) async throws {
+    let deadline = Date().addingTimeInterval(30)
+    while history.searching && Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+    precondition(!history.searching && history.error == nil)
+}
+
+@MainActor func testClipboardHistory(directory: URL) async throws {
+    let root = directory.appendingPathComponent(UUID().uuidString)
+    let board = NSPasteboard.withUniqueName()
+    defer {
+        board.releaseGlobally()
+        try? FileManager.default.removeItem(at: root)
+    }
+    func openStore() throws -> Store { try Store(directory: root) { _ in preconditionFailure("Unexpected Keychain request") } }
+    var timestamp = Date().addingTimeInterval(-3600)
+    func fixture(_ text: String, from source: String = "Lumen Tests") -> Clip {
+        board.clearContents()
+        precondition(board.setString(text, forType: .string))
+        var clip = Clip.read(from: board, source: source, bundleID: "local.lumen.tests")!
+        timestamp.addTimeInterval(1)
+        clip.date = timestamp
+        return clip
+    }
+
+    let store = try openStore()
+    let history = try ClipboardHistory(store: store, board: board)
+    precondition(!history.enabled && history.style == .list)
+    precondition(history.retentionDays == 30 && history.pollInterval == nil)
+    _ = fixture("before enabling")
+    try history.setEnabled(true)
+    precondition(history.pollInterval == 0.3)
+    history.poll()
+    precondition(history.clips.isEmpty && history.error == nil)
+    let sample = " 模拟字段\n"
+    try history.copySensitive(sample)
+    let firstVersion = board.changeCount
+    precondition(board.string(forType: .string) == sample)
+    precondition(board.types?.contains(.init("org.nspasteboard.ConcealedType")) == true)
+    precondition(board.types?.contains(.init("org.nspasteboard.TransientType")) == true)
+    precondition(Clip.read(from: board, source: "Lumen Tests", bundleID: nil) == nil)
+    history.poll()
+    precondition(history.clips.isEmpty)
+    do {
+        try history.copySensitive("")
+        preconditionFailure("Empty fields must not replace the clipboard")
+    } catch is LumenError {}
+    precondition(board.changeCount == firstVersion)
+    try history.copySensitive("second")
+    history.clearSensitive(ifCurrent: firstVersion)
+    precondition(board.string(forType: .string) == "second")
+    history.clearSensitive(ifCurrent: board.changeCount)
+    precondition(board.string(forType: .string) == nil)
+    try history.copySensitive(sample)
+    _ = fixture("ordinary")
+    history.clearSensitive()
+    precondition(board.string(forType: .string) == "ordinary")
+    try history.setStyle(.cards)
+    let first = fixture("流光一闪")
+    try history.record(first)
+    try history.pin(ClipSummary(first))
+    let earlier = fixture("保留早期记录")
+    try history.record(earlier)
+    let duplicate = fixture(first.text, from: "Updated Source")
+    try history.record(duplicate)
+    precondition(history.clips.count == 2 && history.clips[0].pinned && history.clips[0].id == duplicate.id)
+    let email = fixture("hello@example.org")
+    let color = fixture("#FFAABB")
+    try history.record(email)
+    try history.record(color)
+    let expected = [duplicate.id, color.id, email.id, earlier.id]
+    precondition(history.clips.map(\.id) == expected)
+
+    try history.setEnabled(false)
+    _ = fixture("while paused")
+    history.poll()
+    try history.setEnabled(true)
+    history.poll()
+    precondition(history.clips.map(\.id) == expected && history.error == nil)
+
+    let restored = try ClipboardHistory(store: openStore(), board: board)
+    restored.load()
+    precondition(restored.enabled && restored.style == .cards && restored.clips.map(\.id) == expected)
+    restored.pinnedOnly = true
+    restored.query = "  UPDATED 流光 "
+    try await waitForSearch(restored)
+    precondition(restored.results.map(\.id) == [duplicate.id])
+    restored.kind = .email
+    try await waitForSearch(restored)
+    precondition(restored.results.isEmpty && restored.selected == nil)
+    restored.pinnedOnly = false
+    restored.query = "EXAMPLE"
+    try await waitForSearch(restored)
+    precondition(restored.results.map(\.id) == [email.id])
+    restored.query = ""
+    restored.kind = nil
+    try await waitForSearch(restored)
+    for (term, ids) in [("Lumen", [color.id, email.id, earlier.id]),
+                        ("Lumen 测试", []), ("lumen", [color.id, email.id, earlier.id]),
+                        ("LUMEN 早期", [earlier.id]), ("流光", [duplicate.id])] {
+        restored.query = term
+        try await waitForSearch(restored)
+        precondition(restored.resultIDs == ids)
+    }
+    restored.query = ""
+    restored.move(-1)
+    precondition(restored.selectedID == earlier.id)
+    restored.move(-1)
+    precondition(restored.selectedID == email.id)
+    precondition(restored.copy(ClipSummary(email), plain: true) && board.string(forType: .string) == email.text)
+    restored.poll()
+    precondition(restored.clips.map(\.id) == expected)
+
+    try restored.delete(ClipSummary(earlier))
+    precondition(restored.selectedID == email.id)
+    try restored.delete(ClipSummary(email))
+    precondition(restored.selectedID == color.id)
+    try restored.clear()
+    precondition(restored.clips.isEmpty && restored.results.isEmpty && restored.selected == nil)
+    try restored.setEnabled(false)
+    let reopened = try ClipboardHistory(store: openStore(), board: board)
+    reopened.load()
+    precondition(!reopened.enabled && reopened.clips.isEmpty && reopened.error == nil)
+
+    precondition(ClipboardHistory.retentionOptions == [0, 1, 7, 14, 30, 31, 90, 365] && reopened.retentionDays == 30)
+    timestamp = Date(timeIntervalSince1970: 1000)
+    let pinned = fixture("保留置顶")
+    try reopened.record(pinned)
+    try reopened.pin(ClipSummary(pinned))
+    for days in ClipboardHistory.retentionOptions.dropFirst() {
+        try reopened.setRetentionDays(0)
+        let due = fixture("到期"), later = fixture("晚一秒到期")
+        try reopened.record(due)
+        try reopened.record(later)
+        let boundary = due.date.addingTimeInterval(Double(days) * 86_400)
+        try reopened.removeExpired(now: boundary.addingTimeInterval(1))
+        precondition(reopened.clips.count == 3)
+        try reopened.setRetentionDays(days, now: boundary)
+        precondition(reopened.clips.map(\.id) == [pinned.id, later.id])
+        try reopened.removeExpired(now: boundary.addingTimeInterval(1))
+        precondition(reopened.clips.map(\.id) == [pinned.id] && reopened.results.map(\.id) == [pinned.id])
+    }
+    do {
+        try reopened.setRetentionDays(2)
+        preconditionFailure("Unsupported retention interval")
+    } catch {}
+    let persisted = try openStore().get("clipboard_retention_days")
+    precondition(reopened.retentionDays == 365 && persisted == "365")
+
+    // The app may restart while recording is paused and the panel is never opened.
+    try openStore().saveClip(fixture("退出期间过期"))
+    let paused = try ClipboardHistory(store: openStore(), board: board)
+    let retained = try openStore().loadClips()
+    precondition(!paused.enabled && paused.retentionDays == 365 && paused.error == nil)
+    precondition(paused.pollInterval == nil)
+    precondition(retained.map(\.id) == [pinned.id])
+
+    try paused.setRetentionDays(30)
+    let unpinned = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+    var recent = fixture("置顶之后复制")
+    recent.date = unpinned.addingTimeInterval(-1)
+    try paused.record(recent)
+    try paused.pin(ClipSummary(retained[0]), now: unpinned)
+    precondition(paused.pollInterval == 60 && paused.selected?.date == unpinned)
+    precondition(paused.resultIDs == [pinned.id, recent.id])
+    let afterRestart = try ClipboardHistory(store: openStore(), board: board)
+    let original = try afterRestart.fullClip(pinned.id)
+    precondition(original.date == unpinned && !original.pinned && original.text == pinned.text)
+    precondition(afterRestart.selected?.date == unpinned && afterRestart.clips.first?.date == unpinned)
+    let version = board.changeCount
+    let deadline = unpinned.addingTimeInterval(30 * 86_400)
+    try paused.removeExpired(now: deadline.addingTimeInterval(-1))
+    precondition(paused.clips.count == 1)
+    paused.poll(now: deadline)
+    precondition(paused.clips.isEmpty && board.changeCount == version)
+    try paused.setRetentionDays(0)
+    precondition(paused.pollInterval == nil)
+    let old = fixture("永不清理")
+    try paused.record(old)
+    let unlimited = try ClipboardHistory(store: openStore(), board: board)
+    unlimited.load()
+    unlimited.poll(now: .distantFuture)
+    precondition(unlimited.retentionDays == 0 && unlimited.selected?.id == old.id)
+
+    let count = 103
+    let tail = "尾部唯一检索词"
+    try autoreleasepool {
+        let batch = try ClipboardHistory(store: openStore(), board: board)
+        batch.load()
+        let body = String(repeating: "x", count: 640 * 1024)
+        for index in 0..<count {
+            try autoreleasepool { try batch.record(fixture("\(index)-\(body)\(index == 0 ? tail : "")")) }
+        }
+        precondition(batch.clips.count == count + 1 && batch.clips.last?.id == old.id)
+        precondition(batch.clips.reduce(0) { $0 + $1.byteCount } > 64 * 1024 * 1024)
+    }
+    let reloaded = try ClipboardHistory(store: openStore(), board: board)
+    reloaded.load()
+    precondition(reloaded.clips.count == count + 1 && reloaded.clips.last?.id == old.id)
+    let firstPage = reloaded.results.count
+    precondition((1...70).contains(firstPage) && reloaded.resultCount == count + 1)
+    reloaded.loadMore(ifNear: reloaded.results.last!.id)
+    precondition(reloaded.results.count > firstPage && reloaded.result(at: firstPage)?.id == reloaded.clips[firstPage].id)
+
+    reloaded.query = old.text
+    try await waitForSearch(reloaded)
+    precondition(reloaded.resultCount == 1 && reloaded.selected?.id == old.id)
+    reloaded.query = tail
+    try await waitForSearch(reloaded)
+    precondition(reloaded.resultCount == 1 && reloaded.selected?.id == reloaded.clips[count - 1].id)
+    let summary = reloaded.selected!
+    precondition(summary.text.count <= 260 && !summary.text.contains(tail))
+    let full = try reloaded.fullClip(summary.id)
+    let preview = try await reloaded.store.clipReader().previewText(summary.id)
+    precondition(preview == full.text)
+    precondition(full.text.hasPrefix("0-") && full.text.hasSuffix(tail) && full.text.utf8.count == 640 * 1024 + 2 + tail.utf8.count)
+    precondition(reloaded.copy(summary, plain: true) && board.string(forType: .string) == full.text)
+}

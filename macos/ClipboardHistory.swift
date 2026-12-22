@@ -1,0 +1,425 @@
+import AppKit
+import ImageIO
+import Observation
+
+enum ClipboardStyle: String, CaseIterable { case list, cards }
+
+private extension ClipHeader {
+    func precedes(_ other: Self) -> Bool {
+        pinned != other.pinned ? pinned : date > other.date
+    }
+}
+
+@MainActor @Observable
+final class ClipboardHistory {
+    static let retentionOptions = [0, 1, 7, 14, 30, 31, 90, 365]
+    private(set) var retentionDays: Int
+    @ObservationIgnored private var nextCleanup = Date.distantPast
+    let store: Store
+    private let board: NSPasteboard
+    private var change: Int?
+    @ObservationIgnored private var sensitiveChange: Int?
+    private var loaded = false
+    private(set) var hasLegacyClips = false
+    private var workers: [Clip.Extraction: (id: UUID, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var failed = Set<UUID>()
+    var indexingIDs: [UUID] { workers.values.map(\.id) }
+    private(set) var enabled: Bool
+    private(set) var style: ClipboardStyle
+    private(set) var clips: [ClipHeader] = []
+    private(set) var results: [ClipSummary] = []
+    private(set) var resultOffset = 0
+    private(set) var resultIDs: [UUID] = []
+    var resultCount: Int { resultIDs.count }
+    private let pageSize = 32
+    @ObservationIgnored private var browsing: Bool
+    @ObservationIgnored private var searchTask: Task<Void, Never>?
+    private(set) var searching = false
+    private let images = ClipboardThumbnails()
+    var shortcut: Shortcut?
+    var error: String?
+    var query = "" { didSet { filter(previousQuery: oldValue) } }
+    var kind: ClipKind? { didSet { filter() } }
+    var pinnedOnly = false { didSet { filter() } }
+    var selectedID: UUID?
+    var selected: ClipSummary? {
+        guard let selectedID else { return nil }
+        return results.first { $0.id == selectedID } ?? (try? store.summary(selectedID))
+    }
+
+    init(store: Store, board: NSPasteboard = .general, browsing: Bool = true) throws {
+        self.store = store
+        self.board = board
+        self.browsing = browsing
+        enabled = try store.get("clipboard_enabled") == "1"
+        style = try ClipboardStyle(rawValue: store.get("clipboard_style")) ?? .list
+        let days = try Int(store.get("clipboard_retention_days")) ?? 0
+        retentionDays = Self.retentionOptions.contains(days) ? days : 0
+        if enabled { change = board.changeCount }
+        if enabled || retentionDays > 0 { load() }
+    }
+
+    func load(migrate: Bool = false) {
+        guard !loaded || migrate else { return }
+        do {
+            clips = try store.loadHeaders(migrate: migrate)
+            hasLegacyClips = try store.hasLegacyClips()
+            loaded = true
+            error = nil
+            sortAndFilter()
+            defer { indexNext() }
+            try removeExpired()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func setEnabled(_ on: Bool) throws {
+        try store.set("clipboard_enabled", on ? "1" : "0")
+        enabled = on
+        // Never import the previous clipboard, including anything copied while paused.
+        change = on ? board.changeCount : nil
+        error = nil
+        if on {
+            failed.removeAll()
+            load()
+            indexNext()
+        } else {
+            for worker in workers.values { worker.task.cancel() }
+        }
+    }
+
+    func setStyle(_ style: ClipboardStyle) throws {
+        try store.set("clipboard_style", style.rawValue)
+        self.style = style
+    }
+
+    func expiredIDs(after days: Int, now: Date = .now) -> [UUID] {
+        guard days > 0 else { return [] }
+        let cutoff = now.addingTimeInterval(-Double(days) * 86_400)
+        return clips.compactMap { !$0.pinned && $0.date <= cutoff ? $0.id : nil }
+    }
+
+    func setRetentionDays(_ days: Int, now: Date = .now) throws {
+        guard Self.retentionOptions.contains(days) else { throw LumenError("不支持此清理周期。") }
+        if days > 0 && !loaded {
+            load()
+            guard loaded else { throw LumenError("无法加载剪贴板历史，清理设置未更改。") }
+        }
+        try remove(expiredIDs(after: days, now: now), retentionDays: days)
+        retentionDays = days
+    }
+
+    private func remove(_ ids: [UUID], retentionDays: Int? = nil) throws {
+        try store.removeClips(ids, retentionDays: retentionDays)
+        guard !ids.isEmpty else { return }
+        cancelIndexing(ids)
+        let removed = Set(ids)
+        clips.removeAll { removed.contains($0.id) }
+        filter(preserveSelection: true)
+    }
+
+    func removeExpired(now: Date = .now) throws {
+        guard retentionDays > 0 else { return }
+        try remove(expiredIDs(after: retentionDays, now: now))
+    }
+
+    var pollInterval: TimeInterval? {
+        if enabled { return 0.3 }
+        return retentionDays > 0 && clips.last?.pinned == false ? 60 : nil
+    }
+
+    func poll(now: Date = .now) {
+        if retentionDays > 0 && now >= nextCleanup {
+            nextCleanup = now.addingTimeInterval(60)
+            do { try removeExpired(now: now) } catch { self.error = error.localizedDescription }
+        }
+        guard enabled else { return }
+        let version = board.changeCount
+        guard change != version else { return }
+        change = version
+        if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny {
+            error = "请在系统设置中允许 Lumen 读取剪贴板"
+            return
+        }
+        let app = NSWorkspace.shared.frontmostApplication
+        guard let item = Clip.read(from: board, source: app?.localizedName ?? "未知应用", bundleID: app?.bundleIdentifier),
+              board.changeCount == version else { return }
+        do { try record(item) } catch { self.error = error.localizedDescription }
+    }
+
+    func record(_ item: Clip) throws {
+        load()
+        guard loaded else { return }
+        var next = item
+        var header = ClipHeader(item)
+        let duplicates = clips.filter { $0.fingerprint == header.fingerprint }
+        let removed = duplicates.map(\.id)
+        if !duplicates.isEmpty {
+            next.pinned = duplicates.contains(where: \.pinned)
+            header.pinned = next.pinned
+            if next.kind != .files, header.extraction != nil,
+               let cachedID = duplicates.first(where: { $0.extraction == nil })?.id,
+               let cached = try store.summary(cachedID).extractedText {
+                next.extractedText = cached
+                header.extraction = nil
+            }
+        }
+        try store.saveClip(next, header: header, removing: removed.filter { $0 != next.id })
+        if !removed.isEmpty {
+            cancelIndexing(removed)
+            clips.removeAll { $0.fingerprint == header.fingerprint }
+        }
+        let index = clips.firstIndex { !$0.precedes(header) } ?? clips.endIndex
+        clips.insert(header, at: index)
+        error = nil
+        if header.extraction != nil { indexNext(fresh: next) }
+        filter()
+    }
+
+    private func cancelIndexing(_ ids: [UUID]) {
+        failed.subtract(ids)
+        for worker in workers.values where ids.contains(worker.id) { worker.task.cancel() }
+    }
+
+    private func indexNext(fresh: Clip? = nil) {
+        guard enabled else { return }
+        // A long PDF must not hold up a new screenshot. Pinning only affects display order.
+        for kind in Clip.Extraction.allCases where workers[kind] == nil {
+            let pending = clips.lazy.filter { $0.extraction == kind && !self.failed.contains($0.id) }
+            guard let header = pending.max(by: { $0.date < $1.date }) else { continue }
+            let reader: Store.ClipReader
+            do { reader = try store.clipReader() }
+            catch { self.error = error.localizedDescription; return }
+            let captured = fresh?.id == header.id ? fresh : nil
+            let task = Task.detached(priority: .utility) { [weak self] in
+                let item = try? autoreleasepool {
+                    try Task.checkCancellation()
+                    var clip = try captured ?? reader.original(header.id)
+                    clip.extractedText = try clip.extract()
+                    return clip
+                }
+                await self?.finishIndexing(kind, item: item)
+            }
+            workers[kind] = (header.id, task)
+        }
+    }
+
+    private func finishIndexing(_ kind: Clip.Extraction, item: Clip?) {
+        guard let id = workers.removeValue(forKey: kind)?.id else { return }
+        defer { indexNext() }
+        guard enabled, !Task.isCancelled, let index = clips.firstIndex(where: { $0.id == id }) else { return }
+        do {
+            guard var item else { throw LumenError("内容提取失败，恢复记录或重启时将重试。") }
+            var header = clips[index]
+            item.pinned = header.pinned
+            item.date = header.date
+            header.extraction = nil
+            try store.updateExtraction(item, header: header)
+            clips[index] = header
+            if let row = results.firstIndex(where: { $0.id == id }) { results[row] = ClipSummary(item) }
+            filter(preserveSelection: true)
+        } catch {
+            failed.insert(id)
+            self.error = error.localizedDescription
+        }
+    }
+
+    func pin(_ item: ClipSummary, now: Date = .now) throws {
+        guard let index = clips.firstIndex(where: { $0.id == item.id }) else { return }
+        var header = clips[index]
+        header.pinned.toggle()
+        if !header.pinned { header.date = now }
+        let updated = try store.updatePin(header)
+        clips[index] = header
+        if let row = results.firstIndex(where: { $0.id == item.id }) { results[row] = updated }
+        selectedID = item.id
+        sortAndFilter(preserveSelection: true)
+    }
+
+    func delete(_ item: ClipSummary) throws {
+        let index = resultIDs.firstIndex(of: item.id) ?? 0
+        try remove([item.id])
+        if !resultIDs.isEmpty { select(min(index, resultIDs.count - 1)) }
+    }
+
+    func clear() throws {
+        try remove(clips.map(\.id))
+        error = nil
+    }
+
+    func fullClip(_ id: UUID) throws -> Clip { try store.clip(id) }
+
+    func thumbnail(for id: UUID, maxPixelSize: Int) async -> CGImage? {
+        guard let reader = try? store.clipReader() else { return nil }
+        return await images.thumbnail(reader, id: id, size: maxPixelSize)
+    }
+
+    func copy(_ item: ClipSummary, plain: Bool) -> Bool {
+        do {
+            guard try fullClip(item.id).write(to: board, plain: plain) else { return false }
+            change = board.changeCount
+            return true
+        } catch { self.error = error.localizedDescription; return false }
+    }
+
+    var pasteboardVersion: Int { board.changeCount }
+
+    func copySensitive(_ value: String) throws {
+        guard !value.isEmpty else { throw LumenError("该字段为空。") }
+        let item = NSPasteboardItem()
+        let failure = LumenError("无法复制到剪贴板。")
+        guard item.setString(value, forType: .string),
+              item.setData(Data(), forType: .init("org.nspasteboard.ConcealedType")),
+              item.setData(Data(), forType: .init("org.nspasteboard.TransientType")) else { throw failure }
+        board.prepareForNewContents(with: .currentHostOnly)
+        guard board.writeObjects([item]) else { throw failure }
+        let version = board.changeCount
+        change = version
+        sensitiveChange = version
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(90))
+            self?.clearSensitive(ifCurrent: version)
+        }
+    }
+
+    func clearSensitive(ifCurrent version: Int? = nil) {
+        guard let sensitiveChange, version == nil || version == sensitiveChange else { return }
+        self.sensitiveChange = nil
+        if board.changeCount == sensitiveChange { board.clearContents() }
+    }
+
+    func openPanel() {
+        browsing = false
+        load()
+        query = ""
+        kind = nil
+        pinnedOnly = false
+        browsing = true
+        filter()
+    }
+
+    func closePanel() {
+        browsing = false
+        query = ""
+        kind = nil
+        pinnedOnly = false
+        searchTask?.cancel()
+        searchTask = nil
+        searching = false
+        resultIDs = []
+        results = []
+        selectedID = nil
+    }
+
+    private func sortAndFilter(preserveSelection: Bool = false) {
+        clips.sort { $0.precedes($1) }
+        filter(preserveSelection: preserveSelection)
+    }
+
+    private func filter(preserveSelection: Bool = false, previousQuery: String? = nil) {
+        guard browsing else { return }
+        searchTask?.cancel()
+        searchTask = nil
+        let previous = preserveSelection ? selectedID : nil
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // Only a completed, unfiltered search can narrow the next encrypted lookup.
+        var candidates: [UUID]?
+        if let previousQuery, !searching, error == nil, kind == nil, !pinnedOnly,
+           (1...256).contains(resultCount) {
+            let prefix = previousQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !prefix.isEmpty && term.utf8.starts(with: prefix.utf8) { candidates = resultIDs }
+        }
+        searching = !term.isEmpty && !clips.isEmpty
+        guard searching else { return display(matches: nil, previous: previous) }
+        resultIDs = []
+        results = []
+        selectedID = nil
+        searchTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(35))
+                guard let reader = try self?.store.clipReader() else { return }
+                let matches = try await reader.matches(term, within: candidates)
+                try Task.checkCancellation()
+                self?.display(matches: matches, previous: previous)
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.error = error.localizedDescription
+            }
+            self?.searching = false
+        }
+    }
+
+    private func display(matches: Set<UUID>?, previous: UUID?) {
+        resultIDs = clips.compactMap { clip in
+            if pinnedOnly && !clip.pinned || kind != nil && kind != clip.kind { return nil }
+            return matches?.contains(clip.id) == false ? nil : clip.id
+        }
+        let index = previous.flatMap { resultIDs.firstIndex(of: $0) } ?? 0
+        let start = max(0, index - pageSize / 2)
+        show(start..<min(start + pageSize, resultCount))
+        selectedID = previous.flatMap { id in results.contains { $0.id == id } ? id : nil } ?? results.first?.id
+    }
+
+    private func show(_ range: Range<Int>) {
+        let existing = Dictionary(uniqueKeysWithValues: results.map { ($0.id, $0) })
+        do {
+            results = try resultIDs[range].map { try existing[$0] ?? store.summary($0) }
+            resultOffset = range.lowerBound
+        } catch {
+            results = []
+            selectedID = nil
+            self.error = error.localizedDescription
+        }
+    }
+
+    // Keep at most three pages, including the overlap needed when scrolling backwards.
+    func loadMore(ifNear id: UUID) {
+        guard let row = results.firstIndex(where: { $0.id == id }) else {
+            guard let index = resultIDs.firstIndex(of: id) else { return }
+            let start = max(0, index - pageSize)
+            show(start..<min(resultCount, start + 3 * pageSize))
+            return
+        }
+        let end = resultOffset + results.count
+        if row >= results.count - 4 && end < resultCount {
+            let next = min(end + pageSize, resultCount)
+            show(max(0, next - 3 * pageSize)..<next)
+        } else if row < 4 && resultOffset > 0 {
+            let start = max(0, resultOffset - pageSize)
+            show(start..<min(end, start + 3 * pageSize))
+        }
+    }
+
+    func result(at index: Int) -> ClipSummary? {
+        guard resultIDs.indices.contains(index) else { return nil }
+        if results.indices.contains(index - resultOffset) { return results[index - resultOffset] }
+        return try? store.summary(resultIDs[index])
+    }
+
+    private func select(_ index: Int) {
+        guard resultIDs.indices.contains(index) else { return }
+        if !results.indices.contains(index - resultOffset) {
+            let start = max(0, index - pageSize / 2)
+            show(start..<min(start + pageSize, resultCount))
+        }
+        selectedID = resultIDs[index]
+    }
+
+    func move(_ offset: Int) {
+        guard resultCount > 0 else { return }
+        let index = selectedID.flatMap { resultIDs.firstIndex(of: $0) } ?? 0
+        select((index + offset + resultCount) % resultCount)
+    }
+}
+
+private actor ClipboardThumbnails {
+    func thumbnail(_ reader: Store.ClipReader, id: UUID, size: Int) -> CGImage? {
+        autoreleasepool {
+            guard !Task.isCancelled, let data = try? reader.original(id).imageData,
+                  !Task.isCancelled, let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+            let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                                           kCGImageSourceThumbnailMaxPixelSize: size,
+                                           kCGImageSourceCreateThumbnailWithTransform: true]
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+        }
+    }
+}
