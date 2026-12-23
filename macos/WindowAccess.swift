@@ -1,5 +1,6 @@
 import ApplicationServices
 import Foundation
+import os
 
 final class WindowAccess {
     private let app: AXUIElement
@@ -9,6 +10,9 @@ final class WindowAccess {
     private let enhanced = "AXEnhancedUserInterface" as CFString
     private var restoreEnhanced = false
     private var chrome: ChromeBounds?
+    var slide = false
+    private var constrainedSize = CGSize.zero
+    private let adjusted = OSAllocatedUnfairLock<CGRect?>(initialState: nil)
     var usesChromeBounds: Bool { chrome != nil }
 
     struct PermissionDenied: LocalizedError {
@@ -32,6 +36,10 @@ final class WindowAccess {
     func refreshFrame() throws {
         frame = try Self.readFrame(element)
         last = frame
+    }
+
+    func matchesAdjustment(_ next: WindowAccess) -> Bool {
+        CFEqual(element, next.element) && adjusted.withLock { $0 } == next.frame
     }
 
     private func attribute(_ object: AXUIElement, _ key: String) -> CFTypeRef? {
@@ -113,11 +121,11 @@ final class WindowAccess {
         try Self.check(AXUIElementSetAttributeValue(element, key as CFString, value), "无法调整当前窗口。")
     }
 
-    func selectChromeWindow(pid: pid_t, target: CGRect) -> Bool {
-        guard let bounds = ChromeBounds(pid: pid, frame: frame, target: target),
-              attribute(element, kAXMainAttribute) as? Bool == true, isFocused else { return false }
+    func selectChromeWindow(pid: pid_t, target: CGRect, reusing cached: ChromeBounds?) -> ChromeBounds? {
+        guard let bounds = ChromeBounds(pid: pid, frame: frame, target: target, reusing: cached),
+              attribute(element, kAXMainAttribute) as? Bool == true, isFocused else { return nil }
         chrome = bounds
-        return true
+        return bounds
     }
 
     func prepare(for target: CGRect) throws {
@@ -144,7 +152,14 @@ final class WindowAccess {
 
     deinit { restore() }
 
-    func move(to next: CGRect, final: Bool = false) throws {
+    static func position(_ next: CGRect, fitting size: CGSize, in bounds: CGRect) -> CGPoint {
+        var point = next.origin
+        if size.width > next.width { point.x = min(point.x, max(bounds.minX, bounds.maxX - size.width)) }
+        if size.height > next.height { point.y = min(point.y, max(bounds.minY, bounds.maxY - size.height)) }
+        return point
+    }
+
+    func move(to next: CGRect, in bounds: CGRect, final: Bool = false) throws {
         if chrome != nil {
             guard final || next != last else { return }
             try chrome?.update(next, final: final)
@@ -152,22 +167,38 @@ final class WindowAccess {
             return
         }
         var size = next.size
-        var origin = next.origin
+        var origin = Self.position(next, fitting: constrainedSize, in: bounds)
         // Make room before growing a window pinned to the bottom or right edge.
-        let growing = size.height > last.height || size.width > last.width
-        if growing && origin != last.origin { try set(kAXPositionAttribute, AXValueCreate(.cgPoint, &origin)) }
-        if size != last.size { try set(kAXSizeAttribute, AXValueCreate(.cgSize, &size)) }
-        if !growing && origin != last.origin { try set(kAXPositionAttribute, AXValueCreate(.cgPoint, &origin)) }
-        last = next
+        let moveFirst = slide || size.height > last.height || size.width > last.width
+        if moveFirst && origin != last.origin {
+            try set(kAXPositionAttribute, AXValueCreate(.cgPoint, &origin))
+            last.origin = origin
+        }
+        if size != last.size {
+            try set(kAXSizeAttribute, AXValueCreate(.cgSize, &size))
+            // Only constrain the position. Terminal windows may round each resize to a character grid.
+            let right = size.width < last.width && next.minX > frame.minX
+            let down = size.height < last.height && next.minY > frame.minY
+            if !final && (right || down) {
+                let actual = try Self.readFrame(element)
+                if right { constrainedSize.width = actual.width > size.width ? actual.width : 0 }
+                if down { constrainedSize.height = actual.height > size.height ? actual.height : 0 }
+                origin = Self.position(next, fitting: constrainedSize, in: bounds)
+                if actual.width < last.width { constrainedSize.width = 0 }
+                if actual.height < last.height { constrainedSize.height = 0 }
+            }
+        }
+        if origin != last.origin { try set(kAXPositionAttribute, AXValueCreate(.cgPoint, &origin)) }
+        last = CGRect(origin: origin, size: size)
     }
 
     func apply(_ target: CGRect, in bounds: CGRect) throws {
-        do { try move(to: target, final: true) }
+        do { try move(to: target, in: bounds, final: true) }
         catch where chrome != nil {
             restore()
             try refreshFrame()
             try prepare(for: target)
-            try move(to: target)
+            try move(to: target, in: bounds, final: true)
         }
         var size = target.size
         var origin = target.origin
@@ -188,8 +219,9 @@ final class WindowAccess {
         }
         if origin != actual.origin {
             try set(kAXPositionAttribute, AXValueCreate(.cgPoint, &origin))
-            _ = try Self.readFrame(element)
+            actual = try Self.readFrame(element)
         }
+        if actual.size != target.size { adjusted.withLock { [actual] in $0 = actual } }
     }
 }
 
@@ -198,10 +230,14 @@ struct ChromeBounds {
     private let property: NSAppleEventDescriptor
     private var pending = 0
 
-    init?(pid: pid_t, frame: CGRect, target: CGRect) {
+    init?(pid: pid_t, frame: CGRect, target: CGRect, reusing cached: Self?) {
         events = ApplicationEvents(pid: pid, timeout: 0.12)
-        guard let expected = Self.rectangle(frame), Self.rectangle(target) != nil,
-              let window = try? events.frontWindow(), window.descriptorType == typeObjectSpecifier,
+        guard let expected = Self.rectangle(frame), Self.rectangle(target) != nil else { return nil }
+        if let cached, cached.events.pid == pid {
+            property = cached.property
+            return
+        }
+        guard let window = try? events.frontWindow(), window.descriptorType == typeObjectSpecifier,
               window.forKeyword(AEKeyword(keyAEKeyForm))?.enumCodeValue == OSType(formUniqueID),
               window.forKeyword(AEKeyword(keyAEDesiredClass))?.typeCodeValue == OSType(cWindow),
               let bounds = try? events.property("pbnd", of: window),

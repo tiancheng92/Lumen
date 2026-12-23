@@ -7,6 +7,7 @@ extension SearchPanel {
     var canPaste: Bool { previousApp != nil && AXIsProcessTrusted() }
 
     func use(_ clip: ClipSummary, copyOnly: Bool = false, plain: Bool = false) {
+        guard !history.searching else { return }
         guard history.copy(clip, plain: plain) else {
             history.error = "无法复制这条记录"
             return
@@ -35,7 +36,7 @@ extension SearchPanel {
     func handleClipboardKeyEquivalent(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
         guard flags == .command else { return false }
-        if event.keyCode == kVK_ANSI_Comma { clipboardSettings(); return true }
+        if event.keyCode == kVK_ANSI_Comma { launcher.showSettings(.clipboard); return true }
         if let value = event.charactersIgnoringModifiers, let n = Int(value),
            (1...9).contains(n), let item = history.result(at: n - 1) {
             use(item)

@@ -66,6 +66,13 @@ func testWeatherWidget() async throws {
     let recovered = try await retry.load("上海", retry: true).result.get()
     let attempts = await offline.urls.count
     precondition(attempts == 2 && recovered.temperature == reading.temperature)
+    for (code, expected) in [(URLError.Code.timedOut, WidgetWeatherService.Failure.timeout),
+                             (.cannotConnectToHost, .unavailable)] {
+        let failed = WidgetWeatherService { _ in throw URLError(code) }
+        guard case .failure(let error) = await failed.load("上海").result, error == expected else {
+            preconditionFailure("A timeout or unreachable service does not imply the Mac is offline")
+        }
+    }
     let malformed = WidgetWeatherService { _ in Data(#"{"daily":{}}"#.utf8) }
     guard case .failure(.unavailable) = await malformed.load("上海").result else {
         preconditionFailure("Incomplete weather data cannot be treated as zero degrees")

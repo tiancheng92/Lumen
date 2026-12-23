@@ -215,14 +215,14 @@ struct Clip: Identifiable, Codable, Sendable {
         }
     }
 
-    func extract() throws -> String {
+    func extract() async throws -> String {
         let result: String
         switch content {
-        case let .image(data, _, _, _): result = try ClipRecognition.image(data)
-        case let .files(urls): result = ClipDocuments.extract(urls, copiedAt: date)
+        case let .image(data, _, _, _): result = try await ClipRecognition.image(data)
+        case let .files(urls): result = await ClipDocuments.extract(urls, copiedAt: date)
         case let .document(data, type):
             switch NSPasteboard.PasteboardType(type) {
-            case .pdf: result = ClipRecognition.pdf(data)
+            case .pdf: result = await ClipRecognition.pdf(data)
             case .rtfd: result = NSAttributedString(rtfd: data, documentAttributes: nil)?.string ?? ""
             default: result = ClipMarkup.plainText(data)
             }

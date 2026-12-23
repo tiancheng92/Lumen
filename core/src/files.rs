@@ -16,7 +16,8 @@ use std::{
 
 struct Entry {
     text: Box<str>,
-    name_len: usize,
+    name_len: u16,
+    lowercase_chars: u8,
     mask: u32,
     directory: bool,
 }
@@ -28,30 +29,35 @@ fn byte_mask(text: &str) -> u32 {
 }
 
 impl Entry {
-    fn new(name: &str, directory: bool) -> Self {
+    fn new(name: &str, directory: bool) -> Option<Self> {
+        // Only a single filename component is stored, never a full path.
+        let name_len = u16::try_from(name.len()).ok()?;
         let mut text = name.to_lowercase();
         let mask = byte_mask(&text);
+        let lowercase_chars = text.chars().count().min(u8::MAX as usize) as u8;
         // Store a differing lowercase spelling after the original in the same allocation.
         if text != name {
             text.insert_str(0, name);
         }
-        Self {
+        Some(Self {
             text: text.into_boxed_str(),
-            name_len: name.len(),
+            name_len,
+            lowercase_chars,
             mask,
             directory,
-        }
+        })
     }
 
     fn name(&self) -> &str {
-        &self.text[..self.name_len]
+        &self.text[..usize::from(self.name_len)]
     }
 
     fn lowercase(&self) -> &str {
-        if self.name_len == self.text.len() {
+        let len = usize::from(self.name_len);
+        if len == self.text.len() {
             &self.text
         } else {
-            &self.text[self.name_len..]
+            &self.text[len..]
         }
     }
 }
@@ -88,16 +94,19 @@ impl State {
     }
 
     fn insert(&mut self, path: &str, directory: bool) {
+        let (parent, name) = split_path(path);
+        let Some(entry) = Entry::new(name, directory) else {
+            self.errors += 1;
+            return;
+        };
         let folders = self.folders_mut();
         if directory {
             folders.entry(prefix(path)).or_default();
         }
-        let (parent, name) = split_path(path);
         let children = match folders.get_mut(parent) {
             Some(children) => children,
             None => folders.entry(parent.to_owned()).or_default(),
         };
-        let entry = Entry::new(name, directory);
         if children.last().is_none_or(|last| last.name() < name) {
             children.push(entry);
         } else {
@@ -358,8 +367,28 @@ impl FileIndex {
         index
     }
 
-    pub fn visit(&self, query: &str, ticket: u64, mut f: impl FnMut(&str, &str, &str, bool)) {
-        let by_path = query.contains('/');
+    pub fn visit(
+        &self,
+        query: &str,
+        ticket: u64,
+        mut f: impl FnMut(&str, &str, &str, bool, usize),
+    ) {
+        if ticket != TICKET.load(Ordering::Relaxed) {
+            return;
+        }
+        let path_term = query
+            .split_whitespace()
+            .filter_map(|term| term.rfind('/').map(|i| (term, i + 1)))
+            .max_by_key(|(term, split)| (*split, term.len()))
+            .map(|(term, split)| {
+                let (parent, name) = term.split_at(split);
+                (
+                    memchr::memmem::Finder::new(term),
+                    parent,
+                    name,
+                    byte_mask(name),
+                )
+            });
         let required = query
             .split_whitespace()
             .map(byte_mask)
@@ -370,19 +399,56 @@ impl FileIndex {
         let order = state.order.get_or_init(|| path_order(&folders));
         for (folder, range) in order {
             let (parent, children) = folders[*folder];
-            let mut needed = required;
-            if by_path {
-                if parent.is_ascii() {
-                    folded.clear();
-                    folded.push_str(parent);
-                    folded.make_ascii_lowercase();
-                } else {
-                    folded = parent.to_lowercase();
+            let children = &children[range.clone()];
+            let Some((term, prefix, suffix, name_mask)) = &path_term else {
+                for entry in children {
+                    if ticket != TICKET.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if entry.mask & required == required {
+                        f(
+                            parent,
+                            entry.name(),
+                            entry.lowercase(),
+                            entry.directory,
+                            usize::from(entry.lowercase_chars),
+                        );
+                    }
                 }
-                needed &= !byte_mask(&folded);
+                continue;
+            };
+            let mut needed = 0;
+            let mut name_prefix = "";
+
+            if ticket != TICKET.load(Ordering::Relaxed) {
+                return;
+            }
+            let ascii = parent.is_ascii();
+            if ascii {
+                folded.clear();
+                folded.push_str(parent);
+                folded.make_ascii_lowercase();
+            } else {
+                folded = parent.to_lowercase();
+            }
+            // A path term either matches inside the parent or crosses its final slash.
+            if term.find(folded.as_bytes()).is_none() {
+                if suffix.is_empty() || !folded.ends_with(prefix) {
+                    continue;
+                }
+                name_prefix = suffix;
+                needed = *name_mask;
+            }
+            let prefix_chars = if ascii {
+                folded.len()
+            } else {
+                folded.chars().count()
+            };
+            if term.needle().len() != query.len() {
+                needed |= required & !byte_mask(&folded);
             }
             let prefix_len = folded.len();
-            for entry in &children[range.clone()] {
+            for entry in children {
                 if ticket != TICKET.load(Ordering::Relaxed) {
                     return;
                 }
@@ -390,14 +456,18 @@ impl FileIndex {
                     continue;
                 }
                 let name = entry.lowercase();
-                let target = if by_path {
-                    folded.truncate(prefix_len);
-                    folded.push_str(name);
-                    &folded
-                } else {
-                    name
-                };
-                f(parent, entry.name(), target, entry.directory);
+                if !name_prefix.is_empty() && !name.starts_with(name_prefix) {
+                    continue;
+                }
+                folded.truncate(prefix_len);
+                folded.push_str(name);
+                f(
+                    parent,
+                    entry.name(),
+                    &folded,
+                    entry.directory,
+                    prefix_chars + usize::from(entry.lowercase_chars),
+                );
             }
         }
     }
@@ -637,6 +707,61 @@ mod tests {
     use std::{fs, os::unix::fs::symlink};
 
     #[test]
+    fn compact_entries_keep_utf8_boundaries_and_reject_oversized_names() {
+        assert!(size_of::<Entry>() <= 24);
+        let name = "İ資料".repeat(8191);
+        let item = Entry::new(&name, false).unwrap();
+        assert_eq!(item.name(), name);
+        assert_eq!(item.lowercase(), name.to_lowercase());
+        assert_eq!(item.lowercase_chars, u8::MAX);
+        assert_eq!(Entry::new("İ字", false).unwrap().lowercase_chars, 3);
+        assert!(Entry::new(&"a".repeat(65536), false).is_none());
+    }
+
+    #[test]
+    fn recent_bonus_survives_cutoff_across_siblings_and_nested_paths() {
+        let mut state = State::default();
+        for path in [
+            "/project/a",
+            "/project/a.txt",
+            "/project/a/a.txt",
+            "/project/a0.txt",
+            "/project/ab",
+            "/project/x/a.txt",
+            "/项目/a.txt",
+        ] {
+            state.insert(path, path == "/project/a");
+        }
+        let index = FileIndex {
+            state: Arc::new(RwLock::new(state)),
+            stop: mpsc::channel().0,
+        };
+        let mut catalog = crate::Catalog::default();
+        for (i, path) in [
+            "/gone",
+            "/project/a.txt",
+            "/project/a/a.txt",
+            "/project/a0.txt",
+            "/project/ab",
+            "/project/x/a.txt",
+            "/项目/a.txt",
+        ]
+        .iter()
+        .enumerate()
+        {
+            catalog.usage.insert((*path).into(), (i as i32 + 1) * 10);
+        }
+        for query in ["a.txt", "a txt", "/a.txt", "txt"] {
+            let rows = crate::search(&catalog, Some(&index), query, 2, 1, 0);
+            assert_eq!(rows[0].path, "/项目/a.txt");
+        }
+        assert_eq!(
+            crate::search(&catalog, Some(&index), "a", 2, 1, 0)[0].path,
+            "/project/a"
+        );
+    }
+
+    #[test]
     fn folded_paths_and_recent_files_keep_original_names_and_order() {
         let mut state = State::default();
         for path in [
@@ -664,6 +789,11 @@ mod tests {
         assert_eq!(paths("i\u{307}/目录/a", 10), ["/İ/目录/A.TXT"]);
         assert_eq!(paths("目录/\t b.txt", 10), ["/İ/目录/b.txt"]);
         assert_eq!(paths("next/数据", 10), ["/Next/数据.pdf"]);
+        assert_eq!(paths("/数据", 10), ["/Next/数据.pdf"]);
+        assert_eq!(paths("/目 /a.", 10), ["/İ/目录/A.TXT"]);
+        assert_eq!(paths("/目录/ 录/b", 10), ["/İ/目录/b.txt"]);
+        assert!(paths("/据", 10).is_empty());
+        assert!(paths("/目 b.pdf", 10).is_empty());
         assert!(paths("目录/b.pdf", 10).is_empty());
         assert!(paths("目录 txt", 10).is_empty());
         assert!(paths("!", 10).is_empty());
@@ -679,7 +809,7 @@ mod tests {
         };
         let paths = || {
             let mut paths = Vec::new();
-            index.visit("", 0, |parent, name, _, _| {
+            index.visit("", 0, |parent, name, _, _, _| {
                 paths.push(format!("{parent}{name}"))
             });
             assert_eq!(index.status().count, paths.len());
@@ -729,7 +859,7 @@ mod tests {
         let start = Instant::now();
         loop {
             let mut actual = Vec::new();
-            index.visit("", 0, |_, _, name, dir| {
+            index.visit("", 0, |_, _, name, dir, _| {
                 actual.push((name.to_owned(), dir));
             });
             let got: Vec<_> = actual.iter().map(|(n, d)| (n.as_str(), *d)).collect();
@@ -954,7 +1084,7 @@ mod tests {
             Some(true)
         );
         let mut visited = 0;
-        index.visit("", 1, |_, _, _, _| visited += 1);
+        index.visit("", 1, |_, _, _, _, _| visited += 1);
         assert_eq!(visited, 0);
         let revision = index.status().revision;
         fs::rename(dir.join("Notes"), dir.join("New")).unwrap();

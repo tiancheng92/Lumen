@@ -10,7 +10,7 @@ use files::FileIndex;
 use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char};
 use std::path::{Component, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,7 +38,7 @@ struct App {
 #[derive(Default, Deserialize)]
 struct Catalog {
     apps: Vec<App>,
-    usage: HashMap<String, i32>,
+    usage: BTreeMap<String, i32>,
     #[serde(default)]
     favorites: Vec<String>,
 }
@@ -166,17 +166,19 @@ fn file_scorer(query: &str) -> impl Fn(&str) -> Option<i32> + '_ {
     let mut terms = query.split_whitespace();
     let first = Finder::new(terms.next().unwrap_or_default());
     move |name| {
-        first.find(name.as_bytes())?;
-        if !terms.clone().all(|term| name.contains(term)) {
-            return None;
-        }
         let score = match name.strip_prefix(query) {
             Some("") => 900,
             Some(rest) if rest.starts_with('.') => 760,
             Some(_) => 625,
-            None => 420,
+            None => {
+                first.find(name.as_bytes())?;
+                if !terms.clone().all(|term| name.contains(term)) {
+                    return None;
+                }
+                420
+            }
         };
-        Some(score - name.chars().count().min(90) as i32)
+        Some(score)
     }
 }
 
@@ -216,6 +218,9 @@ fn search(
         };
     let mut rows = Vec::new();
     if scope != 2 {
+        if query.is_empty() {
+            rows.reserve(catalog.apps.len());
+        }
         for (position, app) in catalog.apps.iter().enumerate() {
             if query.is_empty() {
                 // Browsing must include every app, even when recent files fill the result limit.
@@ -241,9 +246,7 @@ fn search(
         let mut recent = 0;
         if query.is_empty() {
             // Preserve the path order of equally ranked recent files at the result limit.
-            let mut paths: Vec<_> = catalog.usage.keys().collect();
-            paths.sort_unstable();
-            for path in paths {
+            for path in catalog.usage.keys() {
                 if let Some(directory) = files.is_directory(path) {
                     recent += 1;
                     insert(
@@ -258,13 +261,9 @@ fn search(
         }
         if !query.is_empty() || (scope == 2 && recent < limit) {
             let score_file = file_scorer(query);
-            let bonus = if catalog.usage.is_empty() {
-                0
-            } else {
-                MAX_USAGE
-            };
+            let mut recent_paths = catalog.usage.keys().map(String::as_str).peekable();
             let mut path = String::new();
-            files.visit(query, ticket, |parent, title, name, directory| {
+            files.visit(query, ticket, |parent, title, name, directory, chars| {
                 let score = if query.is_empty() {
                     if !directory {
                         return;
@@ -275,11 +274,30 @@ fn search(
                     let Some(score) = score_file(name) else {
                         return;
                     };
-                    score - ((parent.len() + title.len()) / 5).min(80) as i32
+                    score - chars.min(90) as i32 - ((parent.len() + title.len()) / 5).min(80) as i32
                 };
-                // Skip rebuilding the path when even the largest usage bonus cannot qualify.
-                if hits.len() == limit && score + bonus <= hits.peek().unwrap().0.score {
-                    return;
+                if hits.len() == limit && score <= hits.peek().unwrap().0.score {
+                    if query.is_empty() || score + MAX_USAGE <= hits.peek().unwrap().0.score {
+                        return;
+                    }
+                    // Both streams follow full path order. Check bonus eligibility without
+                    // joining and hashing every match of a common prefix.
+                    loop {
+                        let Some(&next) = recent_paths.peek() else {
+                            return;
+                        };
+                        let order = match next.strip_prefix(parent) {
+                            Some(name) => name.cmp(title),
+                            None => next.cmp(parent),
+                        };
+                        if order.is_gt() {
+                            return;
+                        }
+                        recent_paths.next();
+                        if order.is_eq() {
+                            break;
+                        }
+                    }
                 }
                 path.clear();
                 path.push_str(parent);
@@ -322,28 +340,50 @@ fn search(
     rows
 }
 
-fn clip_matches(text: &str, query: &str) -> bool {
-    query.split_whitespace().all(|term| text.contains(term))
+struct ClipQuery(Vec<Box<str>>);
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn lumen_clip_query(raw: *const c_char) -> *mut ClipQuery {
+    if raw.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(query) = (unsafe { CStr::from_ptr(raw) }).to_str() else {
+        return std::ptr::null_mut();
+    };
+    // Swift lends the input only for this call. Keep one copy of each word for the entire scan.
+    let mut seen = HashSet::new();
+    let mut terms: Vec<Box<str>> = query
+        .split_whitespace()
+        .filter(|word| seen.insert(*word))
+        .map(Box::from)
+        .collect();
+    terms.sort_unstable_by_key(|word| Reverse(word.len()));
+    Box::into_raw(Box::new(ClipQuery(terms)))
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn lumen_clip_query_free(query: *mut ClipQuery) {
+    if !query.is_null() {
+        drop(unsafe { Box::from_raw(query) });
+    }
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn lumen_clip_matches(
     bytes: *const u8,
     length: usize,
-    query: *const c_char,
+    query: *const ClipQuery,
 ) -> bool {
     if bytes.is_null() || length > isize::MAX as usize || query.is_null() {
         return false;
     }
     // The caller lends one lowercased UTF-8 search record for this call.
     let data = unsafe { std::slice::from_raw_parts(bytes, length) };
-    let (Ok(text), Ok(query)) = (
-        std::str::from_utf8(data),
-        unsafe { CStr::from_ptr(query) }.to_str(),
-    ) else {
+    let Ok(text) = std::str::from_utf8(data) else {
         return false;
     };
-    clip_matches(text, query)
+    let ClipQuery(terms) = unsafe { &*query };
+    terms.iter().all(|word| text.contains(word.as_ref()))
 }
 
 #[unsafe(no_mangle)]
@@ -436,12 +476,19 @@ mod tests {
     #[test]
     fn clipboard_terms_can_span_source_and_contents() {
         let text = "safari 链接 hello\0世界";
-        assert!(clip_matches(text, "safari 世界 hello"));
-        assert!(!clip_matches(text, "safari 笔记"));
-        assert!(unsafe {
-            lumen_clip_matches(text.as_ptr(), text.len(), c"safari 世界".as_ptr())
-        });
-        assert!(!unsafe { lumen_clip_matches(text.as_ptr(), 3, c"safari".as_ptr()) });
+        unsafe {
+            let query = lumen_clip_query(CString::new("safari　世界 hello 世界").unwrap().as_ptr());
+            assert!(!query.is_null());
+            assert_eq!((*query).0.len(), 3);
+            assert!(lumen_clip_matches(text.as_ptr(), text.len(), query));
+            assert!(!lumen_clip_matches(text.as_ptr(), 3, query));
+            assert!(!lumen_clip_matches([0xff].as_ptr(), 1, query));
+            lumen_clip_query_free(query);
+            let absent = lumen_clip_query(c"safari 笔记".as_ptr());
+            assert!(!lumen_clip_matches(text.as_ptr(), text.len(), absent));
+            lumen_clip_query_free(absent);
+            assert!(lumen_clip_query(c"\xff".as_ptr()).is_null());
+        }
     }
 
     #[test]
@@ -471,7 +518,7 @@ mod tests {
                     aliases: vec![format!("app {n}")],
                 })
                 .collect(),
-            usage: HashMap::from([("/134.app".into(), 80)]),
+            usage: BTreeMap::from([("/134.app".into(), 80)]),
             favorites: vec![],
         };
         for scope in [0, 1] {
@@ -527,7 +574,7 @@ mod tests {
                     aliases: vec![s.into()],
                 })
                 .collect(),
-            usage: HashMap::from([("abcd".into(), 80)]),
+            usage: BTreeMap::from([("abcd".into(), 80)]),
             favorites: vec![],
         };
         let hits = search(&catalog, None, "ab", 0, 2, 0);

@@ -33,6 +33,20 @@ import AppKit
     precondition(history.pollInterval == 0.3)
     history.poll()
     precondition(history.clips.isEmpty && history.error == nil)
+    var session = SessionActivity()
+    history.sessionActive = session.update(SessionActivity.locked)
+    precondition(!session.update(NSWorkspace.screensDidSleepNotification))
+    precondition(!session.update(NSWorkspace.willSleepNotification))
+    precondition(!session.update(NSWorkspace.didWakeNotification))
+    history.sessionActive = session.update(NSWorkspace.screensDidWakeNotification)
+    precondition(history.pollInterval == nil)
+    _ = fixture("inactive session")
+    history.poll()
+    precondition(!session.update(NSWorkspace.sessionDidResignActiveNotification))
+    precondition(!session.update(SessionActivity.unlocked))
+    history.sessionActive = session.update(NSWorkspace.sessionDidBecomeActiveNotification)
+    history.poll()
+    precondition(history.pollInterval == 0.3 && history.clips.isEmpty)
     let sample = " 模拟字段\n"
     try history.copySensitive(sample)
     let firstVersion = board.changeCount
@@ -83,6 +97,15 @@ import AppKit
     restored.load()
     precondition(restored.enabled && restored.style == .cards && restored.clips.map(\.id) == expected)
     restored.pinnedOnly = true
+    restored.query = "Lumen"
+    try await waitForSearch(restored)
+    precondition(restored.results.isEmpty)
+    restored.query += " Tests"
+    precondition(!restored.searching && restored.results.isEmpty)
+    restored.pinnedOnly = false
+    try await waitForSearch(restored)
+    precondition(restored.resultIDs == [color.id, email.id, earlier.id])
+    restored.pinnedOnly = true
     restored.query = "  UPDATED 流光 "
     try await waitForSearch(restored)
     precondition(restored.results.map(\.id) == [duplicate.id])
@@ -93,12 +116,39 @@ import AppKit
     restored.query = "EXAMPLE"
     try await waitForSearch(restored)
     precondition(restored.results.map(\.id) == [email.id])
-    restored.query = ""
+    restored.query = " example "
+    precondition(!restored.searching && restored.selected?.id == email.id)
+    restored.query = String(repeating: "EXAMPLE　hello ", count: 1024)
+    try await waitForSearch(restored)
+    precondition(restored.resultIDs == [email.id])
+    restored.query = String(repeating: "z", count: 1_048_576)
+    try await waitForSearch(restored)
+    precondition(restored.resultIDs.isEmpty)
+    restored.query = "unrelated"
+    restored.query = "upd"
+    restored.query = "UPDATED "
+    restored.pinnedOnly = true
+    try await waitForSearch(restored)
+    precondition(restored.resultIDs.isEmpty)
     restored.kind = nil
     try await waitForSearch(restored)
+    precondition(restored.resultIDs == [duplicate.id])
+    restored.pinnedOnly = false
+    restored.query = ""
+    try await waitForSearch(restored)
+    let visible = restored.selectedID
+    restored.query = "example"
+    precondition(restored.searching && restored.resultIDs == expected && restored.displayedSelection?.id == visible)
+    restored.move(1)
+    precondition(restored.selectedID == visible && restored.selected == nil && restored.result(at: 0) == nil)
+    restored.query = "not in the clipboard"
+    try await waitForSearch(restored)
+    restored.query += " either"
+    precondition(!restored.searching && restored.results.isEmpty && restored.selected == nil)
     for (term, ids) in [("Lumen", [color.id, email.id, earlier.id]),
                         ("Lumen 测试", []), ("lumen", [color.id, email.id, earlier.id]),
-                        ("LUMEN 早期", [earlier.id]), ("流光", [duplicate.id])] {
+                        ("LUMEN 早期", [earlier.id]), ("流光", [duplicate.id]),
+                        ("流光\0末尾", []), ("\0流光", [])] {
         restored.query = term
         try await waitForSearch(restored)
         precondition(restored.resultIDs == ids)

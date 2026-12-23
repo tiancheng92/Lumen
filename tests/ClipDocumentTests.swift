@@ -2,7 +2,7 @@ import Compression
 import Foundation
 import zlib
 
-func testClipDocuments(directory: URL) throws {
+func testClipDocuments(directory: URL) async throws {
     let folder = directory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     let files = FileManager.default
     try files.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -19,26 +19,29 @@ func testClipDocuments(directory: URL) throws {
     let samples = try [text("笔记.md", "项目流光"), text("数据.csv", "表格行,42"),
                        text("main.rs", "fn launch() {}"), text("对象.json", #"{"key":"值"}"#),
                        text("标题.html", "<b>页面内容</b>"), text("字体.rtf", #"{\rtf1\ansi\b Lumen}"#)]
-    let content = ClipDocuments.extract(samples)
+    let content = await ClipDocuments.extract(samples)
     for part in ["项目流光", "表格行", "fn launch", "值", "页面内容", "Lumen"] {
         precondition(content.contains(part), "Missing \(part) from copied files")
     }
     precondition(!content.contains("<b>"))
     let big = try text("long.txt", String(repeating: "大", count: 50_000))
-    precondition(ClipDocuments.extract([big]).count == 32_768)
+    let truncated = await ClipDocuments.extract([big])
+    precondition(truncated.count == 32_768)
     let tooLarge = try write("oversize.txt", Data(repeating: 65, count: 8 * 1024 * 1024 + 1))
     let symlink = folder.appendingPathComponent("alias.md")
     try files.createSymbolicLink(at: symlink, withDestinationURL: samples[0])
     let ignored = try [folder, symlink, tooLarge, text(".env.local", "sensitive"),
                        text("credentials.json", "sensitive"), text("private.pem", "sensitive"),
                        text("broken.docx", "Invalid archive"), URL(string: "https://example.org/file.txt")!]
-    precondition(ClipDocuments.extract(ignored).isEmpty)
-    precondition(ClipDocuments.extract(ignored + samples).isEmpty)
-    precondition(ClipDocuments.extract(samples, copiedAt: .distantPast).isEmpty)
+    let skipped = await ClipDocuments.extract(ignored)
+    let beyondLimit = await ClipDocuments.extract(ignored + samples)
+    let stale = await ClipDocuments.extract(samples, copiedAt: .distantPast)
+    precondition(skipped.isEmpty && beyondLimit.isEmpty && stale.isEmpty)
     let changed = try text("change.txt", "old")
     let copiedAt = Date()
     try files.setAttributes([.modificationDate: copiedAt.addingTimeInterval(5)], ofItemAtPath: changed.path)
-    precondition(ClipDocuments.extract([changed], copiedAt: copiedAt).isEmpty)
+    let changedText = await ClipDocuments.extract([changed], copiedAt: copiedAt)
+    precondition(changedText.isEmpty)
 
     let word = try write("Word.docx", officeSample("word/document.xml",
         #"<w:p xmlns:w="urn:w"><w:t>Word &amp; 流光</w:t><w:t>一闪</w:t></w:p>"#))
@@ -48,14 +51,15 @@ func testClipDocuments(directory: URL) throws {
     let slide = try write("Slides.pptx", officeSample("ppt/slides/slide1.xml",
         #"<a:p xmlns:a="urn:ppt"><a:t>演示内容</a:t></a:p>"#))
     let odt = try write("Open.odt", officeSample("content.xml", "<p>开放<span>文档</span></p>"))
-    let office = ClipDocuments.extract([word, shared, sheet, slide, odt])
+    let office = await ClipDocuments.extract([word, shared, sheet, slide, odt])
     for part in ["Word & 流光一闪", "统计", "6479", "单元格", "演示内容", "开放文档"] {
         precondition(office.contains(part), "Missing \(part) from copied documents")
     }
     precondition(!office.contains("88"))
     let bad = try write("unsafe.docx", officeSample("word/document.xml",
         #"<!DOCTYPE p [<!ENTITY x "not allowed">]><p><t>&x;</t></p>"#))
-    precondition(ClipDocuments.extract([bad]).isEmpty)
+    let unsafe = await ClipDocuments.extract([bad])
+    precondition(unsafe.isEmpty)
 }
 
 // Minimal single-entry ZIP with real raw DEFLATE data, built entirely in memory.

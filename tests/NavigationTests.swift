@@ -14,6 +14,21 @@ import Carbon.HIToolbox
     precondition(Set(commands.map(\.path)).count == commands.count && !commands.contains(.calculation))
     precondition(commands.filter { $0 == .processes }.count == 1)
     precondition(commands.filter { $0 == .document }.count == 1)
+    lumen_request(0)
+    for command in commands {
+        for scope in [Scope.commands, .all] {
+            let results = try Search.query(command.title, scope: scope, limit: 1, ticket: 0)
+            precondition(results == [command], "\(scope) · \(command.title)")
+        }
+    }
+    for term in ["huakuangfanyi", "image translation"] {
+        let results = try Search.query(term, scope: .all, limit: 1, ticket: 0)
+        precondition(results == [.imageTranslation])
+    }
+    for scope in Scope.allCases {
+        let results = try Search.query("\0ignored", scope: scope, limit: 10, ticket: 0)
+        precondition(results.isEmpty)
+    }
     for query in ["文档矫正", "文档校正", "扫描", "透视矫正", "透视校正", "scan", "Scan", "SCAN", "Document Scan", "saomiao"] {
         let results = try Search.query(query, scope: .commands, limit: 10, ticket: 0)
         precondition(results == [.document], query)

@@ -1,4 +1,37 @@
+import os
 import SwiftUI
+
+// A display can wake while the Mac is still locked or another user is active.
+struct SessionActivity {
+    static let workspaceEvents = [
+        NSWorkspace.willSleepNotification: NSWorkspace.didWakeNotification,
+        NSWorkspace.screensDidSleepNotification: NSWorkspace.screensDidWakeNotification,
+        NSWorkspace.sessionDidResignActiveNotification: NSWorkspace.sessionDidBecomeActiveNotification
+    ]
+    static let locked = Notification.Name("com.apple.screenIsLocked")
+    static let unlocked = Notification.Name("com.apple.screenIsUnlocked")
+    private var waitingFor = Set<Notification.Name>()
+    var active: Bool { waitingFor.isEmpty }
+
+    init(_ session: [String: Any]? = nil) {
+        // A launch behind the lock screen won't receive the earlier lock notification.
+        if session?["CGSSessionScreenIsLocked"] as? Bool == true { waitingFor.insert(Self.unlocked) }
+        if session?[kCGSessionOnConsoleKey as String] as? Bool == false {
+            waitingFor.insert(NSWorkspace.sessionDidBecomeActiveNotification)
+        }
+    }
+
+    mutating func update(_ name: Notification.Name) -> Bool {
+        if let resume = Self.workspaceEvents[name] {
+            waitingFor.insert(resume)
+        } else if name == Self.locked {
+            waitingFor.insert(Self.unlocked)
+        } else {
+            waitingFor.remove(name)
+        }
+        return active
+    }
+}
 
 @MainActor @Observable
 final class Launcher {
@@ -29,7 +62,7 @@ final class Launcher {
     @ObservationIgnored private var runningBundles = Set<String>()
     @ObservationIgnored private var refreshingApps = false
     @ObservationIgnored private var rescanApps = false
-    private var pending = false
+    private(set) var pending = false
     private var openAfterSearch: Bool?
     private var restarts: [NSRunningApplication: Task<Void, Never>] = [:]
     weak var panel: SearchPanel?
@@ -39,12 +72,11 @@ final class Launcher {
     var toggleRecording: () -> Void = {}
     var recording: ScreenRecording?
     var recordingAction: String {
-        guard let recording else { return "开始录屏" }
-        return recording.isStopping ? "正在保存…" : "停止录屏"
+        guard let recording else { return "选择录屏范围…" }
+        return recording.isStopping ? "正在保存录屏…" : "停止录屏"
     }
     var lockScreen: () -> Void = {}
-    var showSettings: () -> Void = {}
-    var showWindowSettings: () -> Void = {}
+    var showSettings: (SettingsPage?) -> Void = { _ in }
     private var lastActiveApp: NSRunningApplication?
     var windowTarget: NSRunningApplication? { panel?.previousApp ?? lastActiveApp }
     var showUninstall: (String?) -> Void = { _ in }
@@ -76,7 +108,7 @@ final class Launcher {
     var status = LumenStatus(count: 0, errors: 0, revision: 0, scanning: true)
     var message: String?
 
-    init(store: Store, board: NSPasteboard = .general) throws {
+    init(store: Store, board: NSPasteboard = .general, sessionActive: Bool = true) throws {
         self.store = store
         widgets = try Widgets(store: store)
         windows = try WindowManager(store: store)
@@ -90,7 +122,7 @@ final class Launcher {
         resetDelay = Self.resetDelays.contains(delay) ? delay : 0
         calculator = Calculator(store: store, board: board)
         appearance = try PanelAppearance(rawValue: store.get("panel_appearance")) ?? .standard
-        clipboard = try ClipboardHistory(store: store, board: board, browsing: false)
+        clipboard = try ClipboardHistory(store: store, board: board, browsing: false, sessionActive: sessionActive)
         let limit = Int(try store.get("result_limit")) ?? 0
         guard (1...100).contains(limit), let raw = UInt8(try store.get("scope")),
               let scope = Scope(rawValue: raw) else { throw LumenError("请检查搜索范围或结果上限") }
@@ -143,6 +175,7 @@ final class Launcher {
 
     func setResetDelay(_ seconds: Int) throws {
         guard Self.resetDelays.contains(seconds) else { throw LumenError("无效的页面保留时间。") }
+        guard seconds != resetDelay else { return }
         try store.set("pop_to_root_seconds", String(seconds))
         resetDelay = seconds
         panel?.scheduleReset()
@@ -247,10 +280,16 @@ final class Launcher {
     func refreshApps() {
         if runningObserver == nil {
             let queue = DispatchQueue(label: "Lumen.runningApplications", qos: .userInitiated)
+            let cache = OSAllocatedUnfairLock(initialState: [URL: String]())
             runningObserver = NSWorkspace.shared.observe(\.runningApplications, options: .initial) { [weak self] workspace, _ in
                 let apps = workspace.runningApplications
                 queue.async { [weak self] in
-                    let paths = Set(apps.compactMap { $0.bundleURL?.resolvingSymlinksInPath().path })
+                    // Only resolve new bundles. Drop paths as soon as their last instance exits.
+                    let urls = Set(apps.compactMap(\.bundleURL))
+                    let paths = cache.withLock { resolved in
+                        resolved = Dictionary(uniqueKeysWithValues: urls.map { ($0, resolved[$0] ?? $0.resolvingSymlinksInPath().path) })
+                        return Set(resolved.values)
+                    }
                     DispatchQueue.main.async { [weak self] in
                         guard let self, runningBundles != paths else { return }
                         runningBundles = paths
@@ -281,6 +320,7 @@ final class Launcher {
             let discovered = await scan.value
             guard let self else { return }
             refreshingApps = false
+            Applications.invalidateIcons()
             installedApps = discovered
             publishApps()
             if rescanApps {
@@ -342,19 +382,20 @@ final class Launcher {
         } catch { message = error.localizedDescription }
     }
 
-    func selectScope(_ value: Scope) {
-        do {
-            try store.set("scope", String(value.rawValue))
-            scope = value
-            search(text)
-            panel?.makeFirstResponder(field)
-        } catch { message = error.localizedDescription }
+    fileprivate func setScope(_ value: Scope) throws {
+        guard value != scope else { return }
+        try store.set("scope", String(value.rawValue))
+        scope = value
     }
 
-    private static func inlineHit(for command: String) -> Hit? {
-        let key = command.lowercased()
-        if key == "gs" { return .google }
-        return Search.translationAliases.contains(key) ? .translate : nil
+    func selectScope(_ value: Scope) {
+        do {
+            if scope != value {
+                try setScope(value)
+                search(text)
+            }
+            panel?.makeFirstResponder(field)
+        } catch { message = error.localizedDescription }
     }
 
     func editField(_ value: String) {
@@ -365,9 +406,9 @@ final class Launcher {
                   let query = DeveloperTool.query(value), let input = query.input {
             text = query.tool.rawValue
             panel.present(.developer(query.tool, input))
-        } else if scope != .files, let space = value.firstIndex(where: \.isWhitespace),
-                  let hit = Self.inlineHit(for: String(value[..<space])) {
-            beginInline(hit, command: String(value[..<space]), input: String(value[value.index(after: space)...]))
+        } else if scope != .files, let word = Search.commandWord(in: value[...]), word.endIndex < value.endIndex,
+                  let hit = Search.inlineHit(for: String(word)) {
+            beginInline(hit, command: String(word), input: String(value[value.index(after: word.endIndex)...]))
         } else {
             search(value)
         }
@@ -376,14 +417,14 @@ final class Launcher {
     var filePreviewCandidate: Hit? {
         guard !pending, !actions.isPresented, inlineCommand == nil,
               hits.indices.contains(selected), hits[selected].supportsFilePreview,
-              scope == .files || (scope == .all && Self.inlineHit(for: text) == nil
+              scope == .files || (scope == .all && Search.inlineHit(for: text) == nil
                   && DeveloperTool.query(text) == nil && Search.processQuery(text) != "") else { return nil }
         return hits[selected]
     }
 
     var inlineCandidate: Hit? {
         guard scope != .files, inlineCommand == nil else { return nil }
-        if pending { return Self.inlineHit(for: text) }
+        if pending { return Search.inlineHit(for: text) }
         guard hits.indices.contains(selected) else { return nil }
         let hit = hits[selected]
         return hit == .translate || hit == .google ? hit : nil
@@ -452,64 +493,9 @@ final class Launcher {
                     try Search.query(value, scope: scope, limit: limit, ticket: ticket)
                 }.value
                 guard ticket == self.ticket else { return }
-                let term = rows.first?.detectedInput == nil ? value.lowercased().filter { !$0.isWhitespace } : ""
                 if calculating {
                     if rows.count == limit { rows.removeLast() }
                     rows.insert(.calculation, at: 0)
-                } else if scope == .all || scope == .apps, term.count >= 2 {
-                    let exact = Self.inlineHit(for: value)
-                    if exact != nil || Search.translationAliases.contains(where: { $0.hasPrefix(term) }) {
-                        if rows.count == limit { rows.removeLast() }
-                        rows.insert(exact ?? .translate, at: exact == nil ? rows.endIndex : 0)
-                    } else if Search.uninstallAliases.contains(where: { $0.hasPrefix(term) }) {
-                        if rows.count == limit { rows.removeLast() }
-                        rows.insert(.uninstall, at: term.hasPrefix("卸载") || term.hasPrefix("uninstall") ? 0 : rows.endIndex)
-                    } else if Search.switchAliases.contains(where: { $0.hasPrefix(term) }) {
-                        if rows.count == limit { rows.removeLast() }
-                        rows.insert(.switchApps, at: Search.switchAliases.contains(term) || term == "切换" ? 0 : rows.endIndex)
-                    } else if scope == .all, Search.lockScreenAliases.contains(term) {
-                        if rows.count == limit { rows.removeLast() }
-                        rows.insert(.lockScreen, at: 0)
-                    } else if scope == .all, Search.passwordAliases.contains(term) {
-                        if rows.count == limit { rows.removeLast() }
-                        let afterApp = term == "1password" && rows.first?.kind == .app
-                        rows.insert(.passwords, at: afterApp ? 1 : 0)
-                    } else if scope == .all, let query = DeveloperTool.query(value) {
-                        if rows.count == limit { rows.removeLast() }
-                        rows.insert(query.tool.hit, at: 0)
-                    } else if scope == .all, BrewFlow.matches(term) {
-                        if rows.count == limit { rows.removeLast() }
-                        rows.insert(.brew, at: 0)
-                    } else if scope == .all, Search.processQuery(value) != nil {
-                        if rows.count == limit { rows.removeLast() }
-                        rows.insert(.processes, at: 0)
-                    } else if scope == .all, Search.ocrAliases.contains(term) || term == "oc" {
-                        if rows.count == limit { rows.removeLast() }
-                        rows.insert(.ocr, at: 0)
-                    } else if scope == .all, Search.documentAliases.contains(term) {
-                        if rows.count == limit { rows.removeLast() }
-                        rows.insert(.document, at: 0)
-                    } else if scope == .all, Search.recordingAliases.contains(term) {
-                        if rows.count == limit { rows.removeLast() }
-                        rows.insert(.recording, at: 0)
-                    } else if scope == .all, Search.keyDisplayAliases.contains(where: { $0.hasPrefix(term) }) {
-                        if rows.count == limit { rows.removeLast() }
-                        rows.insert(.keyDisplay, at: Search.keyDisplayAliases.contains(term) ? 0 : rows.endIndex)
-                    } else if scope == .all, Search.captureAliases.contains(where: { $0.hasPrefix(term) }) {
-                        if rows.count == limit { rows.removeLast() }
-                        rows.insert(.screenshot, at: Search.captureAliases.contains(term) ? 0 : rows.endIndex)
-                    } else if scope == .all, Search.imageTranslationAliases.contains(where: { $0.hasPrefix(term) }) {
-                        if rows.count == limit { rows.removeLast() }
-                        rows.insert(.imageTranslation, at: 0)
-                    } else if scope == .all {
-                        let commands = WindowCommand.matching(term)
-                        if !commands.isEmpty {
-                            let exact = commands.contains { $0.title == term || $0.rawValue.lowercased().replacingOccurrences(of: " ", with: "") == term }
-                            let matches = commands.prefix(limit).map(\.hit)
-                            rows = Array(rows.prefix(limit - matches.count))
-                            rows.insert(contentsOf: matches, at: exact || term.hasPrefix("窗口") ? 0 : rows.endIndex)
-                        }
-                    }
                 }
                 let path = preserveSelection && (selected != 0 || actions.isPresented || previewedFile != nil)
                     && hits.indices.contains(selected) ? hits[selected].path : nil
@@ -537,7 +523,7 @@ final class Launcher {
     }
 
     func showActions(for hit: Hit) {
-        guard hit.kind != .command, let index = hits.firstIndex(of: hit) else { return }
+        guard !pending, hit.kind != .command, let index = hits.firstIndex(of: hit) else { return }
         previewedFile = nil
         panel?.makeFirstResponder(nil)
         selected = index
@@ -654,6 +640,13 @@ final class Launcher {
         hide()
     }
 
+    // Only Return may follow a pending search. A click belongs to the row that was displayed.
+    func openResult(_ hit: Hit, at index: Int) {
+        guard !pending, hits.indices.contains(index), hits[index] == hit else { return }
+        selected = index
+        open()
+    }
+
     func open(reveal: Bool = false) {
         if hits.indices.contains(selected), hits[selected] == .calculation {
             if reveal { calculator.copy() }
@@ -688,7 +681,7 @@ final class Launcher {
             if NSApp.isActive { target.activate() }
         } catch {
             if panel?.searchVisible == true { message = error.localizedDescription }
-            else if error is WindowAccess.PermissionDenied { showWindowSettings() }
+            else if error is WindowAccess.PermissionDenied { showSettings(.windows) }
             else { NSSound.beep() }
         }
     }
@@ -719,6 +712,7 @@ final class Launcher {
                 panel?.present(.developer(tool, hit.detectedInput ?? DeveloperTool.query(text)?.input ?? ""))
             }
             else if hit == .processes { panel?.present(.processes(Search.processQuery(text) ?? "")) }
+            else if hit == .passwords, passwordAccounts.isEmpty { showSettings(.passwords) }
             else if hit == .passwords, let panel { panel.present(.passwords(PasswordFlow(panel: panel))) }
             else if let command = hit.windowCommand { arrange(command) }
             return
@@ -760,9 +754,6 @@ final class SearchPanel: NSPanel {
     private var lastSelection = NSRange()
     private var lastSearchKey: (TimeInterval, UInt16)?
     private var editingActions = false
-    private(set) var switchingPage = false
-    var clipboardSettings: () -> Void = {}
-    var translationSettings: () -> Void = {}
     var translationReturn: ((_ copy: Bool) -> Void)?
     var canGoBackToSearch: Bool { searchFrame != nil }
     var isPresented: Bool { isVisible && dismissal == nil }
@@ -806,7 +797,8 @@ final class SearchPanel: NSPanel {
         guard let contentView, launcher.resetDelay != 0 else { return }
         if case .clipboard = page { return }
         if case .passwords = page { return }
-        if case .search = page, launcher.text.isEmpty, launcher.inlineCommand == nil, launcher.selected == 0 { return }
+        if case .search = page, launcher.scope == .all, launcher.text.isEmpty,
+           launcher.inlineCommand == nil, launcher.selected == 0 { return }
         savedPage = (page, contentView, .now)
         scheduleReset()
     }
@@ -823,9 +815,17 @@ final class SearchPanel: NSPanel {
     }
 
     private func clearPage() {
+        resetTask?.cancel()
+        resetTask = nil
         savedPage = nil
         launcher.inlineCommand = nil
-        if !launcher.text.isEmpty || launcher.selected != 0 { launcher.search("") }
+        launcher.selected = 0
+        guard !launcher.text.isEmpty || launcher.scope != .all else { return }
+        // Search is suspended. Fetch fresh results only when the panel returns.
+        launcher.text = ""
+        launcher.hits = []
+        do { try launcher.setScope(.all) }
+        catch { launcher.message = error.localizedDescription }
     }
 
     func toggleClipboard() {
@@ -881,6 +881,7 @@ final class SearchPanel: NSPanel {
     private func showPage(_ next: Page, restoring: NSView? = nil) {
         let opening = !isPresented
         if opening {
+            if dismissal != nil && savedPage == nil { clearPage() }
             dismissal?.cancel()
             dismissal = nil
             previousApp = NSApp.isActive ? nil : NSWorkspace.shared.frontmostApplication
@@ -993,7 +994,7 @@ final class SearchPanel: NSPanel {
 
     private func display<V: View>(_ make: @autoclosure () -> NSHostingView<V>, in rect: NSRect, reusing view: NSView? = nil) {
         let host = (view as? NSHostingView<V>) ?? make()
-        switchingPage = isPresented && contentView != nil && contentView !== host
+        let switchingPage = isPresented && contentView != nil && contentView !== host
         if contentView !== host {
             contentView?.stopLumenMotion()
             host.sizingOptions = []
@@ -1001,6 +1002,14 @@ final class SearchPanel: NSPanel {
         }
         if frame != rect { setFrame(rect, display: true) }
         host.layoutSubtreeIfNeeded()
+        if switchingPage && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0.6
+            fade.toValue = 1
+            fade.duration = 0.14
+            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            host.layer?.add(fade, forKey: "lumen.page")
+        }
     }
 
     func dismiss(restoreFocus: Bool = false, immediately: Bool = false) {
@@ -1176,7 +1185,7 @@ final class SearchPanel: NSPanel {
         }
         if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
            event.charactersIgnoringModifiers == "," {
-            launcher.showSettings()
+            launcher.showSettings(nil)
             return true
         }
         if event.modifierFlags.contains(.command), event.keyCode == 36 || event.keyCode == 76 {

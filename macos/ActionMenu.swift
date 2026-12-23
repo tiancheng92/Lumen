@@ -153,7 +153,7 @@ extension View {
                     ZStack(alignment: .bottomTrailing) {
                         Color.clear.contentShape(Rectangle()).onTapGesture { menu.dismiss() }
                         ActionList(menu: menu).padding(8)
-                            .modifier(PageMotion(depth: 1, panel: nil))
+                            .modifier(PageMotion(depth: 1, initial: true))
                     }
                 }
             }

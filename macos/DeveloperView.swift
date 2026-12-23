@@ -63,7 +63,6 @@ struct DeveloperView: View {
             }.lumenFooter()
         }
         .font(.system(size: 13))
-        .modifier(PageMotion(depth: 1, panel: panel))
         .onAppear { focused = tool == .timestamp }
         .task(id: [input, mode.rawValue]) {
             result = nil

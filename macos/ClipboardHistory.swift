@@ -36,26 +36,35 @@ final class ClipboardHistory {
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     private(set) var searching = false
     private let images = ClipboardThumbnails()
+    var sessionActive: Bool {
+        didSet {
+            guard sessionActive != oldValue, enabled else { return }
+            if sessionActive { change = board.changeCount }
+            indexNext()
+        }
+    }
     var shortcut: Shortcut?
     var error: String?
-    var query = "" { didSet { filter(previousQuery: oldValue) } }
-    var kind: ClipKind? { didSet { filter() } }
-    var pinnedOnly = false { didSet { filter() } }
+    var query = "" { didSet { if query != oldValue { filter(previousQuery: oldValue) } } }
+    var kind: ClipKind? { didSet { if kind != oldValue { filter() } } }
+    var pinnedOnly = false { didSet { if pinnedOnly != oldValue { filter() } } }
     var selectedID: UUID?
-    var selected: ClipSummary? {
+    var selected: ClipSummary? { searching ? nil : displayedSelection }
+    var displayedSelection: ClipSummary? {
         guard let selectedID else { return nil }
         return results.first { $0.id == selectedID } ?? (try? store.summary(selectedID))
     }
 
-    init(store: Store, board: NSPasteboard = .general, browsing: Bool = true) throws {
+    init(store: Store, board: NSPasteboard = .general, browsing: Bool = true, sessionActive: Bool = true) throws {
         self.store = store
         self.board = board
         self.browsing = browsing
+        self.sessionActive = sessionActive
         enabled = try store.get("clipboard_enabled") == "1"
         style = try ClipboardStyle(rawValue: store.get("clipboard_style")) ?? .list
         let days = try Int(store.get("clipboard_retention_days")) ?? 0
         retentionDays = Self.retentionOptions.contains(days) ? days : 0
-        if enabled { change = board.changeCount }
+        if enabled && sessionActive { change = board.changeCount }
         if enabled || retentionDays > 0 { load() }
     }
 
@@ -81,10 +90,8 @@ final class ClipboardHistory {
         if on {
             failed.removeAll()
             load()
-            indexNext()
-        } else {
-            for worker in workers.values { worker.task.cancel() }
         }
+        indexNext()
     }
 
     func setStyle(_ style: ClipboardStyle) throws {
@@ -93,8 +100,9 @@ final class ClipboardHistory {
     }
 
     func expiredIDs(after days: Int, now: Date = .now) -> [UUID] {
-        guard days > 0 else { return [] }
+        guard days > 0, let oldest = clips.last, !oldest.pinned else { return [] }
         let cutoff = now.addingTimeInterval(-Double(days) * 86_400)
+        guard oldest.date <= cutoff else { return [] }
         return clips.compactMap { !$0.pinned && $0.date <= cutoff ? $0.id : nil }
     }
 
@@ -123,7 +131,7 @@ final class ClipboardHistory {
     }
 
     var pollInterval: TimeInterval? {
-        if enabled { return 0.3 }
+        if enabled && sessionActive { return 0.3 }
         return retentionDays > 0 && clips.last?.pinned == false ? 60 : nil
     }
 
@@ -132,7 +140,7 @@ final class ClipboardHistory {
             nextCleanup = now.addingTimeInterval(60)
             do { try removeExpired(now: now) } catch { self.error = error.localizedDescription }
         }
-        guard enabled else { return }
+        guard enabled && sessionActive else { return }
         let version = board.changeCount
         guard change != version else { return }
         change = version
@@ -181,7 +189,10 @@ final class ClipboardHistory {
     }
 
     private func indexNext(fresh: Clip? = nil) {
-        guard enabled else { return }
+        guard enabled && sessionActive else {
+            for worker in workers.values { worker.task.cancel() }
+            return
+        }
         // A long PDF must not hold up a new screenshot. Pinning only affects display order.
         for kind in Clip.Extraction.allCases where workers[kind] == nil {
             let pending = clips.lazy.filter { $0.extraction == kind && !self.failed.contains($0.id) }
@@ -191,11 +202,11 @@ final class ClipboardHistory {
             catch { self.error = error.localizedDescription; return }
             let captured = fresh?.id == header.id ? fresh : nil
             let task = Task.detached(priority: .utility) { [weak self] in
-                let item = try? autoreleasepool {
-                    try Task.checkCancellation()
-                    var clip = try captured ?? reader.original(header.id)
-                    clip.extractedText = try clip.extract()
-                    return clip
+                var item: Clip?
+                if !Task.isCancelled, var clip = try? captured ?? reader.original(header.id),
+                   let text = try? await clip.extract() {
+                    clip.extractedText = text
+                    item = clip
                 }
                 await self?.finishIndexing(kind, item: item)
             }
@@ -305,9 +316,7 @@ final class ClipboardHistory {
         searchTask?.cancel()
         searchTask = nil
         searching = false
-        resultIDs = []
-        results = []
-        selectedID = nil
+        clearResults()
     }
 
     private func sortAndFilter(preserveSelection: Bool = false) {
@@ -317,40 +326,55 @@ final class ClipboardHistory {
 
     private func filter(preserveSelection: Bool = false, previousQuery: String? = nil) {
         guard browsing else { return }
-        searchTask?.cancel()
-        searchTask = nil
         let previous = preserveSelection ? selectedID : nil
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        // Only a completed, unfiltered search can narrow the next encrypted lookup.
+        // A filter change rebuilds the list. Only typing can reuse a completed result.
         var candidates: [UUID]?
-        if let previousQuery, !searching, error == nil, kind == nil, !pinnedOnly,
-           (1...256).contains(resultCount) {
+        if let previousQuery, error == nil {
             let prefix = previousQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if !prefix.isEmpty && term.utf8.starts(with: prefix.utf8) { candidates = resultIDs }
+            if term.utf8.elementsEqual(prefix.utf8) { return }
+            if !searching, resultCount < clips.count, resultCount <= 256, term.utf8.starts(with: prefix.utf8) {
+                guard resultCount > 0 else { return }
+                candidates = resultIDs
+            }
         }
+        searchTask?.cancel()
+        searchTask = nil
         searching = !term.isEmpty && !clips.isEmpty
         guard searching else { return display(matches: nil, previous: previous) }
-        resultIDs = []
-        results = []
-        selectedID = nil
+        if candidates == nil, pinnedOnly {
+            let pinned = clips.prefix(while: \.pinned)
+            if pinned.count <= 256 { candidates = pinned.map(\.id) }
+        }
+        // Keep the last page inert while typing, never after a deletion or a filter change.
+        if previousQuery == nil { clearResults() }
         searchTask = Task { [weak self] in
             do {
-                try await Task.sleep(for: .milliseconds(35))
+                try Task.checkCancellation()
                 guard let reader = try self?.store.clipReader() else { return }
                 let matches = try await reader.matches(term, within: candidates)
                 try Task.checkCancellation()
                 self?.display(matches: matches, previous: previous)
             } catch {
                 guard !Task.isCancelled else { return }
+                self?.clearResults()
                 self?.error = error.localizedDescription
             }
             self?.searching = false
         }
     }
 
+    private func clearResults() {
+        resultIDs = []
+        results = []
+        selectedID = nil
+    }
+
     private func display(matches: Set<UUID>?, previous: UUID?) {
-        resultIDs = clips.compactMap { clip in
-            if pinnedOnly && !clip.pinned || kind != nil && kind != clip.kind { return nil }
+        let visible = pinnedOnly ? clips.prefix(while: \.pinned) : clips[...]
+        let kind = kind
+        resultIDs = visible.compactMap { clip in
+            if kind != nil && kind != clip.kind { return nil }
             return matches?.contains(clip.id) == false ? nil : clip.id
         }
         let index = previous.flatMap { resultIDs.firstIndex(of: $0) } ?? 0
@@ -390,7 +414,7 @@ final class ClipboardHistory {
     }
 
     func result(at index: Int) -> ClipSummary? {
-        guard resultIDs.indices.contains(index) else { return nil }
+        guard !searching, resultIDs.indices.contains(index) else { return nil }
         if results.indices.contains(index - resultOffset) { return results[index - resultOffset] }
         return try? store.summary(resultIDs[index])
     }
@@ -405,7 +429,7 @@ final class ClipboardHistory {
     }
 
     func move(_ offset: Int) {
-        guard resultCount > 0 else { return }
+        guard !searching, resultCount > 0 else { return }
         let index = selectedID.flatMap { resultIDs.firstIndex(of: $0) } ?? 0
         select((index + offset + resultCount) % resultCount)
     }

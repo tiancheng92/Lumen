@@ -12,18 +12,16 @@ enum ClipDocuments {
         "ts", "tsx", "jsx", "vue", "java", "kt", "cs", "rb", "php", "css", "srt", "vtt"
     ]
 
-    static func extract(_ urls: [URL], copiedAt: Date = .now) -> String {
+    static func extract(_ urls: [URL], copiedAt: Date = .now) async -> String {
         var result = ""
         var bytesLeft = 2 * fileLimit
         for url in urls.prefix(8) {
             guard !Task.isCancelled else { return "" }
             if result.count >= characterLimit || bytesLeft <= 0 { break }
-            let text = autoreleasepool {
-                guard let decode = decoder(url),
-                      let data = read(url, copiedAt: copiedAt, budget: &bytesLeft),
-                      !Task.isCancelled else { return "" }
-                return decode(data).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
+            guard let decode = decoder(url),
+                  let data = read(url, copiedAt: copiedAt, budget: &bytesLeft),
+                  !Task.isCancelled else { continue }
+            let text = await decode(data).trimmingCharacters(in: .whitespacesAndNewlines)
             if text.isEmpty { continue }
             if !result.isEmpty { result.append("\n") }
             result += text.prefix(characterLimit - result.count)
@@ -31,7 +29,7 @@ enum ClipDocuments {
         return Task.isCancelled ? "" : result
     }
 
-    private static func decoder(_ url: URL) -> ((Data) -> String)? {
+    private static func decoder(_ url: URL) -> ((Data) async -> String)? {
         guard !url.pathComponents.contains(where: { $0.hasPrefix(".") }) else { return nil }
         let name = url.lastPathComponent.lowercased()
         let sensitive = ["credential", "password", "passwd", "secret", "token", "private_key",
@@ -54,7 +52,7 @@ enum ClipDocuments {
         default:
             if textExtensions.contains(ext) { return ClipMarkup.plainText }
             guard let type = UTType(filenameExtension: ext) else { return nil }
-            if type.conforms(to: .image) { return { (try? ClipRecognition.image($0)) ?? "" } }
+            if type.conforms(to: .image) { return { (try? await ClipRecognition.image($0)) ?? "" } }
             guard type.conforms(to: .text) else { return nil }
             return ClipMarkup.plainText
         }

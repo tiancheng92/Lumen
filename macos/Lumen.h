@@ -16,7 +16,10 @@ char *lumen_calculate(const char *query);
 char *lumen_format_json(const char *input, bool pretty, bool *valid);
 char *lumen_search(const char *query, uint8_t scope, uintptr_t limit, uint64_t ticket);
 char *lumen_uninstall_scan(const char *request);
-bool lumen_clip_matches(const uint8_t *bytes, uintptr_t length, const char *query);
+typedef struct ClipQuery ClipQuery;
+ClipQuery *lumen_clip_query(const char *text);
+bool lumen_clip_matches(const uint8_t *bytes, uintptr_t length, const ClipQuery *query);
+void lumen_clip_query_free(ClipQuery *query);
 // A private, tightly packed 32-bit copy for screen text recognition.
 bool lumen_filter_watermarks(uint8_t *pixels, int32_t width, int32_t height);
 // Packed 8-bit gray, top row first. Positive = scroll distance, 0 = unchanged, -1 = no reliable overlap.

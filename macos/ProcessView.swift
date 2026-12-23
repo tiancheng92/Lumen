@@ -47,7 +47,6 @@ struct ProcessView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .modifier(PageMotion(depth: 1, panel: panel))
             if flow.confirmation == nil { footer.lumenFooter() }
         }
         .font(.system(size: 13)).buttonStyle(.plain)

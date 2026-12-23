@@ -2,7 +2,8 @@ import Foundation
 
 extension Hit {
     var developerTool: DeveloperTool? {
-        kind == .command ? DeveloperTool.allCases.first { $0.hit.path == path } : nil
+        guard kind == .command, path.hasPrefix("lumen:") else { return nil }
+        return DeveloperTool(rawValue: String(path.dropFirst("lumen:".count)))
     }
 }
 
@@ -43,12 +44,11 @@ enum DeveloperTool: String, CaseIterable, Sendable {
     }
 
     static func query(_ text: String) -> (tool: Self, input: String?)? {
-        let parts = text.split(maxSplits: 1, omittingEmptySubsequences: false, whereSeparator: \.isWhitespace)
-        guard let word = parts.first, word.utf8.count <= 24 else { return nil }
+        guard let word = Search.commandWord(in: text[...]) else { return nil }
         let command = word.lowercased()
         guard let tool = allCases.first(where: { $0.aliases.contains(command) || $0.hit.title.lowercased() == command })
         else { return nil }
-        return (tool, parts.count == 2 ? String(parts[1]) : nil)
+        return (tool, word.endIndex == text.endIndex ? nil : String(text[text.index(after: word.endIndex)...]))
     }
 
     static func detect(_ text: String) -> Hit? {

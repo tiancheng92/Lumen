@@ -77,6 +77,13 @@ enum Integration {
             if pass == 0 {
                 try await Task.sleep(for: .seconds(LumenStyle.openDuration + 0.05))
                 precondition(!launcher.widgetStripReady && editor.string == "yy")
+                let height = field.frame.height
+                let pasted = String(repeating: "流光", count: 5000) + "END"
+                editor.selectAll(nil)
+                editor.insertText(pasted, replacementRange: editor.selectedRange())
+                host.layoutSubtreeIfNeeded()
+                precondition(field.frame.height == height && editor.string == pasted && launcher.text == pasted)
+                precondition(editor.selectedRange() == NSRange(location: pasted.utf16.count, length: 0))
             }
             panel.makeFirstResponder(nil)
         }
@@ -91,6 +98,16 @@ enum Integration {
             press(kVK_Tab)
             precondition(launcher.scope == scope && launcher.field?.currentEditor() != nil)
         }
+        let comma = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0,
+            windowNumber: panel.windowNumber, context: nil, characters: ",", charactersIgnoringModifiers: ",",
+            isARepeat: false, keyCode: UInt16(kVK_ANSI_Comma))!
+        let showSettings = launcher.showSettings
+        defer { launcher.showSettings = showSettings }
+        var pages: [SettingsPage?] = []
+        launcher.showSettings = { pages.append($0) }
+        precondition(panel.performKeyEquivalent(with: comma))
+        precondition(panel.handleClipboardKeyEquivalent(comma))
+        precondition(pages == [nil, .clipboard])
         for (command, hit) in [("gs", Hit.google), ("tr", .translate)] {
             launcher.editField(command)
             launcher.focusField()
@@ -104,11 +121,65 @@ enum Integration {
             precondition(launcher.inlineCommand == nil && launcher.field?.stringValue == command)
         }
         print("Deferred widgets, focus, marked text, first letter, repeated input and inline command keys OK")
+        let savedAction = launcher.lockScreen
+        defer { launcher.lockScreen = savedAction }
+        var activations = 0
+        launcher.lockScreen = { activations += 1 }
+        launcher.selectScope(.commands)
+        launcher.hits = [.screenshot]
+        for keyboard in [false, true] {
+            launcher.search("锁屏")
+            precondition(launcher.pending)
+            if keyboard { launcher.open() }
+            else { launcher.openResult(.screenshot, at: 0) }
+            let deadline = ContinuousClock.now + .seconds(2)
+            while launcher.pending && .now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            precondition(!launcher.pending && launcher.hits == [.lockScreen] && activations == (keyboard ? 1 : 0))
+        }
+        print("A stale click cannot launch a new result, Return waits for the latest search OK")
+        launcher.hits = [.passwords]
+        launcher.openResult(.passwords, at: 0)
+        precondition(launcher.passwordAccounts.isEmpty && pages == [nil, .clipboard, .passwords])
+    }
+
+    @MainActor static func testReturnToSearch(_ launcher: Launcher) throws {
+        let panel = SearchPanel(launcher)
+        panel.alphaValue = 0
+        panel.ignoresMouseEvents = true
+        for (delay, scope) in [(90, Scope.files), (-1, .apps), (0, .commands)] {
+            try launcher.setResetDelay(delay)
+            panel.contentView = NSView(frame: panel.frame)
+            panel.orderFrontRegardless()
+            launcher.selectScope(scope)
+            launcher.editField(scope == .files ? "" : "lumen")
+            panel.dismiss(immediately: true)
+            if delay != 0 {
+                precondition(launcher.scope == scope && launcher.text == (scope == .files ? "" : "lumen"))
+                try launcher.setResetDelay(0)
+            }
+            let stored = try launcher.store.get("scope")
+            precondition(launcher.scope == .all && stored == String(Scope.all.rawValue))
+            precondition(launcher.text.isEmpty && launcher.selected == 0 && launcher.hits.isEmpty)
+        }
+        try launcher.setResetDelay(90)
+        panel.contentView = NSView(frame: panel.frame)
+        panel.orderFrontRegardless()
+        panel.displayHistory()
+        let history = panel.contentView
+        let motion = history?.layer?.animation(forKey: "lumen.page")
+        precondition((motion == nil) == NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        panel.displayHistory()
+        precondition(history !== panel.contentView && history?.layer?.animation(forKey: "lumen.page") == nil)
+        let replacement = panel.contentView
+        panel.dismiss(immediately: true)
+        precondition(replacement?.layer?.animation(forKey: "lumen.page") == nil)
+        print("Return to main search resets the tab, including an empty non-default scope OK")
     }
 
     @MainActor static func testAppearance() async throws {
         let pages = SettingsPage.groups.flatMap(\.pages)
-        precondition(Set(pages) == Set(SettingsPage.allCases) && pages.count == SettingsPage.allCases.count)
+        precondition(pages == SettingsPage.allCases)
+        precondition(pages.allSatisfy { NSImage(systemSymbolName: $0.icon, accessibilityDescription: nil) != nil })
         let blue = LumenStyle.primary.resolve(in: EnvironmentValues())
         precondition([blue.red, blue.green, blue.blue].map { Int(($0 * 255).rounded()) } == [49, 103, 185])
         for scheme in [ColorScheme.light, .dark] {
@@ -189,6 +260,7 @@ enum Integration {
         filter.isEnabled = true
         precondition(SearchPanel.editableInput(in: panel, excluding: search) === filter)
         try await testSearchInput(reopened)
+        try testReturnToSearch(reopened)
         try testNavigation(reopened)
         let devPanel = SearchPanel(reopened)
         let developer = DeveloperView(panel: devPanel, tool: .json, input: "{}")
@@ -461,12 +533,12 @@ enum Integration {
         try testClipboardStore(directory: base, clip: sample)
         try await testClipboardHistory(directory: base)
         try testClipMarkup()
-        let samplePNG = try await Task.detached(priority: .utility) { try testClipRecognition() }.value
+        let samplePNG = try await Task.detached(priority: .utility) { try await testClipRecognition() }.value
         try await testCaptureOCR(samplePNG)
         try await testCaptureTranslation(samplePNG)
         try await testLazyClipboard(directory: base, png: samplePNG)
         try await testClipExtraction(directory: base, png: samplePNG)
-        try testClipDocuments(directory: base)
+        try await testClipDocuments(directory: base)
         print("Vision OCR, document extraction, encrypted backfill and search OK")
         try await testModelClient()
         try testTranslation()

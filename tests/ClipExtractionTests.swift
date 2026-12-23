@@ -44,7 +44,12 @@ import AppKit
     let image = read()
     precondition(image.extraction == .image)
     try store.saveClip(image)
-    let history = try ClipboardHistory(store: store, board: board)
+    var session = SessionActivity(["CGSSessionScreenIsLocked": true, kCGSessionOnConsoleKey as String: false])
+    let history = try ClipboardHistory(store: store, board: board, sessionActive: session.active)
+    precondition(!history.sessionActive && history.indexingIDs.isEmpty)
+    history.sessionActive = session.update(SessionActivity.unlocked)
+    precondition(!history.sessionActive && history.indexingIDs.isEmpty)
+    history.sessionActive = session.update(NSWorkspace.sessionDidBecomeActiveNotification)
     precondition(history.indexingIDs == [image.id])
     try history.pin(ClipSummary(image))
     let renewed = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) + 1)
@@ -79,6 +84,11 @@ import AppKit
     board.setData(png, forType: .png)
     let screenshot = read()
     try history.record(screenshot)
+    precondition(Set(history.indexingIDs) == [document.id, screenshot.id])
+    history.sessionActive = false
+    try await wait(history)
+    precondition(history.clips.count == 2 && history.clips.allSatisfy { $0.extraction != nil })
+    history.sessionActive = true
     precondition(Set(history.indexingIDs) == [document.id, screenshot.id])
     history.kind = .pdf
     try await wait(history)

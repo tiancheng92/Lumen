@@ -547,6 +547,9 @@ final class Store {
         }
 
         func matches(_ term: String, within candidates: [UUID]?) async throws -> Set<UUID> {
+            try Task.checkCancellation()
+            guard candidates?.isEmpty != true, !term.utf8.contains(0), let query = lumen_clip_query(term) else { return [] }
+            defer { lumen_clip_query_free(query) }
             let store = try Store(reading: self)
             var matches = Set<UUID>()
             var sql = "SELECT id,payload FROM clipboard_search"
@@ -560,7 +563,7 @@ final class Store {
                     let id = String(cString: sqlite3_column_text(row, 0))
                     let data = try store.decrypt(row, key: key, context: "clipboard_search:" + id)
                     let found = data.withUnsafeBytes { bytes in
-                        lumen_clip_matches(bytes.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count), term)
+                        lumen_clip_matches(bytes.bindMemory(to: UInt8.self).baseAddress, UInt(bytes.count), query)
                     }
                     if found, let uuid = UUID(uuidString: id) { matches.insert(uuid) }
                 }

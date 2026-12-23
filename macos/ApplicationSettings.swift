@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ApplicationSettings: View {
     let launcher: Launcher
+    unowned let window: NSWindow
     @State private var query = ""
     @State private var editingPath: String?
     @State private var failure: String?
@@ -66,7 +67,7 @@ struct ApplicationSettings: View {
         .font(.system(size: 13))
         .onAppear { launcher.refreshApps() }
         .onChange(of: query) { failure = nil; editingPath = nil }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification, object: window)) { _ in
             let authorized = AXIsProcessTrusted()
             if trusted != authorized { manager.updateMonitors() }
             trusted = authorized
@@ -78,7 +79,7 @@ struct ApplicationSettings: View {
         let options = launcher.appSearchOptions[app.path] ?? AppSearchOptions()
         let names = options.aliases.joined(separator: "，")
         return HStack(spacing: 10) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: app.path))
+            Image(nsImage: Applications.icon(for: app.path))
                 .resizable().frame(width: 32, height: 32).accessibilityHidden(true)
             if editingPath == app.path {
                 AliasEditor(title: app.title, draft: names, cancel: { editingPath = nil }) { draft in

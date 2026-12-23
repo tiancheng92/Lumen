@@ -127,11 +127,16 @@ impl Snapshot {
                 continue;
             };
             let mut children = Vec::new();
+            let mut invalid = false;
             let mut add = |name: &str, directory: bool| {
+                let Some(entry) = Entry::new(name, directory) else {
+                    invalid = true;
+                    return;
+                };
                 if directory {
                     pending.push(dir.join(name));
                 }
-                children.push(Entry::new(name, directory));
+                children.push(entry);
             };
             if changed(&meta, since) {
                 // A new child does not invalidate the listings of its siblings.
@@ -152,6 +157,9 @@ impl Snapshot {
                     }
                     add(name, record != name);
                 }
+            }
+            if invalid {
+                return None;
             }
             children.sort_unstable_by(|a, b| a.name().cmp(b.name()));
             children.dedup_by(|a, b| a.name() == b.name());

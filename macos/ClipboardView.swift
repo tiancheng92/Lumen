@@ -32,8 +32,10 @@ struct ClipboardView: View {
                 else if cards { timeline }
                 else { split }
             }
-            .modifier(PageMotion(depth: 1, panel: panel))
+            .allowsHitTesting(!history.searching)
+            .accessibilityHidden(history.searching && !history.results.isEmpty)
             footer.lumenFooter()
+                .disabled(history.searching)
         }
         .lumenPanel(panel.launcher.appearance)
         .onAppear { focused = true }
@@ -49,7 +51,7 @@ struct ClipboardView: View {
                 }.accessibilityLabel("返回搜索").help("返回搜索  Esc")
             }
             Image(systemName: "clipboard").font(.system(size: 18, weight: .medium))
-                .foregroundStyle(LumenStyle.secondary).frame(width: 22).accessibilityHidden(true).allowsHitTesting(false)
+                .foregroundStyle(LumenStyle.accent).frame(width: 22).accessibilityHidden(true).allowsHitTesting(false)
             TextField("搜索内容、图片文字或来源应用", text: $history.query)
                 .textFieldStyle(.plain).font(.system(size: cards ? 17 : 19)).focused($focused)
                 .accessibilityLabel("搜索剪贴板历史").frame(minWidth: 100)
@@ -80,20 +82,25 @@ struct ClipboardView: View {
                     .font(.system(size: 16)).frame(width: 24, height: 28)
             }.accessibilityLabel(cards ? "切换到 Raycast 列表" : "切换到 Paste 卡片")
                 .help(cards ? "切换到 Raycast 列表" : "切换到 Paste 卡片")
-            Button { panel.clipboardSettings() } label: { Image(systemName: "gearshape").font(.system(size: 15)) }
+            Button { panel.launcher.showSettings(.clipboard) } label: { Image(systemName: "gearshape").font(.system(size: 15)) }
                 .help("剪贴板设置  ⌘,").accessibilityLabel("剪贴板设置")
         }
         .buttonStyle(.plain).font(.system(size: 13, weight: .medium))
         .padding(.leading, 16).padding(.trailing, 20).frame(height: cards ? 55 : 61)
     }
 
+    private var emptyTitle: String {
+        if history.clips.isEmpty { return history.enabled ? "等待下一次复制" : "开启剪贴板历史" }
+        if history.pinnedOnly && history.clips.first?.pinned == false { return "还没有置顶记录" }
+        if !history.query.isEmpty && !history.indexingIDs.isEmpty { return "正在提取文字，结果将自动更新" }
+        return "没有符合条件的记录"
+    }
+
     private var empty: some View {
         let first = history.clips.isEmpty
         return VStack(spacing: 11) {
             Image(systemName: first ? "clipboard" : "magnifyingglass").font(.system(size: 30)).foregroundStyle(LumenStyle.secondary)
-            Text(first ? (history.enabled ? "等待下一次复制" : "开启剪贴板历史") :
-                    (history.indexingIDs.isEmpty ? "没有符合条件的记录" : "正在提取文字，结果将自动更新"))
-                .font(.system(size: 17, weight: .semibold))
+            Text(emptyTitle).font(.system(size: 17, weight: .semibold))
             if first {
                 Text(history.enabled ? "复制文字、图片或文件后，就可以在这里查找和复用。" : "从开启时开始记录，内容加密保存在本机。可随时暂停或清空。")
                     .foregroundStyle(.secondary)
@@ -131,8 +138,12 @@ struct ClipboardView: View {
             if item.pinned { Image(systemName: "pin.fill").foregroundStyle(.tint) }
         }
         .padding(.horizontal, 9).frame(height: 48)
-        .background(selected ? LumenStyle.selection : .clear,
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background {
+            if selected {
+                LumenStyle.control.fill(LumenStyle.rowSelection)
+                    .overlay(alignment: .leading) { Capsule().fill(LumenStyle.accent).frame(width: 2, height: 20) }
+            }
+        }
         .modifier(ClipActions(clip: item, panel: panel, history: history))
     }
 
@@ -155,7 +166,7 @@ struct ClipboardView: View {
                 .onChange(of: history.selectedID, initial: true) { _, id in if let id { proxy.scrollTo(id) } }
             }.frame(width: 333)
             Divider()
-            if let item = history.selected {
+            if let item = history.displayedSelection {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack {
                         Label(item.kind.title, systemImage: item.kind.symbol).foregroundStyle(LumenStyle.secondary)
@@ -248,6 +259,8 @@ struct ClipboardView: View {
         HStack(spacing: 15) {
             if let error = history.error {
                 Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.orange).help(error)
+            } else if history.searching {
+                Label("正在搜索…", systemImage: "magnifyingglass").foregroundStyle(.secondary)
             } else {
                 Button { panel.updateClipboard { try history.setEnabled(!history.enabled) } } label: {
                     Label(history.enabled ? "\(history.resultCount) 条记录" : "已暂停", systemImage: history.enabled ? "clock.arrow.circlepath" : "pause.circle")
@@ -255,14 +268,15 @@ struct ClipboardView: View {
                 }.help(history.enabled ? "暂停记录" : "恢复记录")
             }
             if history.hasLegacyClips {
-                Button("迁移旧记录…") { panel.clipboardSettings() }
+                Button("迁移旧记录…") { panel.launcher.showSettings(.clipboard) }
                     .foregroundStyle(.tint).help("前往剪贴板设置迁移旧版历史")
             }
             if !history.indexingIDs.isEmpty && history.enabled {
                 Label("正在提取文字", systemImage: "text.viewfinder").foregroundStyle(.tint)
             }
             Spacer(minLength: 4)
-            if let item = history.selected {
+            if let item = history.displayedSelection {
+                let canPaste = panel.canPaste
                 Button { panel.updateClipboard { try history.pin(item) } } label: {
                     Label(item.pinned ? "取消置顶" : "置顶", systemImage: item.pinned ? "pin.slash" : "pin")
                 }.help("⌘ .")
@@ -272,13 +286,13 @@ struct ClipboardView: View {
                 HStack(spacing: 10) {
                     Button { panel.use(item) } label: {
                         HStack(spacing: 6) {
-                            Text(panel.canPaste ? "粘贴" : "复制")
+                            Text(canPaste ? "粘贴" : "复制")
                             Text("↵").lumenKey()
                         }
                     }
                     .buttonStyle(LumenButton(.primary))
-                    .help(panel.canPaste ? "粘贴到原应用" : "复制后按 ⌘V 粘贴，自动粘贴可在设置中授权")
-                    if panel.canPaste {
+                    .help(canPaste ? "粘贴到原应用" : "复制后，在目标应用中按 ⌘V 粘贴")
+                    if canPaste {
                         Button { panel.use(item, copyOnly: true) } label: {
                             HStack(spacing: 3) {
                                 Text("复制").padding(.trailing, 4)
@@ -305,10 +319,11 @@ private struct ClipActions: ViewModifier {
             .onTapGesture(count: 2) { panel.use(clip) }
             .onTapGesture { history.selectedID = clip.id }
             .contextMenu {
-                if panel.canPaste { Button("粘贴") { panel.use(clip) } }
+                let canPaste = panel.canPaste
+                if canPaste { Button("粘贴") { panel.use(clip) } }
                 Button("复制") { panel.use(clip, copyOnly: true) }
                 if !clip.text.isEmpty {
-                    Button(panel.canPaste ? "粘贴为纯文本" : "复制为纯文本") { panel.use(clip, plain: true) }
+                    Button(canPaste ? "粘贴为纯文本" : "复制为纯文本") { panel.use(clip, plain: true) }
                 }
                 Divider()
                 Button(clip.pinned ? "取消置顶" : "置顶") { panel.updateClipboard { try history.pin(clip) } }
@@ -325,7 +340,7 @@ private struct AppIcon: View {
     let size: CGFloat
     var body: some View {
         if let id = clip.bundleID, let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
-            Image(nsImage: NSWorkspace.shared.icon(forFile: app.path)).resizable().frame(width: size, height: size)
+            Image(nsImage: Applications.icon(for: app.path)).resizable().frame(width: size, height: size)
         } else {
             Image(systemName: clip.kind.symbol).frame(width: size, height: size)
         }

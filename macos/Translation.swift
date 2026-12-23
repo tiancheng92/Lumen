@@ -86,7 +86,7 @@ struct TranslationView: View {
                 if !source.isEmpty || !target.isEmpty {
                     Button("恢复自动") { source = ""; target = "" }
                 }
-                Button(action: panel.translationSettings) {
+                Button { panel.launcher.showSettings(.translation) } label: {
                     Image(systemName: "gearshape").font(.system(size: 16)).frame(width: 28, height: 32)
                 }.keyboardShortcut(",").accessibilityLabel("翻译设置").help("翻译设置  ⌘,")
             }
@@ -101,13 +101,12 @@ struct TranslationView: View {
                         .font(.system(size: 18, weight: .medium))
                     Text(error.isEmpty ? "在翻译设置中选择常用语言，并确认用于翻译的大模型。" : error)
                         .foregroundStyle(.secondary)
-                    Button("打开翻译设置", action: panel.translationSettings)
+                    Button("打开翻译设置") { panel.launcher.showSettings(.translation) }
                         .keyboardShortcut(.defaultAction).buttonStyle(LumenButton(.primary)).controlSize(.large)
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .font(.system(size: 13))
-        .modifier(PageMotion(depth: 1, panel: panel))
         .onAppear {
             let firstVisit = languages == nil
             do {

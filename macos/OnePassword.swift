@@ -91,7 +91,7 @@ struct OnePassword: Sendable {
             let username: String?
             let updated: TimeInterval?
         }
-        guard !accounts.isEmpty else { throw LumenError("请先在 Lumen「设置 → 通用」中填写 1Password 账户名或 UUID。") }
+        guard !accounts.isEmpty else { throw LumenError("请先在 Lumen「设置 → 1Password」中填写账户名或 UUID。") }
         var items: [PasswordItem] = []
         for (index, account) in accounts.enumerated() {
             guard !account.isEmpty, account.utf8.count <= 256,

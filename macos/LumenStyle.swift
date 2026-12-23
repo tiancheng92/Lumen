@@ -48,7 +48,11 @@ enum LumenStyle {
     static let control = RoundedRectangle(cornerRadius: 9, style: .continuous)
     static let card = RoundedRectangle(cornerRadius: 13, style: .continuous)
     static let background = Color(red: 0.065, green: 0.073, blue: 0.09)
-    static let surface = Color(red: 0.108, green: 0.12, blue: 0.145)
+    static let surface = Color(red: 0.105, green: 0.125, blue: 0.163)
+    static let violet = Color(red: 0.72, green: 0.66, blue: 1)
+    static let mint = Color(red: 0.38, green: 0.83, blue: 0.77)
+    static let amber = Color(red: 0.97, green: 0.75, blue: 0.43)
+    static let coral = Color(red: 1, green: 0.56, blue: 0.59)
     static let ink = Color(nsColor: .textColor)
     static let secondary = ink.opacity(0.68)
     static let primaryBlue = NSColor(srgbRed: 49/255, green: 103/255, blue: 185/255, alpha: 1)
@@ -58,6 +62,8 @@ enum LumenStyle {
         appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? blue : primaryBlue
     })
     static let selection = accent.opacity(0.17)
+    static let rowSelection = LinearGradient(colors: [accent.opacity(0.22), accent.opacity(0.10)],
+                                             startPoint: .leading, endPoint: .trailing)
     static let feedback = Animation.easeOut(duration: 0.11)
 }
 
@@ -109,7 +115,7 @@ struct LumenChoice: ViewModifier {
             .foregroundStyle(selected ? Color.white : LumenStyle.secondary)
             .background {
                 if selected {
-                    LumenStyle.control.fill(LumenStyle.primary)
+                    LumenStyle.control.fill(LumenStyle.primary.gradient)
                         .overlay(LumenStyle.control.strokeBorder(.white.opacity(0.17), lineWidth: 0.7))
                         .matchedGeometryEffect(id: "selection", in: group)
                 } else if hovered {
@@ -125,12 +131,13 @@ struct LumenChoice: ViewModifier {
 
 extension NSView {
     func stopLumenMotion() {
+        layer?.removeAnimation(forKey: "lumen.page")
         layer?.removeAnimation(forKey: "lumen.visibility")
         layer?.sublayers?.first { $0.name == "lumen.glint" }?.removeFromSuperlayer()
     }
 
     func animateLumen(opening: Bool) {
-        let current = layer?.animation(forKey: "lumen.visibility") == nil ? nil : layer?.presentation()
+        let current = opening && layer?.animation(forKey: "lumen.visibility") == nil ? nil : layer?.presentation()
         stopLumenMotion()
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         wantsLayer = true
@@ -159,6 +166,9 @@ extension NSView {
         motion.isRemovedOnCompletion = opening
         layer.add(motion, forKey: "lumen.visibility")
 
+        guard !bounds.isEmpty else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         let outline = LumenStyle.panelShape.inset(by: 1).path(in: bounds)
         let rim = CAShapeLayer()
         rim.frame = bounds
@@ -170,6 +180,7 @@ extension NSView {
         rim.shadowOpacity = 0.6
         rim.shadowRadius = 3
         rim.shadowOffset = .zero
+        rim.shadowPath = outline.cgPath.copy(strokingWithWidth: rim.lineWidth, lineCap: .round, lineJoin: .round, miterLimit: 1)
         let track = CAReplicatorLayer()
         track.name = "lumen.glint"
         track.frame = bounds
@@ -211,7 +222,6 @@ extension NSView {
         fadeTail.keyTimes = [0, 0.08, 0.78, 1]
         fadeTail.duration = duration + Double(track.instanceCount) * track.instanceDelay
         track.opacity = 0
-        CATransaction.begin()
         CATransaction.setCompletionBlock { [weak track] in track?.removeFromSuperlayer() }
         light.add(sweep, forKey: "sweep")
         track.add(fadeTail, forKey: "tail")
@@ -238,7 +248,7 @@ private struct PanelGlass: NSViewRepresentable {
 
 struct PageMotion: ViewModifier {
     let depth: Int?
-    weak var panel: SearchPanel?
+    var initial = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var start: CGFloat = 0
     @State private var lastDepth = 0
@@ -252,9 +262,9 @@ struct PageMotion: ViewModifier {
                 MoveKeyframe(CGFloat(1))
                 CubicKeyframe(CGFloat.zero, duration: 0.17, startVelocity: -13, endVelocity: 0)
             }
-            .onChange(of: depth, initial: true) { old, new in
-                guard !reduceMotion, let new, old != new || panel == nil || panel?.switchingPage == true else { return }
-                start = new == 0 || new < lastDepth ? -10 : 10
+            .onChange(of: depth, initial: initial) { old, new in
+                guard !reduceMotion, let new else { return }
+                start = new < (old ?? lastDepth) ? -10 : 10
                 lastDepth = new
                 trigger.toggle()
             }
@@ -275,7 +285,7 @@ extension View {
 
     func lumenCard() -> some View {
         background(LumenStyle.surface, in: LumenStyle.card)
-            .overlay(LumenStyle.card.strokeBorder(.white.opacity(0.07), lineWidth: 0.7).allowsHitTesting(false))
+            .overlay(LumenStyle.card.strokeBorder(.white.opacity(0.09), lineWidth: 0.8).allowsHitTesting(false))
     }
 
     func lumenSegment(selected: Bool, in group: Namespace.ID) -> some View {

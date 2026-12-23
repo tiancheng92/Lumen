@@ -1,30 +1,45 @@
 import ImageIO
 import PDFKit
 import Vision
+import VisionKit
 
 enum ClipRecognition {
     private static let maxEdge = 2560
     private static let maxCharacters = 32_768
 
-    static func image(_ data: Data) throws -> String {
-        try autoreleasepool {
+    static func image(_ data: Data) async throws -> String {
+        let bitmap: CGImage? = autoreleasepool {
             guard !Task.isCancelled,
                   let source = CGImageSourceCreateWithData(data as CFData, nil),
                   let attributes = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
                   let width = attributes[kCGImagePropertyPixelWidth] as? Int,
                   let height = attributes[kCGImagePropertyPixelHeight] as? Int,
-                  width > 0, height > 0, width <= 64_000_000 / height else { return "" }
+                  width > 0, height > 0, width <= 64_000_000 / height else { return nil }
             let options = [
                 kCGImageSourceCreateThumbnailFromImageAlways: true,
                 kCGImageSourceCreateThumbnailWithTransform: true,
                 kCGImageSourceThumbnailMaxPixelSize: maxEdge
             ] as CFDictionary
-            guard let bitmap = CGImageSourceCreateThumbnailAtIndex(source, 0, options) else { return "" }
-            return try recognize(bitmap)
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, options)
         }
+        guard let bitmap else { return "" }
+        return try await recognize(bitmap)
     }
 
-    private static func recognize(_ image: CGImage) throws -> String {
+    private static let languages = ["zh-Hans", "zh-Hant", "en-US"]
+
+    private static func recognize(_ image: CGImage) async throws -> String {
+        try Task.checkCancellation()
+        // Live Text keeps the recognition models out of the resident clipboard process.
+        if ImageAnalyzer.isSupported {
+            var configuration = ImageAnalyzer.Configuration(.text)
+            configuration.locales = languages
+            if let analysis = try? await ImageAnalyzer().analyze(image, orientation: .up, configuration: configuration) {
+                try Task.checkCancellation()
+                return String(analysis.transcript.prefix(maxCharacters))
+            }
+            try Task.checkCancellation()
+        }
         let text = try lines(image, automatic: false).map(\.text).joined(separator: "\n")
         return String(text.prefix(maxCharacters))
     }
@@ -75,7 +90,7 @@ enum ClipRecognition {
             request.automaticallyDetectsLanguage = true
             request.minimumTextHeight = min(0.02, 8 / Float(image.height))
         } else {
-            request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
+            request.recognitionLanguages = languages
             request.preferBackgroundProcessing = true
         }
         let handler = VNImageRequestHandler(cgImage: image)
@@ -89,20 +104,20 @@ enum ClipRecognition {
         }
     }
 
-    static func pdf(_ data: Data) -> String {
+    static func pdf(_ data: Data) async -> String {
         guard !Task.isCancelled, let document = PDFDocument(data: data), !document.isLocked,
               document.allowsCopying else { return "" }
         var result = ""
         var scans = 0
         for index in 0..<min(document.pageCount, 20) {
             if Task.isCancelled { return "" }
-            let text: String = autoreleasepool {
-                guard let page = document.page(at: index) else { return "" }
-                let layer = page.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                guard layer.isEmpty else { return layer }
-                guard scans < 5, !Task.isCancelled, let reference = page.pageRef else { return "" }
+            guard let page = document.page(at: index) else { continue }
+            var text = autoreleasepool { page.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "" }
+            if text.isEmpty, scans < 5, !Task.isCancelled, let reference = page.pageRef {
                 scans += 1
-                return scan(reference)
+                if let bitmap = autoreleasepool(invoking: { raster(reference) }) {
+                    text = (try? await recognize(bitmap)) ?? ""
+                }
             }
             if text.isEmpty { continue }
             if !result.isEmpty { result.append("\n") }
@@ -112,22 +127,21 @@ enum ClipRecognition {
         return Task.isCancelled ? "" : result
     }
 
-    private static func scan(_ page: CGPDFPage) -> String {
+    private static func raster(_ page: CGPDFPage) -> CGImage? {
         let size = page.getBoxRect(.cropBox).size
-        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return "" }
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else { return nil }
         let rotated = page.rotationAngle % 180 != 0
         let scale = min(3, CGFloat(maxEdge) / max(size.width, size.height))
         let width = Int(ceil((rotated ? size.height : size.width) * scale))
         let height = Int(ceil((rotated ? size.width : size.height) * scale))
         guard let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
                                       bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
-                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return "" }
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
         let rect = CGRect(x: 0, y: 0, width: width, height: height)
         context.setFillColor(gray: 1, alpha: 1)
         context.fill(rect)
         context.concatenate(page.getDrawingTransform(.cropBox, rect: rect, rotate: 0, preserveAspectRatio: true))
         context.drawPDFPage(page)
-        guard let bitmap = context.makeImage() else { return "" }
-        return (try? recognize(bitmap)) ?? ""
+        return context.makeImage()
     }
 }

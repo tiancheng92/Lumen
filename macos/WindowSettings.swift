@@ -3,6 +3,7 @@ import SwiftUI
 
 struct WindowSettings: View {
     let manager: WindowManager
+    unowned let window: NSWindow
     @State private var access = Access.current
     @State private var chromeAccess: OSStatus?
     @State private var failure: (command: WindowCommand?, message: String)?
@@ -80,7 +81,7 @@ struct WindowSettings: View {
                 Text("全局快捷键").font(.headline)
                 Spacer()
                 if !manager.conflicts.isEmpty {
-                    Text("请先在 Raycast 等应用中释放已占用的快捷键").foregroundStyle(.orange).font(.caption)
+                    Text("请更换冲突的快捷键，或在其他应用中取消占用。").foregroundStyle(.orange).font(.caption)
                     Button("重试") { failure = nil; manager.retry() }
                 }
             }
@@ -94,7 +95,7 @@ struct WindowSettings: View {
         }
         .font(.system(size: 13))
         .task { await checkChrome(prompt: false) }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification, object: window)) { _ in
             access = .current
             Task { await checkChrome(prompt: false) }
         }

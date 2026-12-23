@@ -2,7 +2,7 @@ import CoreText
 import ImageIO
 import UniformTypeIdentifiers
 
-func testClipRecognition() throws -> Data {
+func testClipRecognition() async throws -> Data {
     var bounds = CGRect(x: 0, y: 0, width: 1200, height: 420)
     func bitmap(_ width: Int, _ height: Int) -> CGContext {
         CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
@@ -31,19 +31,20 @@ func testClipRecognition() throws -> Data {
     let context = bitmap(1200, 420)
     context.setFillColor(gray: 1, alpha: 1)
     context.fill(bounds)
-    let blank = try ClipRecognition.image(encode(context.makeImage()!, as: .png, orientation: .up))
+    let blank = try await ClipRecognition.image(encode(context.makeImage()!, as: .png, orientation: .up))
     precondition(blank.isEmpty)
     draw("中文测试", y: 240, in: context)
     draw("LUMEN SEARCH", y: 85, in: context)
     let image = context.makeImage()!
     let png = encode(image, as: .png, orientation: .up)
-    checkOCR(try ClipRecognition.image(png))
+    checkOCR(try await ClipRecognition.image(png))
+    checkOCR(try ClipRecognition.lines(image, automatic: false).map(\.text).joined())
 
     let rotated = bitmap(420, 1200)
     rotated.translateBy(x: bounds.height, y: 0)
     rotated.rotate(by: .pi / 2)
     rotated.draw(image, in: bounds)
-    checkOCR(try ClipRecognition.image(encode(rotated.makeImage()!, as: .jpeg, orientation: .right)))
+    checkOCR(try await ClipRecognition.image(encode(rotated.makeImage()!, as: .jpeg, orientation: .right)))
 
     let data = NSMutableData()
     let pdf = CGContext(consumer: CGDataConsumer(data: data)!, mediaBox: &bounds, nil)!
@@ -54,10 +55,10 @@ func testClipRecognition() throws -> Data {
     pdf.draw(image, in: bounds)
     pdf.endPDFPage()
     pdf.closePDF()
-    let text = ClipRecognition.pdf(data as Data)
+    let text = await ClipRecognition.pdf(data as Data)
     precondition(text.contains("PDF Text Layer") && text.contains("文字层"))
     checkOCR(text)
-    let invalid = try ClipRecognition.image(Data([1, 2, 3]))
+    let invalid = try await ClipRecognition.image(Data([1, 2, 3]))
     precondition(invalid.isEmpty)
     return png
 }

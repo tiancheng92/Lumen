@@ -8,6 +8,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var settings: SettingsWindow?
     private var clipboardTimer: Timer?
+    private var session = SessionActivity(CGSessionCopyCurrentDictionary() as? [String: Any])
     private var keys: [UInt32: EventHotKeyRef] = [:]
     private var quittingAfterRecording = false
     private var preparingRecording: Task<Void, Never>?
@@ -27,7 +28,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
         do {
             let directory = URL.applicationSupportDirectory.appending(path: "Lumen", directoryHint: .isDirectory)
             let store = try Store(directory: directory)
-            let launcher = try Launcher(store: store)
+            let launcher = try Launcher(store: store, sessionActive: session.active)
             launcher.refreshApps()
             ScreenshotController.shared.store = store
             panel = SearchPanel(launcher)
@@ -36,30 +37,25 @@ final class Lumen: NSObject, NSApplicationDelegate {
                 name: NSWorkspace.didActivateApplicationNotification, object: nil)
             workspace.notificationCenter.addObserver(self, selector: #selector(appTerminated),
                 name: NSWorkspace.didTerminateApplicationNotification, object: nil)
-            for name in [NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
-                         NSWorkspace.sessionDidResignActiveNotification] {
-                workspace.notificationCenter.addObserver(self, selector: #selector(sessionInactive), name: name, object: nil)
+            for (pause, resume) in SessionActivity.workspaceEvents {
+                for name in [pause, resume] {
+                    workspace.notificationCenter.addObserver(self, selector: #selector(sessionChanged), name: name, object: nil)
+                }
             }
-            DistributedNotificationCenter.default().addObserver(self, selector: #selector(sessionInactive),
-                name: .init("com.apple.screenIsLocked"), object: nil, suspensionBehavior: .deliverImmediately)
-            for name in [NSWorkspace.screensDidWakeNotification, NSWorkspace.sessionDidBecomeActiveNotification] {
-                workspace.notificationCenter.addObserver(self, selector: #selector(sessionActive), name: name, object: nil)
+            for name in [SessionActivity.locked, SessionActivity.unlocked] {
+                DistributedNotificationCenter.default().addObserver(self, selector: #selector(sessionChanged),
+                    name: name, object: nil, suspensionBehavior: .deliverImmediately)
             }
-            DistributedNotificationCenter.default().addObserver(self, selector: #selector(sessionActive),
-                name: .init("com.apple.screenIsUnlocked"), object: nil, suspensionBehavior: .deliverImmediately)
             launcher.rememberWindowTarget(workspace.frontmostApplication)
-            panel.clipboardSettings = { [weak self] in self?.openSettings(.clipboard) }
-            panel.translationSettings = { [weak self] in self?.openSettings(.translation) }
-            ScreenshotController.shared.translationSettings = panel.translationSettings
+            launcher.showSettings = { [weak self] in self?.openSettings($0) }
+            ScreenshotController.shared.translationSettings = { [weak self] in self?.openSettings(.translation) }
             statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
             if let button = statusItem.button {
-                button.image = LumenMark.template()
                 button.target = self
                 button.action = #selector(statusClick)
                 button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+                updateStatusItem()
             }
-            launcher.showSettings = { [weak self] in self?.showSettings() }
-            launcher.showWindowSettings = { [weak self] in self?.openSettings(.windows) }
             launcher.showClipboard = { [weak self] in self?.toggleClipboard() }
             launcher.lockScreen = { [weak self] in self?.lockScreen() }
             launcher.toggleRecording = { [weak self] in self?.toggleRecording() }
@@ -78,10 +74,12 @@ final class Lumen: NSObject, NSApplicationDelegate {
                 }
             }
             launcher.showUninstall = { [weak self] in self?.panel.showUninstall($0) }
-            launcher.keyDisplay.resume()
             monitorClipboard()
-            if !Self.launchedAtLogin { launcher.show() }
-            launcher.appSwitcher.updateTap()
+            if session.active {
+                launcher.keyDisplay.resume()
+                if !Self.launchedAtLogin { launcher.show() }
+                launcher.appSwitcher.updateTap()
+            }
             Task {
                 // The first calendar permission check can block the main thread during activation.
                 do { try await Task.sleep(for: .seconds(LumenStyle.openDuration)) }
@@ -223,7 +221,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !ScreenshotController.shared.isActive, settings?.isKeyWindow != true { panel?.launcher.show() }
+        if session.active, !ScreenshotController.shared.isActive, settings?.isKeyWindow != true { panel?.launcher.show() }
         return true
     }
 
@@ -321,20 +319,29 @@ final class Lumen: NSObject, NSApplicationDelegate {
         let launcher = panel.launcher
         if let recording = launcher.recording {
             button.image = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "正在录屏")
+            button.setAccessibilityLabel(recording.isStopping ? "Lumen · 正在保存录屏" : "Lumen · 正在录屏")
             button.contentTintColor = .systemRed
             let shortcut = launcher.recordingShortcut.map { "或按 \($0.title)" } ?? ""
             button.toolTip = recording.isStopping ? "正在保存录屏…" : "正在录屏，右键选择「停止录屏」\(shortcut)"
         } else {
             button.image = LumenMark.template()
+            button.setAccessibilityLabel("Lumen · 流光一闪")
             button.contentTintColor = nil
-            button.toolTip = "Lumen · 流光一闪  \(launcher.shortcut?.title ?? "")\n右键打开设置"
+            button.toolTip = "Lumen · 流光一闪  \(launcher.shortcut?.title ?? "")\n单击切换搜索窗口，右键打开菜单"
         }
     }
 
-    @objc private func sessionActive() { panel.launcher.keyDisplay.resume() }
-
-    @objc private func sessionInactive() {
+    @objc private func sessionChanged(_ notification: Notification) {
+        let active = session.update(notification.name)
+        guard active != panel.launcher.clipboard.sessionActive else { return }
+        panel.launcher.clipboard.sessionActive = active
+        if active {
+            panel.launcher.keyDisplay.resume()
+            panel.launcher.appSwitcher.updateTap()
+            return
+        }
         panel.launcher.keyDisplay.suspend()
+        panel.launcher.appSwitcher.stop()
         clearPasswords()
         preparingRecording?.cancel()
         if ScreenshotController.shared.mode == .recording { ScreenshotController.shared.cancel() }
@@ -465,7 +472,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "卸载应用…", action: #selector(browseUninstall), keyEquivalent: "").target = self
         menu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",").target = self
         let presets = NSMenu()
-        menu.addItem(withTitle: "快捷键预设", action: nil, keyEquivalent: "").submenu = presets
+        menu.addItem(withTitle: "搜索快捷键预设", action: nil, keyEquivalent: "").submenu = presets
         for choice in ["controlOption", "option", "controlCommand", "commandShift"].compactMap(Shortcut.init(rawValue:)) {
             let item = presets.addItem(withTitle: choice.title, action: #selector(choose), keyEquivalent: "")
             item.target = self

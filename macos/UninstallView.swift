@@ -26,7 +26,7 @@ struct UninstallView: View {
                     }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
-            .modifier(PageMotion(depth: flow.navigationDepth, panel: panel))
+            .modifier(PageMotion(depth: flow.navigationDepth))
             footer.lumenFooter()
         }
         .font(.system(size: 13)).buttonStyle(.plain)

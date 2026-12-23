@@ -1,5 +1,5 @@
 import CoreServices
-import Foundation
+import AppKit
 
 struct AppEntry: Codable, Sendable, Equatable {
     let path: String
@@ -21,6 +21,23 @@ struct AppSearchOptions: Equatable {
 }
 
 enum Applications {
+    @MainActor private static let icons: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 64
+        return cache
+    }()
+
+    @MainActor static func icon(for path: String, fileRevision: UInt? = nil) -> NSImage {
+        // File replacements can change the icon without changing the path.
+        let key = (fileRevision.map { "\($0):\(path)" } ?? path) as NSString
+        if let icon = icons.object(forKey: key) { return icon }
+        let icon = NSWorkspace.shared.icon(forFile: path)
+        icons.setObject(icon, forKey: key)
+        return icon
+    }
+
+    @MainActor static func invalidateIcons() { icons.removeAllObjects() }
+
     final class Watcher {
         private let stream: FSEventStreamRef
 

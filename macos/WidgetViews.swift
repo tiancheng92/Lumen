@@ -210,7 +210,7 @@ struct WidgetManager: View {
                 } else {
                     gallery.padding(.horizontal, 23).padding(.vertical, 14)
                 }
-            }.modifier(PageMotion(depth: editingWeather ? 2 : 1, panel: panel))
+            }.modifier(PageMotion(depth: editingWeather ? 2 : 1))
             HStack {
                 if let error = widgets.error {
                     Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)

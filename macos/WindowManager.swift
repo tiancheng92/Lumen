@@ -68,10 +68,14 @@ enum WindowCommand: String, CaseIterable {
     var hotKeyID: UInt32 { 10 + UInt32(Self.allCases.firstIndex(of: self)!) }
     var setting: String { "window_hotkey_" + rawValue.lowercased().replacingOccurrences(of: " ", with: "_") }
     var hit: Hit { Hit(title: title, path: "lumen:" + setting, kind: .command) }
+    fileprivate static let byPath = Dictionary(uniqueKeysWithValues: allCases.map { ($0.hit.path, $0) })
+    private static let names = allCases.map { ($0, $0.rawValue.lowercased().replacingOccurrences(of: " ", with: "")) }
 
     static func matching(_ term: String) -> [WindowCommand] {
         if ["窗口", "窗口管理", "window", "windowmanagement"].contains(term) { return allCases }
-        return allCases.filter { $0.title.hasPrefix(term) || $0.rawValue.lowercased().replacingOccurrences(of: " ", with: "").hasPrefix(term) }
+        return names.compactMap { command, name in
+            command.title.hasPrefix(term) || name.hasPrefix(term) ? command : nil
+        }
     }
 
     func frame(in bounds: CGRect, gap: CGFloat, fraction: CGFloat = 0.5) -> CGRect {
@@ -95,7 +99,7 @@ enum WindowCommand: String, CaseIterable {
 extension Hit {
     var windowCommand: WindowCommand? {
         guard kind == .command else { return nil }
-        return WindowCommand.allCases.first { $0.hit.path == path }
+        return WindowCommand.byPath[path]
     }
 }
 
@@ -121,7 +125,9 @@ final class WindowManager {
     private(set) var conflicts: Set<WindowCommand> = []
     private var keys: [WindowCommand: EventHotKeyRef] = [:]
     @ObservationIgnored private weak var motion: WindowMotion?
+    @ObservationIgnored private var lastTile: (window: WindowAccess, target: CGRect)?
     @ObservationIgnored private var native: (window: WindowAccess, target: CGRect, bounds: CGRect)?
+    @ObservationIgnored private var lastChrome: (app: NSRunningApplication, element: AXUIElement, bounds: ChromeBounds)?
 
     init(store: Store) throws {
         self.store = store
@@ -235,26 +241,52 @@ final class WindowManager {
             command.frame(in: bounds, gap: 0) == target
     }
 
+    // When shrinking against a physical edge, moving first keeps the old bounds clipped offscreen.
+    nonisolated static func canSlide(from frame: CGRect, to target: CGRect, display: CGSize) -> Bool {
+        frame.contains(target) && frame.origin != target.origin &&
+            (frame.minX == target.minX || (frame.maxX == target.maxX && target.maxX == display.width)) &&
+            (frame.minY == target.minY || (frame.maxY == target.maxY && target.maxY == display.height))
+    }
+
     func run(_ command: WindowCommand, pid: pid_t) throws {
         let previous = motion
         let window = try WindowAccess(pid: pid)
-        let frames = Self.visibleFrames(NSScreen.screens)
+        let screens = NSScreen.screens
+        let frames = Self.visibleFrames(screens)
         // Cycle from the requested tile, but start the next animation at the actual frame.
-        let pending = previous?.interrupt(for: window)
-        motion = nil
-        if previous != nil { try window.refreshFrame() }
         if let native, !CFEqual(native.window.element, window.element) { self.native = nil }
-        let reference = native?.target ?? pending ?? window.frame
+        let adjusted = lastTile.flatMap { $0.window.matchesAdjustment(window) ? $0.target : nil }
+        let reference = native?.target ?? previous?.destination(for: window) ?? adjusted ?? window.frame
         let (target, bounds) = try layout(command, frame: reference, screens: frames)
-        guard target != (native?.target ?? window.frame) else { return }
+        guard target != reference else { return }
+        lastTile = nil
+        if let previous {
+            previous.interrupt(for: window)
+            motion = nil
+            try window.refreshFrame()
+        }
         if native != nil || (window.frame.origin != target.origin && window.frame.size != target.size),
            !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
-           let app = NSRunningApplication(processIdentifier: pid), app.bundleIdentifier == "com.google.Chrome" {
-            if native == nil, window.selectChromeWindow(pid: pid, target: target) {
-                try animate(window, to: target, in: bounds)
-                return
+           let app = NSRunningApplication(processIdentifier: pid) {
+            let chrome = app.bundleIdentifier == "com.google.Chrome"
+            if chrome, native == nil {
+                // A Chrome window ID is stable only within the same application instance and AX window.
+                let cached = lastChrome.flatMap { $0.app == app && CFEqual($0.element, window.element) ? $0.bounds : nil }
+                if let selected = window.selectChromeWindow(pid: pid, target: target, reusing: cached) {
+                    lastChrome = (app, window.element, selected)
+                    try animate(window, to: target, in: bounds)
+                    return
+                }
+                lastChrome = nil
             }
-            if #available(macOS 15, *), canTileNatively(command, target: target, bounds: bounds, from: window.frame),
+            // Separate AX writes can expose a gap for one frame along a fixed right or bottom edge.
+            let anchored = (reference.maxX == target.maxX && reference.minX != target.minX) ||
+                (reference.maxY == target.maxY && reference.minY != target.minY)
+            if screens.count == 1 {
+                window.slide = Self.canSlide(from: window.frame, to: target, display: screens[0].frame.size)
+            }
+            if #available(macOS 15, *), chrome || (anchored && !window.slide) || native != nil,
+               canTileNatively(command, target: target, bounds: bounds, from: window.frame),
                startNativeTile(command, app: app, window: window, target: target, bounds: bounds) { return }
         }
         if native != nil {
@@ -268,10 +300,10 @@ final class WindowManager {
     nonisolated static func nativeCheckDelay(elapsed: Duration, frame: CGRect, initial: CGRect, target: CGRect) -> Duration? {
         // A successful menu press can leave the window untouched.
         if elapsed < .milliseconds(200) { return .milliseconds(200) - elapsed }
-        guard frame != initial else { return nil }
+        guard frame != initial, frame != target else { return nil }
         // Chrome can hold the tile one point short for ~0.6 s, overwriting early AX writes.
         if elapsed < .milliseconds(600) { return .milliseconds(600) - elapsed }
-        guard frame != target, elapsed < .milliseconds(700) else { return nil }
+        guard elapsed < .milliseconds(700) else { return nil }
         return min(.milliseconds(16), .milliseconds(700) - elapsed)
     }
 
@@ -325,6 +357,7 @@ final class WindowManager {
     private func animate(_ window: WindowAccess, to target: CGRect, in bounds: CGRect) throws {
         guard target != window.frame else { return }
         try window.prepare(for: target)
+        lastTile = (window, target)
         let screens = NSScreen.screens
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
               let index = Self.visibleFrames(screens).firstIndex(where: { $0.contains(bounds) }) else {
@@ -339,6 +372,8 @@ final class WindowManager {
 
     func stopAnimation() {
         native = nil
+        lastTile = nil
+        lastChrome = nil
         motion?.finish()
         motion = nil
     }
@@ -346,11 +381,12 @@ final class WindowManager {
     nonisolated static func interpolate(from start: CGRect, to end: CGRect, progress: CGFloat) -> CGRect {
         guard progress > 0 else { return start }
         guard progress < 1 else { return end }
-        // Accelerate and brake over a quarter of the travel time each, limiting peak speed.
+        // Shorter ramps reduce latency without raising peak speed on a half-screen move.
+        let ramp: CGFloat = 0.125
         let t: CGFloat
-        if progress < 0.25 { t = 8 * progress * progress / 3 }
-        else if progress > 0.75 { t = 1 - 8 * (1 - progress) * (1 - progress) / 3 }
-        else { t = (progress - 0.125) / 0.75 }
+        if progress < ramp { t = progress * progress / (2 * ramp * (1 - ramp)) }
+        else if progress > 1 - ramp { t = 1 - (1 - progress) * (1 - progress) / (2 * ramp * (1 - ramp)) }
+        else { t = (progress - ramp / 2) / (1 - ramp) }
         func edge(_ a: CGFloat, _ b: CGFloat) -> CGFloat { (a + (b - a) * t).rounded() }
         let x = edge(start.minX, end.minX), y = edge(start.minY, end.minY)
         return CGRect(x: x, y: y, width: edge(start.maxX, end.maxX) - x, height: edge(start.maxY, end.maxY) - y)
@@ -359,7 +395,7 @@ final class WindowManager {
     nonisolated static func duration(from start: CGRect, to end: CGRect) -> TimeInterval {
         let travel = max(abs(end.minX - start.minX), abs(end.maxX - start.maxX),
                          abs(end.minY - start.minY), abs(end.maxY - start.maxY))
-        return min(0.28, 0.17 + travel / 10_000)
+        return min(0.25, 0.11 + travel / 8_000)
     }
 }
 
@@ -410,26 +446,37 @@ private final class WindowMotion: Thread, @unchecked Sendable {
             elapsed += max(interval, 1 / Double(Self.chromeRate))
         } else {
             let step = link.targetTimestamp - (previousTick ?? link.timestamp)
-            elapsed += min(max(0, step), interval * 1.5)
+            let split = window.frame.origin != target.origin && window.frame.size != target.size
+            elapsed += min(max(0, step), split ? interval : interval * 1.5)
             previousTick = link.targetTimestamp
+            // Let the preceding refresh finish before issuing separate AX move and resize writes.
+            if split {
+                let delay = link.timestamp + min(interval / 2, 0.0025) - CACurrentMediaTime()
+                if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+            }
         }
         let progress = elapsed / duration
         guard progress < 1 else { finish(); return }
         do {
             try lock.withLock {
                 guard !done else { return }
-                try window.move(to: WindowManager.interpolate(from: window.frame, to: target, progress: progress))
+                let frame = WindowManager.interpolate(from: window.frame, to: target, progress: progress)
+                try window.move(to: frame, in: bounds)
             }
         } catch { finish() }
     }
 
-    func interrupt(for next: WindowAccess) -> CGRect? {
-        guard CFEqual(next.element, window.element) else { finish(); return nil }
-        return lock.withLock {
-            guard !done else { return nil }
+    func destination(for next: WindowAccess) -> CGRect? {
+        guard CFEqual(next.element, window.element) else { return nil }
+        return lock.withLock { done ? nil : target }
+    }
+
+    func interrupt(for next: WindowAccess) {
+        guard CFEqual(next.element, window.element) else { finish(); return }
+        lock.withLock {
+            guard !done else { return }
             done = true
             window.restore()
-            return target
         }
     }
 

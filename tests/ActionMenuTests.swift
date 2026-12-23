@@ -47,7 +47,10 @@ func testActions(_ launcher: Launcher) throws {
     precondition(!launcher.handleScreenShortcut(recording, repeating: false) && recordingToggles == 2)
     precondition(Hit.recording.captureKey == .recording && LauncherKey.recording.captureMode == nil)
     launcher.selected = launcher.hits.firstIndex(of: .recording)!
-    launcher.open()
+    launcher.openResult(.screenshot, at: launcher.selected)
+    launcher.openResult(.recording, at: launcher.hits.count)
+    precondition(recordingToggles == 2)
+    launcher.openResult(.recording, at: launcher.selected)
     precondition(recordingToggles == 3)
     launcher.toggleRecording = {}
     precondition(["截图", "jietu", "screenshot", "capture"].allSatisfy(Search.captureAliases.contains))

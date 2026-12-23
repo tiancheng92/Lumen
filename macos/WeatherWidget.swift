@@ -62,6 +62,7 @@ actor WidgetWeatherService {
         case empty = "请设置城市"
         case missing = "未找到城市"
         case offline = "网络不可用"
+        case timeout = "天气请求超时"
         case unavailable = "天气暂不可用"
     }
 
@@ -137,7 +138,11 @@ actor WidgetWeatherService {
                 let reading = try await self.reading(name, place: saved?.place)
                 return Snapshot(result: .success(reading), expires: .now + .seconds(lifetime))
             } catch {
-                let failure = error as? Failure ?? (error is URLError ? .offline : .unavailable)
+                let failure: Failure = switch (error as? URLError)?.code {
+                case .notConnectedToInternet: .offline
+                case .timedOut: .timeout
+                default: error as? Failure ?? .unavailable
+                }
                 return Snapshot(result: .failure(failure), expires: .now + .seconds(30))
             }
         }
