@@ -9,18 +9,33 @@ extension View {
 }
 
 private struct WidgetTile: View {
+    static let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
     let widgets: Widgets
     let kind: WidgetKind
     var preview = false
     var processes: [ProcessStat]?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovered = false
 
     var body: some View {
+        let accent = kind == .playing ? LumenStyle.accent : kind.tint
         content
             .font(.system(size: 12, weight: .medium))
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .frame(height: 64)
-            .background(Color.primary.opacity(0.065), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .frame(height: WidgetStrip.height)
+            .background {
+                Self.shape.fill(LinearGradient(colors: [accent.opacity(0.16), LumenStyle.accent.opacity(0.08),
+                                                         Color.primary.opacity(0.045)],
+                                               startPoint: .topLeading, endPoint: .bottomTrailing))
+                Self.shape.fill(LumenStyle.spectrum).opacity(hovered ? 0.12 : 0)
+            }
+            .clipShape(Self.shape)
+            .overlay {
+                Self.shape.strokeBorder(LumenStyle.spectrum, lineWidth: 1)
+                    .opacity(hovered ? 0.8 : 0.18).allowsHitTesting(false)
+            }
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: hovered)
+            .onHover { hovered = $0 }
             .accessibilityElement(children: .contain)
             .accessibilityLabel(kind.title)
     }
@@ -44,9 +59,8 @@ private struct WidgetTile: View {
         case .playing: NowPlayingWidget(preview: preview)
         case .codex: CodexWidget(usage: widgets.codex, preview: preview && !widgets.layout.enabled.contains(.codex))
         case .cpu, .memory:
-            if let processes {
+            if let top = processes {
                 let cpu = kind == .cpu
-                let top = processes.sorted { cpu ? $0.cpu > $1.cpu : $0.kilobytes > $1.kilobytes }.prefix(3)
                 VStack(spacing: 2) {
                     if top.isEmpty { Text("暂时无法读取进程").foregroundStyle(.secondary) }
                     ForEach(top, id: \.pid) { item in
@@ -58,6 +72,7 @@ private struct WidgetTile: View {
                             Spacer(minLength: 0)
                             Text(cpu ? String(format: "%.1f%%", item.cpu) : "\(item.kilobytes / 1024) MiB")
                                 .monospacedDigit().fixedSize().layoutPriority(1)
+                                .contentTransition(.numericText())
                         }.help("\(item.name) · PID \(item.pid)")
                     }
                 }.font(.system(size: 11)).lineLimit(1).widgetRow()
@@ -72,7 +87,8 @@ struct WidgetStrip: View {
     static let height: CGFloat = 64
     let widgets: Widgets
     var selection: Binding<WidgetKind?>?
-    @State private var processes: [ProcessStat]?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var processes: [WidgetKind: [ProcessStat]] = [:]
     @State private var first: WidgetKind?
 
     var body: some View {
@@ -92,7 +108,7 @@ struct WidgetStrip: View {
             .scrollPosition(id: $first, anchor: .leading)
             .padding(.horizontal, overflow ? 22 : 0)
             .onChange(of: selection?.wrappedValue) { _, selected in
-                if overflow, let selected { first = selected }
+                if overflow, let selected { scroll(to: selected) }
             }
             .overlay {
                 if overflow {
@@ -108,12 +124,16 @@ struct WidgetStrip: View {
         .searchTask(id: items.contains { $0.kind == .cpu || $0.kind == .memory }) {
             guard items.contains(where: { $0.kind == .cpu || $0.kind == .memory }) else { return }
             while !Task.isCancelled {
-                let sample = await Task.detached(priority: .utility) { (try? ProcessStat.sample()) ?? [] }.value
+                let sample = await ProcessStat.sampleWidgetLeaders()
                 guard !Task.isCancelled else { return }
-                processes = sample
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { processes = sample }
                 try? await Task.sleep(for: .seconds(3))
             }
         }
+    }
+
+    private func scroll(to kind: WidgetKind) {
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) { first = kind }
     }
 
     private func arrow(_ delta: Int) -> some View {
@@ -121,25 +141,27 @@ struct WidgetStrip: View {
             let kinds = widgets.layout.scrollStops
             guard !kinds.isEmpty else { return }
             let index = min(widgets.layout.items.firstIndex { $0.kind == first } ?? 0, kinds.count - 1)
-            first = kinds[(index + delta + kinds.count) % kinds.count]
+            scroll(to: kinds[(index + delta + kinds.count) % kinds.count])
         } label: {
             Image(systemName: delta < 0 ? "chevron.left" : "chevron.right")
                 .font(.system(size: 9, weight: .bold)).frame(width: 17, height: 24)
-                .background(.regularMaterial, in: Capsule()).shadow(radius: 2)
-                .frame(width: 22, height: 64).contentShape(Rectangle())
+                .foregroundStyle(LumenStyle.accent)
+                .background(LumenStyle.selection, in: Capsule())
+                .frame(width: 22, height: Self.height).contentShape(Rectangle())
         }.buttonStyle(.plain).focusable(false).accessibilityLabel(delta < 0 ? "上一个小组件" : "下一个小组件")
     }
 
     @ViewBuilder private func tile(_ item: WidgetItem) -> some View {
         let card = WidgetTile(widgets: widgets, kind: item.kind,
-                              preview: selection != nil, processes: processes)
+                              preview: selection != nil, processes: processes[item.kind])
         if let selection {
             card.allowsHitTesting(false)
                 .accessibilityHidden(true)
                 .overlay {
                     let active = item.kind == selection.wrappedValue
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    WidgetTile.shape
                         .strokeBorder(active ? LumenStyle.accent : .clear, lineWidth: 2)
+                        .animation(reduceMotion ? nil : LumenStyle.feedback, value: active)
                         .contentShape(Rectangle())
                         .onTapGesture { selection.wrappedValue = item.kind }
                         .accessibilityLabel(item.kind.title)
@@ -166,7 +188,7 @@ struct WidgetManager: View {
     @State private var selected: WidgetKind?
     @State private var editingWeather = false
     @State private var city: String
-    @State private var processes: [ProcessStat]?
+    @State private var processes: [WidgetKind: [ProcessStat]] = [:]
 
     init(panel: SearchPanel) {
         self.panel = panel
@@ -182,7 +204,7 @@ struct WidgetManager: View {
                     .buttonStyle(.plain).accessibilityLabel("返回")
                 Text("管理小组件").font(.system(size: 17, weight: .semibold))
                 Spacer()
-                Toggle("在主搜索中显示", isOn: widgets.visibility).toggleStyle(.switch).tint(LumenStyle.primary).controlSize(.small)
+                Toggle("在所有搜索标签中显示", isOn: widgets.visibility).toggleStyle(.switch).tint(LumenStyle.primary).controlSize(.small)
             }.padding(.horizontal, 22).frame(height: 50).background(WindowDragArea())
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
@@ -210,7 +232,7 @@ struct WidgetManager: View {
                 } else {
                     gallery.padding(.horizontal, 23).padding(.vertical, 14)
                 }
-            }.modifier(PageMotion(depth: editingWeather ? 2 : 1))
+            }.modifier(PageMotion(depth: editingWeather ? 2 : 1, panel: panel))
             HStack {
                 if let error = widgets.error {
                     Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
@@ -226,7 +248,8 @@ struct WidgetManager: View {
         }.font(.system(size: 13))
         .onChange(of: selected) { editingWeather = false }
         .task {
-            processes = await Task.detached(priority: .utility) { (try? ProcessStat.sample()) ?? [] }.value
+            let sample = await ProcessStat.sampleWidgetLeaders()
+            if !Task.isCancelled { processes = sample }
         }
     }
 
@@ -284,9 +307,9 @@ struct WidgetManager: View {
                             Image(systemName: added ? "checkmark.circle.fill" : "plus.circle")
                                 .foregroundStyle(added ? LumenStyle.accent : .secondary)
                         }.font(.system(size: 12, weight: .medium)).padding(.horizontal, 4)
-                        WidgetTile(widgets: widgets, kind: kind, preview: true, processes: processes)
+                        WidgetTile(widgets: widgets, kind: kind, preview: true, processes: processes[kind])
                             .allowsHitTesting(false)
-                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .overlay(WidgetTile.shape
                                 .strokeBorder(added ? LumenStyle.accent.opacity(0.55) : .clear, lineWidth: 1.5))
                     }.contentShape(Rectangle())
                 }.buttonStyle(.plain).accessibilityLabel((added ? "移除" : "添加") + kind.title)
@@ -335,7 +358,7 @@ struct WidgetSettings: View {
             HStack {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("显示小组件").font(.headline)
-                    Text("在“全部”搜索框下方显示。关闭后保留布局。").foregroundStyle(.secondary)
+                    Text("所有搜索标签都显示小组件。输入文字时收起，关闭后保留布局。").foregroundStyle(.secondary)
                 }
                 Spacer()
                 Toggle("显示小组件", isOn: widgets.visibility).labelsHidden().toggleStyle(.switch).tint(LumenStyle.primary)

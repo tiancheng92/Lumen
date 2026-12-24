@@ -188,7 +188,8 @@ final class WindowManager {
         }
     }
 
-    func layout(_ command: WindowCommand, frame: CGRect, screens: [CGRect]) throws -> (target: CGRect, bounds: CGRect) {
+    func layout(_ command: WindowCommand, frame: CGRect, screens: [CGRect],
+                resizable: Bool = true) throws -> (target: CGRect, bounds: CGRect) {
         func area(_ screen: CGRect) -> CGFloat {
             let rect = screen.intersection(frame)
             return rect.isNull ? 0 : rect.width * rect.height
@@ -200,7 +201,11 @@ final class WindowManager {
         guard screen.width > 2 * (margin + gap), screen.height > 2 * (margin + gap) else {
             throw LumenError("间距过大，请在窗口管理中调小间距。")
         }
-        let half = command.frame(in: bounds, gap: gap)
+        func place(_ command: WindowCommand, in bounds: CGRect) -> CGRect {
+            let tile = command.frame(in: bounds, gap: gap)
+            return resizable ? tile : WindowAccess.aligned(tile, size: frame.size, in: bounds)
+        }
+        let half = place(command, in: bounds)
         guard [.left, .right, .top, .bottom].contains(command) else { return (half, bounds) }
         func matches(_ rect: CGRect) -> Bool {
             abs(frame.minX - rect.minX) <= 1 && abs(frame.minY - rect.minY) <= 1 &&
@@ -209,6 +214,7 @@ final class WindowManager {
         switch cycle {
         case .none: break
         case .sizes:
+            guard resizable else { break }
             let large = command.frame(in: bounds, gap: gap, fraction: 2 / 3)
             if matches(half) { return (large, bounds) }
             if matches(large) { return (command.frame(in: bounds, gap: gap, fraction: 1 / 3), bounds) }
@@ -230,7 +236,7 @@ final class WindowManager {
             }
             if let other = neighbors.min(by: { direction($0) < direction($1) }) {
                 let next = other.insetBy(dx: margin, dy: margin)
-                return (opposite.frame(in: next, gap: gap), next)
+                return (place(opposite, in: next), next)
             }
         }
         return (half, bounds)
@@ -255,9 +261,9 @@ final class WindowManager {
         let frames = Self.visibleFrames(screens)
         // Cycle from the requested tile, but start the next animation at the actual frame.
         if let native, !CFEqual(native.window.element, window.element) { self.native = nil }
-        let adjusted = lastTile.flatMap { $0.window.matchesAdjustment(window) ? $0.target : nil }
+        let adjusted = lastTile.flatMap { $0.window.adjustedTarget($0.target, for: window) }
         let reference = native?.target ?? previous?.destination(for: window) ?? adjusted ?? window.frame
-        let (target, bounds) = try layout(command, frame: reference, screens: frames)
+        let (target, bounds) = try layout(command, frame: reference, screens: frames, resizable: window.resizable)
         guard target != reference else { return }
         lastTile = nil
         if let previous {
@@ -348,7 +354,7 @@ final class WindowManager {
                 try self.animate(window, to: last.target, in: last.bounds)
             } catch {
                 if self?.native?.window === window { self?.native = nil }
-                NSSound.beep()
+                WindowHint.show(error.localizedDescription)
             }
         }
         return true
@@ -356,7 +362,7 @@ final class WindowManager {
 
     private func animate(_ window: WindowAccess, to target: CGRect, in bounds: CGRect) throws {
         guard target != window.frame else { return }
-        try window.prepare(for: target)
+        window.prepare()
         lastTile = (window, target)
         let screens = NSScreen.screens
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
@@ -381,21 +387,21 @@ final class WindowManager {
     nonisolated static func interpolate(from start: CGRect, to end: CGRect, progress: CGFloat) -> CGRect {
         guard progress > 0 else { return start }
         guard progress < 1 else { return end }
-        // Shorter ramps reduce latency without raising peak speed on a half-screen move.
-        let ramp: CGFloat = 0.125
+        // Accelerate and brake over a quarter of the travel time each, limiting peak speed.
         let t: CGFloat
-        if progress < ramp { t = progress * progress / (2 * ramp * (1 - ramp)) }
-        else if progress > 1 - ramp { t = 1 - (1 - progress) * (1 - progress) / (2 * ramp * (1 - ramp)) }
-        else { t = (progress - ramp / 2) / (1 - ramp) }
+        if progress < 0.25 { t = 8 * progress * progress / 3 }
+        else if progress > 0.75 { t = 1 - 8 * (1 - progress) * (1 - progress) / 3 }
+        else { t = (progress - 0.125) / 0.75 }
         func edge(_ a: CGFloat, _ b: CGFloat) -> CGFloat { (a + (b - a) * t).rounded() }
         let x = edge(start.minX, end.minX), y = edge(start.minY, end.minY)
+        if start.size == end.size { return CGRect(origin: CGPoint(x: x, y: y), size: start.size) }
         return CGRect(x: x, y: y, width: edge(start.maxX, end.maxX) - x, height: edge(start.maxY, end.maxY) - y)
     }
 
     nonisolated static func duration(from start: CGRect, to end: CGRect) -> TimeInterval {
         let travel = max(abs(end.minX - start.minX), abs(end.maxX - start.maxX),
                          abs(end.minY - start.minY), abs(end.maxY - start.maxY))
-        return min(0.25, 0.11 + travel / 8_000)
+        return min(0.28, 0.17 + travel / 10_000)
     }
 }
 
@@ -460,15 +466,14 @@ private final class WindowMotion: Thread, @unchecked Sendable {
         do {
             try lock.withLock {
                 guard !done else { return }
-                let frame = WindowManager.interpolate(from: window.frame, to: target, progress: progress)
-                try window.move(to: frame, in: bounds)
+                try window.move(to: target, in: bounds, progress: progress)
             }
-        } catch { finish() }
+        } catch { finish(error: error) }
     }
 
     func destination(for next: WindowAccess) -> CGRect? {
         guard CFEqual(next.element, window.element) else { return nil }
-        return lock.withLock { done ? nil : target }
+        return lock.withLock { done ? nil : window.destination(target, in: bounds, continuingWith: next) }
     }
 
     func interrupt(for next: WindowAccess) {
@@ -480,13 +485,18 @@ private final class WindowMotion: Thread, @unchecked Sendable {
         }
     }
 
-    func finish() {
+    func finish(error: Error? = nil) {
         lock.withLock {
             guard !done else { return }
             done = true
             defer { window.restore() }
-            do { try window.apply(target, in: bounds) }
-            catch { DispatchQueue.main.async { NSSound.beep() } }
+            do {
+                if let error, !chromeMotion { throw error }
+                try window.apply(target, in: bounds)
+            } catch {
+                let message = error.localizedDescription
+                DispatchQueue.main.async { WindowHint.show(message) }
+            }
         }
     }
 }

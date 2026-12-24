@@ -52,7 +52,7 @@ struct ClipHeader: Identifiable, Codable, Sendable {
     }
 }
 
-struct ClipSummary: Identifiable, Codable, Sendable {
+struct ClipSummary: Identifiable, Codable, Sendable, Equatable {
     let id: UUID
     var pinned: Bool
     var date: Date
@@ -91,6 +91,10 @@ struct ClipSummary: Identifiable, Codable, Sendable {
 }
 
 struct Clip: Identifiable, Codable, Sendable {
+    // Exercise the row, thumbnail area and actions without decrypting a real record.
+    static let layoutSample = ClipSummary(Clip(id: UUID(), kind: .text, source: "", bundleID: nil,
+                                              content: .string(" ", rtf: nil, url: nil)))
+
     let id: UUID
     var pinned = false
     var date = Date()

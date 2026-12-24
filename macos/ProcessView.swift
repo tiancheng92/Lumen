@@ -4,7 +4,6 @@ struct ProcessView: View {
     @Bindable var flow: ProcessFlow
     unowned let panel: SearchPanel
     @FocusState private var focused: Bool
-    @Namespace private var filters
 
     var body: some View {
         VStack(spacing: 0) {
@@ -47,6 +46,7 @@ struct ProcessView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .modifier(PageMotion(depth: 1, panel: panel))
             if flow.confirmation == nil { footer.lumenFooter() }
         }
         .font(.system(size: 13)).buttonStyle(.plain)
@@ -59,10 +59,12 @@ struct ProcessView: View {
     private var list: some View {
         VStack(spacing: 0) {
             HStack(spacing: 3) {
-                ForEach(ProcessFlow.Filter.allCases, id: \.self) { filter in
-                    Button { flow.filter = filter } label: {
-                        Text(filter.rawValue).lumenSegment(selected: flow.filter == filter, in: filters)
-                    }.accessibilityAddTraits(flow.filter == filter ? .isSelected : [])
+                LumenSegments(selection: flow.filter, spacing: 3) { filters in
+                    ForEach(ProcessFlow.Filter.allCases, id: \.self) { filter in
+                        Button { flow.filter = filter } label: {
+                            Text(filter.rawValue).lumenSegment(selected: flow.filter == filter, in: filters)
+                        }.accessibilityAddTraits(flow.filter == filter ? .isSelected : [])
+                    }
                 }
                 Spacer()
                 Text("\(String(flow.rows.count)) 个进程").monospacedDigit().foregroundStyle(LumenStyle.secondary)

@@ -1,9 +1,9 @@
 import SwiftUI
 
-private extension ClipKind {
+extension ClipKind {
     var tint: Color {
         switch self {
-        case .text: Color(red: 0.44, green: 0.38, blue: 0.85)
+        case .text: Color(red: 0.19, green: 0.40, blue: 0.76)
         case .image: Color(red: 0.16, green: 0.48, blue: 0.89)
         case .link: Color(red: 0.92, green: 0.41, blue: 0.17)
         case .files: Color(red: 0.17, green: 0.55, blue: 0.69)
@@ -12,14 +12,19 @@ private extension ClipKind {
         case .color: Color(red: 0.10, green: 0.58, blue: 0.48)
         }
     }
+
+    var cardHeader: LinearGradient {
+        LinearGradient(colors: [tint.opacity(0.86), tint.opacity(0.53)], startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
 }
 
 struct ClipboardView: View {
     @Bindable var history: ClipboardHistory
     unowned let panel: SearchPanel
     @FocusState private var focused: Bool
-    @Namespace private var filters
     private var cards: Bool { history.style == .cards }
+    private var rowIDs: [UUID] { history.browsing ? history.resultIDs : history.initialPageIDs }
+    private var selection: ClipSummary? { history.browsing ? history.displayedSelection : Clip.layoutSample }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -28,34 +33,37 @@ struct ClipboardView: View {
             ZStack {
                 if history.results.isEmpty && history.searching {
                     ProgressView("正在搜索…").frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if history.results.isEmpty { empty }
+                } else if history.browsing && history.results.isEmpty { empty }
                 else if cards { timeline }
                 else { split }
             }
             .allowsHitTesting(!history.searching)
             .accessibilityHidden(history.searching && !history.results.isEmpty)
+            .pageSlide(from: .trailing)
             footer.lumenFooter()
                 .disabled(history.searching)
         }
         .lumenPanel(panel.launcher.appearance)
-        .onAppear { focused = true }
+        .allowsHitTesting(history.browsing)
+        .accessibilityHidden(!history.browsing)
+        .onChange(of: history.browsing, initial: true) { _, browsing in focused = browsing }
     }
 
     private var toolbar: some View {
         HStack(spacing: 12) {
-            if panel.canGoBackToSearch {
-                Button(action: panel.back) {
+            if history.browsing && panel.canGoBackToSearch {
+                Button { panel.back() } label: {
                     Image(systemName: "chevron.left").font(.system(size: 16, weight: .medium))
                         .foregroundStyle(LumenStyle.secondary).frame(width: 26, height: 34)
                         .contentShape(Rectangle())
                 }.accessibilityLabel("返回搜索").help("返回搜索  Esc")
             }
             Image(systemName: "clipboard").font(.system(size: 18, weight: .medium))
-                .foregroundStyle(LumenStyle.accent).frame(width: 22).accessibilityHidden(true).allowsHitTesting(false)
+                .foregroundStyle(LumenStyle.spectrum).frame(width: 22).accessibilityHidden(true).allowsHitTesting(false)
             TextField("搜索内容、图片文字或来源应用", text: $history.query)
                 .textFieldStyle(.plain).font(.system(size: cards ? 17 : 19)).focused($focused)
                 .accessibilityLabel("搜索剪贴板历史").frame(minWidth: 100)
-            HStack(spacing: 2) {
+            LumenSegments(selection: history.pinnedOnly, spacing: 2) { filters in
                 ForEach([false, true], id: \.self) { pins in
                     let active = pins == history.pinnedOnly
                     Button { history.pinnedOnly = pins; focused = true } label: {
@@ -125,9 +133,11 @@ struct ClipboardView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             } else {
                 Image(systemName: item.kind.symbol)
-                    .foregroundStyle(item.kind.tint).brightness(0.18)
+                    .foregroundStyle(.white)
                     .frame(width: 28, height: 28)
-                    .background(item.kind.tint.opacity(0.20), in: RoundedRectangle(cornerRadius: 7))
+                    .background(item.kind.cardHeader)
+                    .background(LumenStyle.surface)
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: item.title).font(.system(size: 14, weight: .medium))
@@ -141,7 +151,7 @@ struct ClipboardView: View {
         .background {
             if selected {
                 LumenStyle.control.fill(LumenStyle.rowSelection)
-                    .overlay(alignment: .leading) { Capsule().fill(LumenStyle.accent).frame(width: 2, height: 20) }
+                    .overlay(alignment: .leading) { Capsule().fill(LumenStyle.spectrum).frame(width: 3, height: 22) }
             }
         }
         .modifier(ClipActions(clip: item, panel: panel, history: history))
@@ -152,9 +162,9 @@ struct ClipboardView: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(history.resultIDs, id: \.self) { id in
+                        ForEach(rowIDs, id: \.self) { id in
                             ZStack {
-                                if let item = history.results.first(where: { $0.id == id }) {
+                                if let item = history.browsing ? history.results.first(where: { $0.id == id }) : Clip.layoutSample {
                                     listRow(item)
                                 }
                             }
@@ -166,7 +176,7 @@ struct ClipboardView: View {
                 .onChange(of: history.selectedID, initial: true) { _, id in if let id { proxy.scrollTo(id) } }
             }.frame(width: 333)
             Divider()
-            if let item = history.displayedSelection {
+            if let item = selection {
                 VStack(alignment: .leading, spacing: 14) {
                     HStack {
                         Label(item.kind.title, systemImage: item.kind.symbol).foregroundStyle(LumenStyle.secondary)
@@ -199,51 +209,18 @@ struct ClipboardView: View {
         }
     }
 
-    private func card(_ clip: ClipSummary, position: Int) -> some View {
-        let selected = history.selectedID == clip.id
-        return VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                AppIcon(clip: clip, size: 32)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(clip.kind.title).font(.system(size: 15, weight: .bold))
-                    Text("\(clip.source) · \(clip.date.formatted(.relative(presentation: .named)))")
-                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.86))
-                }.lineLimit(1)
-                Spacer(minLength: 0)
-                if clip.pinned { Image(systemName: "pin.fill") }
-            }
-            .padding(.horizontal, 13).frame(height: 56)
-            .foregroundStyle(.white).background(clip.kind.tint.gradient)
-            ClipContent(clip: clip, history: history, presentation: .card)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            HStack {
-                if !clip.searchDetails.isEmpty {
-                    Image(systemName: "text.viewfinder")
-                    Text(verbatim: String(clip.searchDetails.prefix(64))).lineLimit(1)
-                } else {
-                    Text(clip.kind == .image || clip.kind == .color ? clip.title : ByteCountFormatter.string(fromByteCount: Int64(clip.byteCount), countStyle: .file))
-                }
-                Spacer()
-                if position < 9 { Text("⌘ \(position + 1)").fontWeight(.semibold).fixedSize() }
-            }
-            .font(.system(size: 11)).foregroundStyle(.black.opacity(0.56))
-            .padding(.horizontal, 14).frame(height: 28)
-        }
-        .frame(width: 232, height: 208)
-        .background(Color(white: 0.965)).clipShape(RoundedRectangle(cornerRadius: 14))
-        .shadow(color: .black.opacity(0.25), radius: 5, y: 3)
-        .overlay(RoundedRectangle(cornerRadius: 17).inset(by: -4).stroke(selected ? LumenStyle.accent : .clear, lineWidth: 3))
-        .modifier(ClipActions(clip: clip, panel: panel, history: history))
-    }
-
     private var timeline: some View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal) {
                 LazyHStack(spacing: 16) {
-                    ForEach(history.resultIDs, id: \.self) { id in
+                    ForEach(rowIDs, id: \.self) { id in
                         ZStack {
-                            if let index = history.results.firstIndex(where: { $0.id == id }) {
-                                card(history.results[index], position: history.resultOffset + index)
+                            if let index = history.browsing ? history.results.firstIndex(where: { $0.id == id })
+                                                            : history.clips.firstIndex(where: { $0.id == id }) {
+                                ClipCard(clip: history.browsing ? history.results[index] : Clip.layoutSample,
+                                         position: history.browsing ? history.resultOffset + index : index,
+                                         selected: history.browsing ? history.selectedID == id : index == 0,
+                                         history: history, panel: panel).equatable()
                             }
                         }
                         .frame(width: 232, height: 208)
@@ -275,7 +252,7 @@ struct ClipboardView: View {
                 Label("正在提取文字", systemImage: "text.viewfinder").foregroundStyle(.tint)
             }
             Spacer(minLength: 4)
-            if let item = history.displayedSelection {
+            if let item = selection {
                 let canPaste = panel.canPaste
                 Button { panel.updateClipboard { try history.pin(item) } } label: {
                     Label(item.pinned ? "取消置顶" : "置顶", systemImage: item.pinned ? "pin.slash" : "pin")
@@ -309,6 +286,63 @@ struct ClipboardView: View {
     }
 }
 
+private struct ClipCard: View, Equatable {
+    let clip: ClipSummary
+    let position: Int
+    let selected: Bool
+    let history: ClipboardHistory
+    unowned let panel: SearchPanel
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.panel === rhs.panel && lhs.position == rhs.position && lhs.selected == rhs.selected && lhs.clip == rhs.clip
+    }
+
+    var body: some View {
+        let tint = clip.kind.tint
+        return VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                AppIcon(clip: clip, size: 32)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(clip.kind.title).font(.system(size: 15, weight: .bold))
+                    Text("\(clip.source) · \(clip.date.formatted(.relative(presentation: .named)))")
+                        .font(.system(size: 11)).foregroundStyle(.white.opacity(0.92))
+                }.lineLimit(1)
+                Spacer(minLength: 0)
+                if clip.pinned { Image(systemName: "pin.fill") }
+            }
+            .padding(.horizontal, 13).frame(height: 56)
+            .foregroundStyle(.white)
+            .background(clip.kind.cardHeader)
+            .background(LumenStyle.surface)
+            ClipContent(clip: clip, history: history, presentation: .card)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            HStack {
+                if !clip.searchDetails.isEmpty {
+                    Image(systemName: "text.viewfinder")
+                    Text(verbatim: String(clip.searchDetails.prefix(64))).lineLimit(1)
+                } else {
+                    Text(clip.kind == .image || clip.kind == .color ? clip.title : ByteCountFormatter.string(fromByteCount: Int64(clip.byteCount), countStyle: .file))
+                }
+                Spacer()
+                if position < 9 { Text("⌘ \(position + 1)").fontWeight(.semibold).lumenKey().fixedSize() }
+            }
+            .font(.system(size: 11)).foregroundStyle(LumenStyle.secondary)
+            .padding(.horizontal, 14).frame(height: 28)
+            .background(tint.opacity(0.09))
+        }
+        .frame(width: 232, height: 208)
+        .background(LumenStyle.cardSurface).clipShape(LumenStyle.card)
+        .overlay(LumenStyle.card.strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.6))
+        .overlay {
+            if selected {
+                LumenStyle.card.inset(by: -4).stroke(LumenStyle.spectrum, lineWidth: 2.5)
+                    .shadow(color: LumenStyle.accent.opacity(0.54), radius: 5)
+            }
+        }
+        .modifier(ClipActions(clip: clip, panel: panel, history: history))
+    }
+}
+
 private struct ClipActions: ViewModifier {
     let clip: ClipSummary
     unowned let panel: SearchPanel
@@ -339,8 +373,8 @@ private struct AppIcon: View {
     let clip: ClipSummary
     let size: CGFloat
     var body: some View {
-        if let id = clip.bundleID, let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) {
-            Image(nsImage: Applications.icon(for: app.path)).resizable().frame(width: size, height: size)
+        if let id = clip.bundleID, let icon = Applications.icon(bundleID: id) {
+            Image(nsImage: icon).resizable().frame(width: size, height: size)
         } else {
             Image(systemName: clip.kind.symbol).frame(width: size, height: size)
         }
@@ -348,7 +382,7 @@ private struct AppIcon: View {
 }
 
 extension ClipSummary {
-    @MainActor func previewLanguage(fullText: String? = nil) -> String? {
+    func previewLanguage(fullText: String? = nil) -> String? {
         let value = fullText ?? text
         guard kind == .text, !value.isEmpty, value.utf8.count <= CodeHighlight.byteLimit else { return nil }
         return CodeHighlight.language(for: value, truncated: fullText == nil && truncated)
@@ -391,21 +425,20 @@ private struct ClipContent: View {
             VStack(spacing: 10) {
                 Image(systemName: "doc.fill").font(.system(size: 39)).foregroundStyle(clip.kind.tint.gradient)
                 Text(verbatim: clip.title).font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(.black.opacity(0.8)).lineLimit(2).truncationMode(.middle)
+                        .foregroundStyle(LumenStyle.ink).lineLimit(2).truncationMode(.middle)
             }.padding(.horizontal, 14)
         } else {
             ZStack(alignment: .topLeading) {
                 if let language {
                     if presentation == .card {
                         CodePreview(text: clip.text, language: language, compact: true)
-                            .environment(\.colorScheme, .light)
                             .allowsHitTesting(false).clipped()
                     } else {
                         CodePreview(text: fullText ?? clip.text, language: language)
                     }
                 } else if presentation == .card {
                     Text(verbatim: clip.text).font(.system(size: 15))
-                        .lineSpacing(3).lineLimit(5).foregroundStyle(clip.kind == .link ? Color.blue : Color.black.opacity(0.85))
+                        .lineSpacing(3).lineLimit(5).foregroundStyle(clip.kind == .link ? LumenStyle.accent : LumenStyle.ink)
                         .padding(.horizontal, 14).padding(.top, 12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .clipped()
                 } else {
@@ -416,7 +449,7 @@ private struct ClipContent: View {
                 }
             }
             .task(id: clip.id) {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, history.browsing else { return }
                 // Cards only need the resident summary. Only the selected detail can load the original.
                 if presentation == .preview && clip.truncated {
                     do {
@@ -428,9 +461,15 @@ private struct ClipContent: View {
                         history.error = error.localizedDescription
                     }
                 }
-                language = clip.previewLanguage(fullText: fullText)
+                let detected = await Self.detectLanguage(in: clip, fullText: fullText)
+                guard !Task.isCancelled else { return }
+                language = detected
             }
             .onDisappear { fullText = nil; language = nil }
         }
+    }
+
+    private nonisolated static func detectLanguage(in clip: ClipSummary, fullText: String?) async -> String? {
+        Task.isCancelled ? nil : clip.previewLanguage(fullText: fullText)
     }
 }

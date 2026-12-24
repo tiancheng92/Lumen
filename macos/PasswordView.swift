@@ -41,7 +41,7 @@ struct PasswordView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .modifier(PageMotion(depth: fields == nil ? 1 : 2))
+            .modifier(PageMotion(depth: fields == nil ? 1 : 2, panel: panel))
             if count > 0 { footer(rows.indices.contains(flow.index) ? rows[flow.index] : nil).lumenFooter() }
         }
         .font(.system(size: 13)).buttonStyle(.plain)

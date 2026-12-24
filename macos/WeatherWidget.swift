@@ -213,6 +213,7 @@ actor WidgetWeatherService {
 struct WeatherWidget: View {
     let widgets: Widgets
     let preview: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var failure: (city: String, error: WidgetWeatherService.Failure)?
     @State private var retry = 0
     private var city: String { widgets.layout.city }
@@ -274,6 +275,8 @@ struct WeatherWidget: View {
         func degrees(_ value: Double) -> String { "\(WeatherReading.degrees(value, fahrenheit: fahrenheit))°" }
         let condition = report.condition
         let temperature = Text(degrees(report.temperature) + (fahrenheit ? "F" : "")).monospacedDigit()
+            .contentTransition(.numericText())
+            .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: report.temperature)
         let city = Text(report.city).fontWeight(.semibold)
         return VStack(spacing: 4) {
             HStack(spacing: 6) {

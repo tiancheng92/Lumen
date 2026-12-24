@@ -62,7 +62,6 @@ enum Icon {
         glow(at: CGPoint(x: 231, y: 235), radius: 480, tint: 0x5638EC, alpha: 0.5)
         glow(at: CGPoint(x: 678, y: 621), radius: 372, tint: 0x298DFF, alpha: size <= 32 ? 0.2 : 0.48)
         glow(at: CGPoint(x: 678, y: 621), radius: 216, tint: 0x30E7FF, alpha: size <= 32 ? 0.2 : 0.54)
-        highlight(base, width: 12)
 
         let ribbon = LumenMark.ribbon
         context.saveGState()

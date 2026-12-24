@@ -9,7 +9,6 @@ struct DeveloperView: View {
     @State private var error = ""
     @State private var copied = ""
     @FocusState private var focused: Bool
-    @Namespace private var modes
 
     var body: some View {
         VStack(spacing: 0) {
@@ -29,12 +28,12 @@ struct DeveloperView: View {
                         focused = true
                     }.buttonStyle(LumenButton(.secondary))
                 } else {
-                    ForEach(options, id: \.self) { option in
-                        Button {
-                            mode = option
-                        } label: {
-                            Text(option.rawValue).lumenSegment(selected: option == selection, in: modes)
-                        }.focusable(false)
+                    LumenSegments(selection: selection, spacing: 10) { modes in
+                        ForEach(options, id: \.self) { option in
+                            Button { mode = option } label: {
+                                Text(option.rawValue).lumenSegment(selected: option == selection, in: modes)
+                            }.focusable(false)
+                        }
                     }
                 }
             }
@@ -63,6 +62,7 @@ struct DeveloperView: View {
             }.lumenFooter()
         }
         .font(.system(size: 13))
+        .modifier(PageMotion(depth: 1, panel: panel))
         .onAppear { focused = tool == .timestamp }
         .task(id: [input, mode.rawValue]) {
             result = nil

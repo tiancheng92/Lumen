@@ -164,10 +164,7 @@ final class Launcher {
 
     private func resetSearchResults() {
         actions.dismiss()
-        ticket &+= 1
-        lumen_request(ticket)
-        openAfterSearch = nil
-        pending = false
+        suspendSearch()
         hits = []
         selected = 0
         if panel?.searchVisible == true { search(text) }
@@ -249,10 +246,13 @@ final class Launcher {
         search(preserving ? text : "", preserveSelection: preserving)
     }
 
-    fileprivate func suspendSearch() {
+    fileprivate func clearSearchOverlays() {
         previewedFile = nil
         actions.dismiss()
         calculator.update("")
+    }
+
+    fileprivate func suspendSearch() {
         ticket &+= 1
         lumen_request(ticket)
         pending = false
@@ -343,6 +343,7 @@ final class Launcher {
             }
         } catch {
             pending = false
+            openAfterSearch = nil
             message = error.localizedDescription
         }
     }
@@ -499,7 +500,7 @@ final class Launcher {
                 }
                 let path = preserveSelection && (selected != 0 || actions.isPresented || previewedFile != nil)
                     && hits.indices.contains(selected) ? hits[selected].path : nil
-                selected = rows.firstIndex { $0.path == path } ?? 0
+                selected = path.flatMap { path in rows.firstIndex { $0.path == path } } ?? 0
                 if rows != hits { hits = rows }
                 if let previewedFile, !rows.contains(previewedFile) { self.previewedFile = nil }
                 pending = false
@@ -512,6 +513,7 @@ final class Launcher {
                 hits = calculating ? [.calculation] : []
                 previewedFile = nil
                 pending = false
+                openAfterSearch = nil
                 message = error.localizedDescription
             }
         }
@@ -670,19 +672,16 @@ final class Launcher {
 
     func arrange(_ command: WindowCommand) {
         let target = panel?.isPresented == true ? windowTarget : NSWorkspace.shared.frontmostApplication
-        guard let target, target != .current, !target.isTerminated else {
-            if panel?.searchVisible == true { message = "请先选中要调整的窗口，再唤起搜索。" }
-            else { NSSound.beep() }
-            return
-        }
         do {
+            guard let target, target != .current, !target.isTerminated else { throw LumenError(WindowAccess.noWindow) }
             try windows.run(command, pid: target.processIdentifier)
+            WindowHint.dismiss()
             hide()
             if NSApp.isActive { target.activate() }
         } catch {
             if panel?.searchVisible == true { message = error.localizedDescription }
             else if error is WindowAccess.PermissionDenied { showSettings(.windows) }
-            else { NSSound.beep() }
+            else { WindowHint.show(error.localizedDescription) }
         }
     }
 
@@ -693,8 +692,8 @@ final class Launcher {
             else if hit == .switchApps { appSwitcher.show() }
             else if hit == .lockScreen { lockScreen() }
             else if hit == .recording {
-                panel?.dismiss(restoreFocus: true, immediately: true)
                 toggleRecording()
+                panel?.dismiss(restoreFocus: recording != nil, immediately: true)
             }
             else if hit == .keyDisplay {
                 do {
@@ -703,8 +702,8 @@ final class Launcher {
                 } catch { message = error.localizedDescription }
             }
             else if let mode = hit.captureKey?.captureMode {
-                panel?.dismiss(restoreFocus: true, immediately: true)
                 takeScreenshot(mode)
+                panel?.dismiss(immediately: true)
             }
             else if hit == .uninstall { showUninstall(nil) }
             else if hit == .brew { panel?.present(.brew) }
@@ -735,7 +734,69 @@ final class Launcher {
     }
 }
 
+final class WindowHint: NSPanel {
+    private static var current: WindowHint?
+    private var dismissal: Task<Void, Never>?
+
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    static func dismiss() {
+        current?.dismissal?.cancel()
+        current?.orderOut(nil)
+        current = nil
+    }
+
+    static func placement(_ size: CGSize, in area: CGRect) -> CGRect {
+        CGRect(origin: CGPoint(x: (area.midX - size.width / 2).rounded(), y: area.minY + 48), size: size)
+    }
+
+    static func show(_ message: String) {
+        guard let area = SearchPanel.pointerScreen?.visibleFrame else { return }
+        let host = NSHostingView(rootView: HStack(spacing: 9) {
+            Image(systemName: "macwindow").foregroundStyle(LumenStyle.sky).accessibilityHidden(true)
+            Text(message).foregroundStyle(.white)
+        }
+        .font(.system(size: 14, weight: .medium)).fixedSize()
+        .padding(.horizontal, 18).padding(.vertical, 11)
+        .background(LumenStyle.surface.opacity(0.96), in: Capsule())
+        .overlay(Capsule().strokeBorder(LumenStyle.rim, lineWidth: 1)))
+        let rect = placement(host.fittingSize, in: area)
+        let panel = current ?? WindowHint(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
+                                          backing: .buffered, defer: false)
+        current = panel
+        panel.dismissal?.cancel()
+        panel.title = "Lumen 窗口提示"
+        panel.ignoresMouseEvents = true
+        panel.hidesOnDeactivate = false
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.animationBehavior = .none
+        panel.level = .statusBar
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.contentView = host
+        panel.setFrame(rect, display: true)
+        panel.orderFrontRegardless()
+        NSAccessibility.post(element: panel, notification: .announcementRequested,
+                             userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        panel.dismissal = Task {
+            do { try await Task.sleep(for: .milliseconds(800)) } catch { return }
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                await NSAnimationContext.runAnimationGroup { context in
+                    context.duration = LumenStyle.closeDuration
+                    host.animator().alphaValue = 0
+                }
+            }
+            if !Task.isCancelled { dismiss() }
+        }
+    }
+}
+
 final class SearchPanel: NSPanel {
+    private final class Surface: NSView {
+        override var isFlipped: Bool { true }
+    }
+
     static let size = NSSize(width: 750, height: 475)
     enum Page {
         case search, clipboard, translation(String), uninstall(UninstallFlow), widgets, brew
@@ -744,20 +805,30 @@ final class SearchPanel: NSPanel {
 
     let launcher: Launcher
     private let searchView: NSHostingView<PanelView>
+    private var preparedHistory: NSHostingView<ClipboardView>?
+    private var pageCleanup: Task<Void, Never>?
     private(set) var page = Page.search
     private(set) var previousApp: NSRunningApplication?
     private var searchFrame: NSRect?
-    private var dismissal: Task<Void, Never>?
+    private weak var pageView: NSView?
+    private var dismissal: UUID?
     private var savedPage: (page: Page, view: NSView, closed: ContinuousClock.Instant)?
     private var resetTask: Task<Void, Never>?
     private weak var lastInput: NSView?
     private var lastSelection = NSRange()
     private var lastSearchKey: (TimeInterval, UInt16)?
     private var editingActions = false
+    private(set) var switchingPage = false
+    private(set) var slideFraction: CGFloat = 1
+    weak var animatedPage: CALayer?
     var translationReturn: ((_ copy: Bool) -> Void)?
     var canGoBackToSearch: Bool { searchFrame != nil }
     var isPresented: Bool { isVisible && dismissal == nil }
-    var searchVisible: Bool { isPresented && contentView === searchView }
+    var searchVisible: Bool { isPresented && pageView === searchView }
+    var focusReturnTarget: NSRunningApplication? {
+        // Reopening can activate Lumen before the search appears. Never infer a paste target.
+        searchVisible && NSApp.mainWindow == nil ? launcher.windowTarget : previousApp
+    }
     override var canBecomeKey: Bool { dismissal == nil }
 
     init(_ launcher: Launcher) {
@@ -767,6 +838,9 @@ final class SearchPanel: NSPanel {
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         launcher.panel = self
         launcher.appSwitcher.panel = self
+        // Keep the animated surface attached while individual pages come and go.
+        contentView = Surface(frame: NSRect(origin: .zero, size: Self.size))
+        contentView?.wantsLayer = true
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
@@ -775,6 +849,24 @@ final class SearchPanel: NSPanel {
         hidesOnDeactivate = false
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        Task(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: .milliseconds(650))
+            guard let self, preparedHistory == nil, launcher.clipboard.sessionActive, launcher.clipboard.enabled,
+                  !launcher.clipboard.browsing, !isVisible || (searchVisible && !switchingPage && launcher.text.isEmpty) else { return }
+            // Reuse the resident IDs for layout without reading any clipboard contents.
+            let historyView = NSHostingView(rootView: ClipboardView(history: launcher.clipboard, panel: self))
+            historyView.sizingOptions = []
+            historyView.frame = NSRect(origin: .zero, size: defaultFrame(launcher.clipboard.style).size)
+            historyView.alphaValue = 0
+            contentView?.addSubview(historyView, positioned: .below, relativeTo: nil)
+            historyView.layoutSubtreeIfNeeded()
+            historyView.display()
+            CATransaction.flush()
+            // Keep the layout attached without exposing a second input or skipping the first slide.
+            historyView.isHidden = true
+            historyView.alphaValue = 1
+            preparedHistory = historyView
+        }
     }
 
     func toggleSearch() {
@@ -794,12 +886,12 @@ final class SearchPanel: NSPanel {
     }
 
     private func rememberPage() {
-        guard let contentView, launcher.resetDelay != 0 else { return }
+        guard let pageView, launcher.resetDelay != 0 else { return }
         if case .clipboard = page { return }
         if case .passwords = page { return }
         if case .search = page, launcher.scope == .all, launcher.text.isEmpty,
            launcher.inlineCommand == nil, launcher.selected == 0 { return }
-        savedPage = (page, contentView, .now)
+        savedPage = (page, pageView, .now)
         scheduleReset()
     }
 
@@ -830,6 +922,7 @@ final class SearchPanel: NSPanel {
 
     func toggleClipboard() {
         if isPresented, case .clipboard = page { dismiss(restoreFocus: true) }
+        else if dismissal != nil, case .clipboard = page { showPage(.clipboard, restoring: pageView) }
         else { present(.clipboard) }
     }
 
@@ -857,14 +950,20 @@ final class SearchPanel: NSPanel {
     }
 
     private func leavePage(dismissing: Bool = false) -> Bool {
+        // On a quick reversal, travel only as far as the outgoing page has actually moved.
+        slideFraction = 1
+        if !dismissing, isPresented, let layer = animatedPage, layer.animation(forKey: "lumen.page") != nil,
+           let shown = layer.presentation() {
+            slideFraction = max(0, 1 - abs(shown.transform.m41) / LumenStyle.pageDistance)
+        }
         switch page {
-        case .widgets, .translation, .developer: break
+        case .widgets, .translation, .developer, .clipboard: break
         case .brew: launcher.brew.close()
         case .processes: launcher.processes.close()
         case .passwords(let flow): flow.close()
-        case .search: launcher.suspendSearch()
-        case .clipboard:
-            if !dismissing { launcher.clipboard.closePanel() }
+        case .search:
+            launcher.suspendSearch()
+            if !dismissing { launcher.clearSearchOverlays() }
         case .uninstall(let flow):
             guard flow.page != .moving else { return false }
             flow.actions.dismiss()
@@ -880,10 +979,16 @@ final class SearchPanel: NSPanel {
 
     private func showPage(_ next: Page, restoring: NSView? = nil) {
         let opening = !isPresented
+        let continuingHistory = restoring is NSHostingView<ClipboardView>
+        let previousFrame = frame
         if opening {
             if dismissal != nil && savedPage == nil { clearPage() }
-            dismissal?.cancel()
             dismissal = nil
+            if continuingHistory {
+                // Reverse the live fade before activation and filtering can outlast it.
+                contentView?.animateLumen(opening: true)
+                CATransaction.flush()
+            }
             previousApp = NSApp.isActive ? nil : NSWorkspace.shared.frontmostApplication
         } else if case .search = page {
             searchFrame = frame
@@ -893,20 +998,21 @@ final class SearchPanel: NSPanel {
             if !opening { rememberPage() }
             launcher.clipboard.poll()
         } else {
+            switchingPage = !opening
             resetTask?.cancel()
             if opening && restoring == nil && savedPage != nil { clearPage() }
             savedPage = nil
-            if restoring != nil { searchFrame = defaultFrame() }
+            if restoring != nil && searchFrame == nil { searchFrame = defaultFrame() }
         }
-        NSApp.activate()
-        var orderedBeforeLayout = false
-        if opening, case .search = next, contentView !== searchView {
-            // Overlap activation with the initial SwiftUI layout.
-            contentView = nil
-            makeKeyAndOrderFront(nil)
-            orderedBeforeLayout = true
+        if !NSApp.isActive { NSApp.activate() }
+        let orderedBeforeLayout: Bool
+        switch next {
+        case .search: orderedBeforeLayout = opening && pageView !== searchView
+        case .clipboard: orderedBeforeLayout = opening && !continuingHistory
+        default: orderedBeforeLayout = false
         }
-        makeFirstResponder(nil)
+        if orderedBeforeLayout { makeKeyAndOrderFront(nil) }
+        if !continuingHistory { makeFirstResponder(nil) }
         lastSearchKey = nil
         page = next
         switch next {
@@ -919,7 +1025,7 @@ final class SearchPanel: NSPanel {
         case .clipboard:
             title = "Lumen · 剪贴板历史"
             launcher.clipboard.openPanel()
-            displayHistory()
+            displayHistory(opening: opening, reusing: restoring)
         case .developer(let tool, let input):
             title = "Lumen · " + tool.hit.title
             let view = DeveloperView(panel: self, tool: tool, input: input).lumenPanel(launcher.appearance)
@@ -966,10 +1072,13 @@ final class SearchPanel: NSPanel {
         }
         if opening {
             ignoresMouseEvents = false
-            contentView?.animateLumen(opening: true)
+            if !continuingHistory { contentView?.animateLumen(opening: true) }
         }
-        if !orderedBeforeLayout { makeKeyAndOrderFront(nil) }
+        if !orderedBeforeLayout && (opening || !isKeyWindow) { makeKeyAndOrderFront(nil) }
+        if case .clipboard = next { restoreInputFocus() }
         if case .search = next { launcher.searchPaused = false }
+        // Commit a relocated panel before AppKit dequeues another hotkey.
+        if previousFrame != frame && (!opening || launcher.clipboard.browsing) { CATransaction.flush() }
     }
 
     static var pointerScreen: NSScreen? {
@@ -987,65 +1096,103 @@ final class SearchPanel: NSPanel {
         return NSRect(origin: NSPoint(x: area.midX - size.width/2, y: y), size: size)
     }
 
-    func displayHistory() {
+    func displayHistory(opening: Bool = false, reusing current: NSView? = nil) {
+        switchingPage = !opening
         let rect = launcher.clipboard.style == .cards ? defaultFrame(.cards) : searchFrame ?? defaultFrame(.list)
-        display(NSHostingView(rootView: ClipboardView(history: launcher.clipboard, panel: self)), in: rect)
+        display(NSHostingView(rootView: ClipboardView(history: launcher.clipboard, panel: self)),
+                in: rect, reusing: current ?? preparedHistory)
+        preparedHistory = nil
     }
 
     private func display<V: View>(_ make: @autoclosure () -> NSHostingView<V>, in rect: NSRect, reusing view: NSView? = nil) {
         let host = (view as? NSHostingView<V>) ?? make()
-        let switchingPage = isPresented && contentView != nil && contentView !== host
-        if contentView !== host {
-            contentView?.stopLumenMotion()
-            host.sizingOptions = []
-            contentView = host
-        }
-        if frame != rect { setFrame(rect, display: true) }
-        host.layoutSubtreeIfNeeded()
-        if switchingPage && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = 0.6
-            fade.toValue = 1
-            fade.duration = 0.14
-            fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            host.layer?.add(fade, forKey: "lumen.page")
+        // The window and its page must move together. Only the content has a slide animation.
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            let previous = pageView === host ? nil : pageView
+            if pageView !== host, let contentView {
+                host.sizingOptions = []
+                host.autoresizingMask = []
+                host.frame = NSRect(origin: .zero, size: rect.size)
+                if host.superview == nil { contentView.addSubview(host) }
+                else { host.isHidden = false }
+                // Keep the old page visible while SwiftUI lays out the incoming one.
+                host.layoutSubtreeIfNeeded()
+                previous?.autoresizingMask = []
+                pageView = host
+            }
+            if frame != rect {
+                setFrame(rect, display: isVisible)
+                contentView?.fitLumenGlint()
+            }
+            host.autoresizingMask = [.width, .height]
+            host.layoutSubtreeIfNeeded()
+            guard let previous else { return }
+            if previous === searchView, host is NSHostingView<ClipboardView> {
+                searchView.isHidden = true
+            } else {
+                previous.removeFromSuperview()
+                guard let old = previous as? NSHostingView<ClipboardView>, !(host is NSHostingView<ClipboardView>) else { return }
+                launcher.clipboard.closePanel()
+                preparedHistory = old
+            }
+            // A reversal during the slide can reuse the view and running widget subscriptions.
+            pageCleanup?.cancel()
+            pageCleanup = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(LumenStyle.pageDuration)) } catch { return }
+                guard let self else { return }
+                if searchView.isHidden { launcher.searchPaused = true }
+                preparedHistory = nil
+                pageCleanup = nil
+            }
         }
     }
 
     func dismiss(restoreFocus: Bool = false, immediately: Bool = false) {
-        if immediately, let dismissal {
-            dismissal.cancel()
+        if immediately, dismissal != nil {
             finishDismissal()
             return
         }
         guard isPresented, leavePage(dismissing: true) else { return }
         rememberPage()
-        let target = previousApp
+        let target = focusReturnTarget
         previousApp = nil
         searchFrame = nil
         ignoresMouseEvents = true
-        if immediately || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            finishDismissal()
-        } else {
-            contentView?.animateLumen(opening: false)
-            dismissal = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(LumenStyle.closeDuration))
-                guard !Task.isCancelled else { return }
-                self?.finishDismissal()
+        if !immediately, let contentView, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let id = UUID()
+            dismissal = id
+            contentView.animateLumen(opening: false) { [weak self] in
+                guard let self, dismissal == id else { return }
+                finishDismissal()
             }
+        } else {
+            finishDismissal()
         }
         if restoreFocus, NSApp.isActive, let target, !target.isTerminated { target.activate() }
     }
 
     private func finishDismissal() {
         orderOut(nil)
+        if pageCleanup != nil {
+            pageCleanup?.cancel()
+            pageCleanup = nil
+            preparedHistory = nil
+        }
+        launcher.searchPaused = true
+        if searchView.isHidden {
+            searchView.removeFromSuperview()
+            searchView.isHidden = false
+        }
         contentView?.stopLumenMotion()
-        if contentView === searchView {
+        if pageView === searchView {
             // Keep the layout and accessibility tree, but end editing and stop live updates.
             makeFirstResponder(nil)
-            launcher.searchPaused = true
+            // Keep previews and calculations in place until the fade has finished.
+            launcher.clearSearchOverlays()
         } else {
-            contentView = nil
+            pageView?.removeFromSuperview()
+            pageView = nil
         }
         if savedPage == nil { clearPage() }
         if case .clipboard = page { launcher.clipboard.closePanel() }
@@ -1205,14 +1352,16 @@ final class SearchPanel: NSPanel {
         }
         if event.type == .keyDown { restoreInputFocus(for: event) }
         if event.type == .keyDown, (firstResponder as? NSTextView)?.hasMarkedText() != true {
-            if let shortcut = Shortcut(event: event), launcher.handleScreenShortcut(shortcut, repeating: event.isARepeat) { return }
-            if let shortcut = launcher.clipboard.shortcut, Shortcut(event: event) == shortcut {
-                if !event.isARepeat { toggleClipboard() }
-                return
-            }
-            if let shortcut = launcher.shortcut, Shortcut(event: event) == shortcut {
-                if !event.isARepeat { toggleSearch() }
-                return
+            if let shortcut = Shortcut(event: event) {
+                if launcher.handleScreenShortcut(shortcut, repeating: event.isARepeat) { return }
+                if shortcut == launcher.clipboard.shortcut {
+                    if !event.isARepeat { toggleClipboard() }
+                    return
+                }
+                if shortcut == launcher.shortcut {
+                    if !event.isARepeat { toggleSearch() }
+                    return
+                }
             }
             guard dismissal == nil else { return }
             switch page {

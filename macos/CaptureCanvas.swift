@@ -92,7 +92,8 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height - source.screen.safeAreaInsets.top)
     }
     private var viewport: CGRect {
-        CGRect(x: 12, y: 112, width: usable.width - 24, height: max(1, usable.height - 170))
+        let bottom = max(112, toolbar.expandedHeight + 18)
+        return CGRect(x: 12, y: bottom, width: usable.width - 24, height: max(1, usable.height - bottom - 58))
     }
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -180,7 +181,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
 
     private func pixel(at point: CGPoint) -> CapturePixel? {
         guard loading == nil, input == nil,
-              !hasToolbar || toolbar.isHidden || !toolbar.frame.contains(point) else { return nil }
+              !hasToolbar || toolbar.isHidden || !toolbar.covers(point) else { return nil }
         if isLongImage && !viewport.contains(point) { return nil }
         if let pixel = CapturePixel(image: image, at: point, in: extent) { return pixel }
         // A single-window capture leaves the rest of the frozen desktop visible.
@@ -342,7 +343,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
             NSCursor.crosshair.set()
         }
         showLoupe(at: p, magnified: session.editor == nil)
-        if hasToolbar, recordingApp == nil, let selection, !toolbar.frame.contains(p) {
+        if hasToolbar, recordingApp == nil, let selection, !toolbar.covers(p) {
             // At the screen edge a preview can overlap the crop. Let the pointer reach the image underneath.
             let reveal = input == nil && noteFrame?.intersection(selection).contains(p) == true
             if reveal != revealUnderNotes { revealUnderNotes = reveal; needsDisplay = true }

@@ -36,6 +36,15 @@ enum Applications {
         return icon
     }
 
+    @MainActor static func icon(bundleID: String) -> NSImage? {
+        let key = "bundle:\(bundleID)" as NSString
+        if let icon = icons.object(forKey: key) { return icon }
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
+        let image = icon(for: url.path)
+        icons.setObject(image, forKey: key)
+        return image
+    }
+
     @MainActor static func invalidateIcons() { icons.removeAllObjects() }
 
     final class Watcher {

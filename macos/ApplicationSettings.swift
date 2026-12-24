@@ -4,14 +4,9 @@ import SwiftUI
 struct ApplicationSettings: View {
     let launcher: Launcher
     unowned let window: NSWindow
-    @State private var query = ""
-    @State private var editingPath: String?
-    @State private var failure: String?
-    @State private var trusted = AXIsProcessTrusted()
-    private var manager: AppShortcuts { launcher.appShortcuts }
 
-    private var apps: [AppEntry] {
-        let bindings = manager.bindings
+    var body: some View {
+        let bindings = launcher.appShortcuts.bindings
         let options = launcher.appSearchOptions
         var entries = launcher.apps
         let configured = Set(bindings.keys).union(options.keys)
@@ -19,22 +14,41 @@ struct ApplicationSettings: View {
             let title = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
             entries.append(AppEntry(path: path, title: title, aliases: []))
         }
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return entries.filter { app in
-            term.isEmpty || app.title.localizedCaseInsensitiveContains(term) ||
-                app.aliases.contains { $0.localizedCaseInsensitiveContains(term) } ||
-                options[app.path]?.aliases.contains { $0.localizedCaseInsensitiveContains(term) } == true
-        }.sorted {
+        entries.sort {
             let a = bindings[$0.path] != nil, b = bindings[$1.path] != nil
             return a == b ? $0.title.localizedStandardCompare($1.title) == .orderedAscending : a
+        }
+        return ApplicationList(launcher: launcher, window: window, apps: entries)
+            .onAppear { launcher.refreshApps() }
+    }
+}
+
+private struct ApplicationList: View {
+    let launcher: Launcher
+    unowned let window: NSWindow
+    let apps: [AppEntry]
+    @State private var query = ""
+    @State private var editingPath: String?
+    @State private var failure: String?
+    @State private var trusted = AXIsProcessTrusted()
+    private var manager: AppShortcuts { launcher.appShortcuts }
+
+    private var filteredApps: [AppEntry] {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return apps }
+        let options = launcher.appSearchOptions
+        return apps.filter { app in
+            app.title.localizedCaseInsensitiveContains(term) ||
+                app.aliases.contains { $0.localizedCaseInsensitiveContains(term) } ||
+                options[app.path]?.aliases.contains { $0.localizedCaseInsensitiveContains(term) } == true
         }
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("别名和原名都能搜到应用。关闭「可检索」后，主搜索会隐藏该应用，快捷键仍然有效。")
+            Text("可用原名或别名搜索应用。关闭「可检索」后，应用会从「全部」和「应用」中隐藏，快捷键仍有效。")
                 .fixedSize(horizontal: false, vertical: true)
-            Text("录制组合键或连按两次修饰键来打开应用。应用在前台时，再按一次可最小化当前窗口。")
+            Text("点击按键框，输入组合键或连按两次修饰键。应用在前台时，再次触发可最小化当前窗口。")
                 .foregroundStyle(LumenStyle.secondary).fixedSize(horizontal: false, vertical: true)
             if !trusted {
                 Button("双击修饰键和最小化窗口需要辅助功能权限，打开系统设置…") {
@@ -51,21 +65,21 @@ struct ApplicationSettings: View {
                 }
             }
             if let failure { Text(failure).foregroundStyle(.orange) }
-            let results = apps
+            let results = filteredApps
             if results.isEmpty {
                 Text(launcher.apps.isEmpty ? "正在读取应用…" : "未找到匹配的应用").foregroundStyle(.secondary)
             }
             LazyVStack(spacing: 0) {
                 ForEach(results, id: \.path) { app in
-                    if app.path != results.first?.path { Divider() }
-                    row(app)
+                    row(app).overlay(alignment: .top) {
+                        if app.path != results.first?.path { Divider() }
+                    }
                 }
             }
             .padding(.horizontal, 12)
             .lumenCard()
         }
         .font(.system(size: 13))
-        .onAppear { launcher.refreshApps() }
         .onChange(of: query) { failure = nil; editingPath = nil }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification, object: window)) { _ in
             let authorized = AXIsProcessTrusted()

@@ -134,7 +134,7 @@ private struct ActionList: View {
                 .padding(.horizontal, 16).frame(height: 40)
         }
         .font(.system(size: 14)).lineLimit(1).frame(width: 350)
-        .background((scheme == .dark ? LumenStyle.surface : .white).opacity(0.86), in: shape)
+        .background(LumenStyle.cardSurface.opacity(0.86), in: shape)
         .background(.regularMaterial, in: shape)
         .overlay(shape.strokeBorder(Color.primary.opacity(0.18), lineWidth: 0.7))
         .shadow(color: .black.opacity(scheme == .dark ? 0.36 : 0.18), radius: 16, y: 5)
@@ -153,7 +153,7 @@ extension View {
                     ZStack(alignment: .bottomTrailing) {
                         Color.clear.contentShape(Rectangle()).onTapGesture { menu.dismiss() }
                         ActionList(menu: menu).padding(8)
-                            .modifier(PageMotion(depth: 1, initial: true))
+                            .modifier(PageMotion(depth: 1, panel: nil))
                     }
                 }
             }

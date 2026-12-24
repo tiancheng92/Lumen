@@ -175,7 +175,18 @@ import AppKit
     try history.setEnabled(false)
     try await wait(history)
     precondition(history.clips.first?.extraction == .image)
+    let pending = history.clips[0].id
+    for i in 0..<32 {
+        board.clearContents()
+        precondition(board.setString("row \(i)", forType: .string))
+        try history.record(read())
+    }
+    history.loadMore(ifNear: history.results.last!.id)
+    history.selectedID = pending
+    let visible = history.results.map(\.id)
+    precondition(visible.count == 33)
     try history.setEnabled(true)
     try await wait(history)
+    precondition(history.results.map(\.id) == visible)
     precondition(history.selected?.extractedText?.contains("中文测试") == true)
 }

@@ -60,10 +60,11 @@ final class Lumen: NSObject, NSApplicationDelegate {
             launcher.lockScreen = { [weak self] in self?.lockScreen() }
             launcher.toggleRecording = { [weak self] in self?.toggleRecording() }
             ScreenshotController.shared.startRecording = { [weak self] in self?.startRecording($0, target: $1, audio: $2, showKeys: $3) }
-            launcher.takeScreenshot = { mode in
+            launcher.takeScreenshot = { [weak launcher] mode in
                 guard !ScreenshotController.shared.isActive else { return }
-                // Let AppKit close the status menu before freezing the screen.
-                DispatchQueue.main.async { ScreenshotController.shared.start(mode) }
+                let target = launcher?.panel?.focusReturnTarget
+                // Close the menu or launcher before capturing, without activating another app in between.
+                DispatchQueue.main.async { ScreenshotController.shared.start(mode, returningTo: target) }
             }
             launcher.appShortcuts.onTrigger = { [weak self] path in
                 guard let self, !ScreenshotController.shared.isActive else { return }

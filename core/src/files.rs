@@ -762,6 +762,23 @@ mod tests {
     }
 
     #[test]
+    fn recent_mask_collision_cannot_displace_a_later_literal_match() {
+        let mut state = State::default();
+        for path in ["/xab", "/yba", "/zzab"] {
+            state.insert(path, false);
+        }
+        let index = FileIndex {
+            state: Arc::new(RwLock::new(state)),
+            stop: mpsc::channel().0,
+        };
+        let mut catalog = crate::Catalog::default();
+        catalog.usage.insert("/yba".into(), 100);
+        catalog.usage.insert("/zzab".into(), 80);
+        let hits = crate::search(&catalog, Some(&index), "ab", 2, 1, 0);
+        assert_eq!(hits[0].path, "/zzab");
+    }
+
+    #[test]
     fn folded_paths_and_recent_files_keep_original_names_and_order() {
         let mut state = State::default();
         for path in [

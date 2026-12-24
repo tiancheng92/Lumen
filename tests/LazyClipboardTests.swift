@@ -71,4 +71,20 @@ import SQLite3
         precondition(sqlite3_step(statement) == SQLITE_DONE)
         sqlite3_finalize(statement)
     }
+
+    // A type-scoped search must not decrypt unrelated records.
+    try history.record(image)
+    board.clearContents()
+    precondition(board.setString("person@example.org", forType: .string))
+    let email = Clip.read(from: board, source: "Lazy test", bundleID: nil)!
+    try history.record(email)
+    exec("UPDATE clipboard_search SET payload=zeroblob(length(payload)) WHERE id='\(image.id.uuidString)'")
+    history.openPanel()
+    history.query = "lazy"
+    history.kind = .email
+    try await waitForSearch(history)
+    precondition(history.resultIDs == [email.id])
+    history.query += " example"
+    try await waitForSearch(history)
+    precondition(history.resultIDs == [email.id])
 }

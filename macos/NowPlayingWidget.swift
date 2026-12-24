@@ -269,12 +269,14 @@ struct MediaCard: View {
 
 private struct MediaGlyph: View {
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let playing: Bool?
     var locked = false
 
     var body: some View {
         let symbol = playing == nil ? "playpause.fill" : playing == true ? "pause.fill" : "play.fill"
         Image(systemName: symbol)
+            .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
             .font(.system(size: 10, weight: .bold))
             .offset(x: playing == false ? 0.7 : 0)
             .foregroundStyle(scheme == .dark ? Color.black.opacity(0.9) : Color.white)

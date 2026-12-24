@@ -17,19 +17,35 @@ enum SettingsPage: String, CaseIterable {
     case passwords = "1Password"
 
     static let groups: [(title: String, pages: [SettingsPage])] = [
-        ("偏好设置", [.general, .appearance, .widgets]),
+        ("启动与界面", [.general, .appearance, .widgets]),
         ("应用与窗口", [.applications, .switcher, .windows]),
-        ("文件与内容", [.files, .clipboard, .capture]),
-        ("服务与集成", [.translation, .model, .passwords])
+        ("内容工具", [.files, .clipboard, .capture, .translation]),
+        ("服务与集成", [.model, .passwords])
     ]
 
     var tint: Color {
         switch self {
-        case .general, .windows, .passwords: LumenStyle.accent
-        case .appearance, .applications, .model: LumenStyle.violet
-        case .widgets, .switcher, .translation: LumenStyle.mint
-        case .files, .clipboard: LumenStyle.amber
-        case .capture: LumenStyle.coral
+        case .general, .appearance, .widgets: LumenStyle.accent
+        case .applications, .switcher, .windows: LumenStyle.sky
+        case .files, .clipboard, .capture, .translation: LumenStyle.mint
+        case .model, .passwords: LumenStyle.amber
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .general: "启动行为、搜索重置与快捷键"
+        case .appearance: "搜索与剪贴板的背景颜色和透明度"
+        case .widgets: "选择小组件，调整显示顺序"
+        case .applications: "设置应用别名、快捷键与搜索开关"
+        case .switcher: "设置 ⌘Tab 的切换方式和预览样式"
+        case .windows: "配置窗口布局与快捷键"
+        case .files: "设置索引目录和排除规则"
+        case .clipboard: "历史记录、保留时间与浏览样式"
+        case .capture: "截图、录屏与文字识别快捷键"
+        case .translation: "画框翻译、目标语言与模型"
+        case .model: "配置模型服务和连接信息"
+        case .passwords: "管理可用于搜索的 1Password 账户"
         }
     }
 
@@ -77,7 +93,7 @@ private struct ExclusionPatterns: View {
             Text("默认跳过 .git 目录，按目录层级读取 .gitignore 和 .ignore，并遵循 Git 全局排除规则和仓库的 .git/info/exclude。")
                 .foregroundStyle(LumenStyle.secondary).fixedSize(horizontal: false, vertical: true)
             if editing {
-                Text(verbatim: "全局规则用换行或逗号分隔，例如 *.tmp, **/cache/**。")
+                Text(verbatim: "每行一条，也可用逗号分隔。保存后对所有索引范围生效，例如 *.tmp, **/cache/**。")
                     .foregroundStyle(LumenStyle.secondary)
                 TextEditor(text: $draft)
                     .font(.system(size: 13, design: .monospaced))
@@ -159,7 +175,7 @@ private struct TranslationSettings: View {
                 Spacer()
                 Button("大模型设置…", action: configureModel)
             }
-            Text("提交文本或完成框选后，文字会发送给模型，可能产生费用。截图保留在本机。")
+            Text("翻译时只将文字发送给模型，可能产生费用。画框翻译的截图保留在本机。")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
         .font(.system(size: 13))
@@ -245,11 +261,49 @@ final class SettingsWindow: NSWindow {
     override func cancelOperation(_ sender: Any?) { performClose(sender) }
 }
 
+private struct SettingsWave: View {
+    let page: SettingsPage
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if reduceMotion { wave(0) }
+        else {
+            KeyframeAnimator(initialValue: CGFloat.zero, trigger: page) { progress in
+                wave(sin(progress * .pi))
+            } keyframes: { _ in
+                MoveKeyframe(0)
+                LinearKeyframe(1, duration: 0.54)
+            }
+        }
+    }
+
+    private func wave(_ lift: CGFloat) -> some View {
+        Canvas { context, size in
+            let w = size.width, h = size.height
+            let light = GraphicsContext.Shading.linearGradient(
+                Gradient(colors: [.clear, page.tint, LumenStyle.sky, LumenStyle.mint, .clear]),
+                startPoint: .zero, endPoint: CGPoint(x: w, y: 0))
+            for i in 0...14 {
+                let t = CGFloat(i) / 14
+                var line = Path()
+                line.move(to: CGPoint(x: 0, y: h * (0.62 - t * 0.25)))
+                line.addCurve(to: CGPoint(x: w, y: h * (0.52 + t * 0.18)),
+                              control1: CGPoint(x: w * (0.46 - 0.14 * lift), y: h * (1.48 - t * 1.66 - 0.44 * lift)),
+                              control2: CGPoint(x: w * (0.58 + 0.08 * lift), y: h * (t * 1.72 - 0.66 + 0.54 * lift)))
+                context.opacity = i == 0 ? 0.92 : 0.36
+                context.stroke(line, with: light, lineWidth: i == 0 ? 1.3 : 0.65)
+            }
+        }
+        .allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
+
 private struct SettingsView: View {
     unowned let window: SettingsWindow
     let navigation: SettingsNavigation
     let launcher: Launcher
     let register: (Shortcut?, LauncherKey) throws -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var login = SMAppService.mainApp.status
     @State private var error: String?
     @State private var shortcutFailure: (action: LauncherKey, message: String)?
@@ -263,30 +317,33 @@ private struct SettingsView: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            sidebar
+            SettingsSidebar(navigation: navigation)
             Divider()
             VStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 10) {
+                HStack(spacing: 13) {
                     Image(systemName: navigation.page.icon)
-                        .font(.system(size: 17, weight: .medium))
+                        .font(.system(size: 21, weight: .medium))
                         .foregroundStyle(navigation.page.tint)
-                        .frame(width: 34, height: 34)
-                        .background(navigation.page.tint.opacity(0.16).gradient, in: LumenStyle.control)
+                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace, options: .speed(2)))
+                        .frame(width: 44, height: 44)
+                        .background(navigation.page.tint.opacity(0.18).gradient, in: LumenStyle.card)
+                        .overlay(LumenStyle.card.strokeBorder(LumenStyle.rim, lineWidth: 0.8))
+                        .animation(reduceMotion ? nil : LumenStyle.feedback, value: navigation.page)
                         .accessibilityHidden(true)
-                    Text(navigation.page.rawValue).font(.system(size: 21, weight: .semibold))
-                        .accessibilityAddTraits(.isHeader)
-                    Spacer()
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(navigation.page.rawValue).font(.system(size: 22, weight: .semibold))
+                            .accessibilityAddTraits(.isHeader)
+                        Text(navigation.page.summary).font(.system(size: 12)).foregroundStyle(LumenStyle.secondary)
+                    }.layoutPriority(1)
+                    Spacer(minLength: 0)
                     if navigation.open && navigation.page == .files {
-                        indexStatus.task(id: launcher.folders.roots.isEmpty) { await launcher.observeIndex() }
-                        Button("重建索引", systemImage: "arrow.clockwise") {
-                            update { try launcher.rebuildIndex() }
-                        }
-                        .buttonStyle(LumenButton(.secondary)).controlSize(.small)
-                        .disabled(!launcher.canRebuildIndex)
-                        .help("跳过缓存，按当前索引范围和排除规则重新扫描")
+                        IndexControls(launcher: launcher) { update { try launcher.rebuildIndex() } }
+                    } else {
+                        SettingsWave(page: navigation.page)
+                            .frame(maxWidth: 310, maxHeight: 68)
                     }
                 }
-                .padding(.horizontal, 26).frame(height: 72)
+                .padding(.horizontal, 26).frame(height: 84)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         switch navigation.page {
@@ -329,41 +386,82 @@ private struct SettingsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 26).padding(.top, 2).padding(.bottom, 24)
                 }
+                .pageSlide(from: .trailing)
                 .id(navigation.page)
             }
             .frame(maxWidth: 820)
             .frame(maxWidth: .infinity)
         }
         .frame(minWidth: 760, maxWidth: .infinity, minHeight: 480, maxHeight: .infinity)
-        .background(LinearGradient(colors: [navigation.page.tint.opacity(0.075), .clear],
-                                   startPoint: .topLeading, endPoint: .bottomTrailing))
+        .background(RadialGradient(colors: [navigation.page.tint.opacity(0.14), .clear],
+                                   center: UnitPoint(x: 0.45, y: -0.15), startRadius: 0, endRadius: 500))
+        .background(LinearGradient(colors: [.clear, LumenStyle.primary.opacity(0.055)],
+                                   startPoint: .top, endPoint: .bottomTrailing))
         .background(LumenStyle.background)
         .tint(LumenStyle.accent)
         .environment(\.colorScheme, .dark)
-        .onChange(of: navigation.open, initial: true) { _, open in
-            if open { syncLogin() }
-        }
-        .onChange(of: navigation.page) {
-            error = nil
-            shortcutFailure = nil
-            guard window.isVisible, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
-            // Crossfade the rendered pages without laying out every control on every frame.
-            let transition = CATransition()
-            transition.duration = 0.15
-            transition.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            window.contentView?.layer?.add(transition, forKey: "page")
+        .onChange(of: navigation.page) { error = nil; shortcutFailure = nil }
+        .onChange(of: navigation.open && navigation.page == .general, initial: true) { _, visible in
+            if visible { syncLogin() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification, object: window)) { _ in
             if navigation.open && navigation.page == .general { syncLogin() }
         }
     }
+}
 
-    private var sidebar: some View {
+private struct IndexControls: View {
+    let launcher: Launcher
+    let rebuild: () -> Void
+
+    var body: some View {
+        let status = launcher.status
+        let warning = !status.scanning && status.errors > 0
+        HStack(spacing: 6) {
+            Circle().fill(launcher.folders.roots.isEmpty ? LumenStyle.secondary : warning ? Color.orange : LumenStyle.mint)
+                .frame(width: 7, height: 7)
+            if launcher.folders.roots.isEmpty {
+                Text("未设置索引范围")
+            } else if warning {
+                Text("已索引 \(status.count.formatted()) 项 · \(status.errors) 个错误")
+            } else {
+                Text("\(status.scanning ? "正在索引" : "已索引") \(status.count.formatted()) 项")
+            }
+        }
+        .font(.system(size: 12)).monospacedDigit().foregroundStyle(LumenStyle.secondary)
+        .task(id: launcher.folders.roots.isEmpty) { await launcher.observeIndex() }
+
+        Button("重建索引", systemImage: "arrow.clockwise", action: rebuild)
+            .buttonStyle(LumenButton(.secondary)).controlSize(.small)
+            .disabled(!launcher.canRebuildIndex)
+            .help("跳过缓存，按当前索引范围和排除规则重新扫描")
+    }
+}
+
+private struct SettingsSidebar: View {
+    let navigation: SettingsNavigation
+    @Namespace private var selection
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var sparkle = false
+
+    var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 40, height: 40)
+                Image(nsImage: NSApp.applicationIconImage).resizable().interpolation(.high).frame(width: 40, height: 40)
+                    .overlay {
+                        RadialGradient(colors: [.white, .cyan.opacity(0.5), .clear],
+                                       center: UnitPoint(x: 0.66, y: 0.39), startRadius: 0, endRadius: 12)
+                            .keyframeAnimator(initialValue: 0.0, trigger: sparkle) { glow, intensity in
+                                glow.opacity(intensity)
+                            } keyframes: { _ in
+                                CubicKeyframe(0.9, duration: 0.14)
+                                CubicKeyframe(0, duration: 0.32)
+                            }
+                    }
+                    .onHover { if $0 && !reduceMotion { sparkle.toggle() } }
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("Lumen").font(.system(size: 17, weight: .semibold))
+                    Text("Lumen").font(.system(size: 19, weight: .bold, design: .rounded))
                     Text("流光一闪").font(.system(size: 12)).foregroundStyle(LumenStyle.secondary)
                 }
             }.padding(.leading, 18).padding(.top, 34).padding(.bottom, 14)
@@ -376,7 +474,8 @@ private struct SettingsView: View {
                                     .foregroundStyle(LumenStyle.secondary).padding(.leading, 10).padding(.bottom, 3)
                                     .accessibilityAddTraits(.isHeader)
                                 ForEach(group.pages, id: \.self) { page in
-                                    sidebarButton(page).id(page)
+                                    SettingsButton(page: page, navigation: navigation, group: group.title, selection: selection)
+                                        .id(page)
                                 }
                             }
                         }
@@ -389,41 +488,66 @@ private struct SettingsView: View {
                 .font(.system(size: 12)).foregroundStyle(.secondary).padding(.leading, 21).frame(height: 36)
         }
         .frame(width: 202)
-        .background(LumenStyle.background.opacity(0.64))
+        .background(LinearGradient(colors: [LumenStyle.accent.opacity(0.09), .clear, LumenStyle.primary.opacity(0.055)],
+                                   startPoint: .topLeading, endPoint: .bottomTrailing))
+        .background(LumenStyle.background)
     }
+}
 
-    private func sidebarButton(_ page: SettingsPage) -> some View {
+private struct SettingsButton: View {
+    let page: SettingsPage
+    let navigation: SettingsNavigation
+    let group: String
+    let selection: Namespace.ID
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovered = false
+
+    var body: some View {
         let selected = navigation.page == page
-        return Button { if !selected { navigation.page = page } } label: {
+        Button { if !selected { navigation.page = page } } label: {
             HStack(spacing: 10) {
                 Image(systemName: page.icon)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(page.tint)
-                    .frame(width: 22, height: 22)
-                    .background(page.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                    .frame(width: 23, height: 23)
+                    .background(page.tint.opacity(selected ? 0.21 : 0.09).gradient, in: RoundedRectangle(cornerRadius: 7))
                     .accessibilityHidden(true)
-                Text(page.rawValue).font(.system(size: 13.5, weight: .medium))
+                Text(page.rawValue).font(.system(size: 13.5, weight: selected ? .semibold : .medium))
                     .foregroundStyle(selected ? Color.white : Color.white.opacity(0.88))
                 Spacer()
             }
             .padding(.horizontal, 9).frame(height: 33)
             .background {
                 if selected {
-                    LumenStyle.control.fill(LinearGradient(colors: [page.tint.opacity(0.20), page.tint.opacity(0.07)],
-                                                           startPoint: .leading, endPoint: .trailing))
+                    LumenStyle.control.fill(LinearGradient(colors: [page.tint.opacity(0.25), page.tint.opacity(0.07)],
+                                                           startPoint: .topLeading, endPoint: .bottomTrailing))
                         .overlay(LumenStyle.control.strokeBorder(page.tint.opacity(0.25), lineWidth: 0.7))
+                        .overlay(alignment: .leading) {
+                            Capsule().fill(page.tint.gradient).frame(width: 3, height: 16)
+                                .shadow(color: page.tint.opacity(0.6), radius: 3)
+                        }
+                        // Crossfade between groups instead of sweeping across section headings.
+                        .matchedGeometryEffect(id: group, in: selection, properties: .position)
+                        .allowsHitTesting(false)
+                } else if hovered {
+                    LumenStyle.control.fill(page.tint.opacity(0.08))
                 }
             }
             .contentShape(Rectangle())
+            .animation(reduceMotion ? nil : .smooth(duration: LumenStyle.pageDuration), value: selected)
+            .animation(reduceMotion ? nil : LumenStyle.feedback, value: hovered)
         }
+        .onHover { hovered = $0 }
         .buttonStyle(.plain).accessibilityAddTraits(selected ? .isSelected : [])
     }
+}
 
-    private var resetDescription: String {
+private extension SettingsView {
+    var resetDescription: String {
         switch launcher.resetDelay {
-        case 0: "收起窗口时清空输入，切回「全部」标签。"
-        case -1: "重新打开窗口时恢复上次的页面、输入和标签。"
-        default: "收起窗口后开始计时。到时清空输入，返回「全部」标签。"
+        case 0: "收起窗口时清空输入，返回「全部」标签。"
+        case -1: "不自动重置。再次打开时恢复上次的页面、输入和标签。"
+        default: "收起后开始计时。到时清空输入，返回「全部」标签。"
         }
     }
 
@@ -469,7 +593,9 @@ private struct SettingsView: View {
         }
         Text("搜索窗口内的操作").font(.headline)
         VStack(spacing: 0) {
-            keyHint("切换搜索标签", "Tab", "⇧Tab")
+            keyHint("切换到下一个搜索标签", "Tab")
+            Divider()
+            keyHint("切换到上一个搜索标签", "⇧Tab")
             Divider()
             keyHint("在访达中显示所选应用或文件", "⌘", "↵")
             Divider()
@@ -572,7 +698,7 @@ private struct SettingsView: View {
         Text("按键显示").font(.headline)
         VStack(spacing: 0) {
             HStack {
-                caption("在桌面右下角显示按键", "录屏时暂停桌面显示。视频中的按键由录屏工具条上的「按键」控制。")
+                caption("在桌面右下角显示按键", "录屏时暂停桌面显示。要在视频中显示按键，请打开录屏工具栏的「按键」。")
                 Spacer()
                 Toggle("按键显示", isOn: Binding(get: { launcher.keyDisplay.enabled }, set: { enabled in
                     update { try launcher.keyDisplay.setEnabled(enabled) }
@@ -593,10 +719,9 @@ private struct SettingsView: View {
         Text("系统权限").font(.headline)
         VStack(spacing: 0) {
             HStack {
-                caption("屏幕录制权限", "截图、录屏、文字与文档处理和窗口预览需要此权限。")
+                caption("屏幕录制权限", "截图、录屏、框选 OCR、文档矫正、画框翻译和窗口预览需要此权限。")
                 Spacer()
-                Label(canCapture ? "已授权" : "未授权", systemImage: canCapture ? "checkmark.circle.fill" : "info.circle")
-                    .font(.system(size: 12)).foregroundStyle(canCapture ? Color.green : .orange)
+                permissionStatus(canCapture)
                 Button("打开系统设置…") {
                     if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
                         NSWorkspace.shared.open(url)
@@ -670,6 +795,12 @@ private struct SettingsView: View {
         }.frame(height: 37)
     }
 
+    private func permissionStatus(_ granted: Bool) -> some View {
+        Label(granted ? "已授权" : "未授权", systemImage: granted ? "checkmark.circle.fill" : "info.circle")
+            .font(.system(size: 12)).foregroundStyle(granted ? Color.green : .orange)
+            .fixedSize()
+    }
+
     private func caption(_ title: String, _ detail: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(title).font(.system(size: 14, weight: .medium))
@@ -677,27 +808,12 @@ private struct SettingsView: View {
         }
     }
 
-    private var indexStatus: some View {
-        let status = launcher.status
-        let warning = !status.scanning && status.errors > 0
-        return HStack(spacing: 6) {
-            Circle().fill(warning ? Color.orange : LumenStyle.accent).frame(width: 7, height: 7)
-            if launcher.folders.roots.isEmpty {
-                Text("未设置索引范围")
-            } else if warning {
-                Text("已索引 \(status.count.formatted()) 项 · \(status.errors) 个错误")
-            } else {
-                Text("\(status.scanning ? "正在索引" : "已索引") \(status.count.formatted()) 项")
-            }
-        }.font(.system(size: 12)).foregroundStyle(LumenStyle.secondary)
-    }
-
     private func folderList(excluding: Bool) -> some View {
         let title = excluding ? "排除目录" : "索引范围"
         let paths = excluding ? launcher.folders.excluded : launcher.folders.roots
         return VStack(spacing: 0) {
             HStack {
-                caption(title, excluding ? "跳过所选文件夹及其子目录，以及符合排除规则的项目" : "搜索这些文件夹内的文件和子目录")
+                caption(title, excluding ? "排除优先于索引范围。不会删除文件夹或其中的内容。" : "搜索所选文件夹及其子目录。移除所有文件夹可停用文件索引。")
                 Spacer()
                 Button { chooseFolders(excluding: excluding) } label: {
                     Image(systemName: "plus").font(.system(size: 14, weight: .medium))
@@ -768,9 +884,10 @@ private struct SettingsView: View {
         case .ocr: "在本机识别文字，置顶截图后可选取并复制。"
         case .document where shortcut == action.fallback: "矫正倾斜页面。⌃⌘D 可能与系统查词快捷键冲突。"
         case .document: "调整文档四角后按回车置顶，按空格对照原图。"
+        case .imageTranslation where navigation.page == .translation: "将选区文字发送给模型，译为首选语言。快捷键与「截图与录屏」同步。"
         case .imageTranslation: "将选区文字发送给模型，译为「翻译」中设置的首选语言。"
         case .clipboard: "显示或收起剪贴板历史。"
-        default: "点击右侧按键框更改快捷键，按 Esc 取消"
+        default: "点击右侧按键框更改快捷键，按 Esc 取消。"
         }
         let warning = shortcutFailure?.action == action ? shortcutFailure?.message :
             failure ?? (shortcut == nil && !canClear ? "快捷键未生效，请录制其他组合。" : nil)
@@ -894,11 +1011,14 @@ private struct AppearancePreview: View {
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Image(nsImage: LumenMark.template(size: 16)).renderingMode(.template)
+                        .foregroundStyle(LumenStyle.spectrum)
                     Text("搜索应用、命令、文件或文件夹")
                     Spacer()
                 }
                 .font(.system(size: 13)).foregroundStyle(Color.primary.opacity(0.65))
                 .padding(.horizontal, 14).frame(height: 36)
+                .background(LumenStyle.headerLight)
+                Divider()
                 VStack(spacing: 2) {
                     HStack(spacing: 8) {
                         Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 19, height: 19)
@@ -908,6 +1028,7 @@ private struct AppearancePreview: View {
                     }
                     .padding(.horizontal, 8).frame(height: 29)
                     .background(LumenStyle.rowSelection, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(alignment: .leading) { Capsule().fill(LumenStyle.spectrum).frame(width: 2, height: 16) }
                     HStack(spacing: 8) {
                         Image(systemName: "folder.fill").foregroundStyle(LumenStyle.accent).frame(width: 19)
                         Text("文稿")
@@ -946,22 +1067,22 @@ private struct ClipboardPreview: View {
                     VStack(spacing: 1) {
                         row("photo", LumenStyle.accent, 56, selected: true)
                         row("link", .blue, 38)
-                        row("text.alignleft", .purple, 48)
+                        row("text.alignleft", ClipKind.text.tint, 48)
                     }
                     Divider()
                     photo
                 }
             } else {
                 HStack(spacing: 6) {
-                    tile(.blue, icon: "photo") { photo }
-                    tile(.purple, icon: "text.alignleft") {
+                    tile(.image) { photo }
+                    tile(.text) {
                         VStack(alignment: .leading, spacing: 3) {
                             Capsule().frame(height: 3)
                             Capsule().frame(height: 3)
                             Capsule().frame(width: 22, height: 3)
-                        }.foregroundStyle(.black.opacity(0.4)).padding(.horizontal, 8)
+                        }.foregroundStyle(.white.opacity(0.55)).padding(.horizontal, 8)
                     }
-                    tile(.orange, icon: "link") {
+                    tile(.link) {
                         Image(systemName: "link").font(.system(size: 16, weight: .medium)).foregroundStyle(.orange)
                     }
                 }
@@ -987,16 +1108,17 @@ private struct ClipboardPreview: View {
         .background(selected ? LumenStyle.selection : .clear, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
     }
 
-    private func tile(_ tint: Color, icon: String, @ViewBuilder content: () -> some View) -> some View {
+    private func tile(_ kind: ClipKind, @ViewBuilder content: () -> some View) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 4) {
-                Image(systemName: icon).font(.system(size: 7, weight: .bold))
+                Image(systemName: kind.symbol).font(.system(size: 7, weight: .bold))
                 Capsule().frame(width: 16, height: 3)
                 Spacer()
-            }.padding(.horizontal, 5).frame(height: 13).background(tint)
+            }.padding(.horizontal, 5).frame(height: 13)
+                .background(kind.cardHeader)
             content().frame(maxWidth: .infinity, maxHeight: .infinity).padding(2)
         }
-        .background(Color.white.opacity(0.94), in: RoundedRectangle(cornerRadius: 5))
+        .background(Color.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 5))
         .clipShape(RoundedRectangle(cornerRadius: 5))
     }
 }
@@ -1090,8 +1212,9 @@ private extension SettingsView {
                 shortcutRow("剪贴板快捷键", for: .clipboard)
                 Divider()
                 HStack {
-                    caption("自动粘贴", canPaste ? "已允许辅助功能，可直接粘贴到原应用" : "需要辅助功能权限。未授权时可用 ⌘V 手动粘贴")
+                    caption("自动粘贴", canPaste ? "选择记录后可直接粘贴到原应用" : "需要辅助功能权限，也可用 ⌘V 手动粘贴")
                     Spacer()
+                    permissionStatus(canPaste)
                     Button("打开辅助功能…") {
                         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
                             NSWorkspace.shared.open(url)

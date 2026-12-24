@@ -32,7 +32,9 @@ final class ClipboardHistory {
     private(set) var resultIDs: [UUID] = []
     var resultCount: Int { resultIDs.count }
     private let pageSize = 32
-    @ObservationIgnored private var browsing: Bool
+    var initialPageIDs: [UUID] { clips.prefix(pageSize).map(\.id) }
+    private let candidateLimit = 256
+    private(set) var browsing: Bool
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     private(set) var searching = false
     private let images = ClipboardThumbnails()
@@ -227,7 +229,11 @@ final class ClipboardHistory {
             try store.updateExtraction(item, header: header)
             clips[index] = header
             if let row = results.firstIndex(where: { $0.id == id }) { results[row] = ClipSummary(item) }
-            filter(preserveSelection: true)
+            // Extraction only changes text matches. Keep the current scroll window intact otherwise.
+            if browsing, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               self.kind == nil || self.kind == header.kind, !pinnedOnly || header.pinned {
+                filter(preserveSelection: true)
+            }
         } catch {
             failed.insert(id)
             self.error = error.localizedDescription
@@ -333,7 +339,7 @@ final class ClipboardHistory {
         if let previousQuery, error == nil {
             let prefix = previousQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if term.utf8.elementsEqual(prefix.utf8) { return }
-            if !searching, resultCount < clips.count, resultCount <= 256, term.utf8.starts(with: prefix.utf8) {
+            if !searching, resultCount < clips.count, resultCount <= candidateLimit, term.utf8.starts(with: prefix.utf8) {
                 guard resultCount > 0 else { return }
                 candidates = resultIDs
             }
@@ -341,10 +347,10 @@ final class ClipboardHistory {
         searchTask?.cancel()
         searchTask = nil
         searching = !term.isEmpty && !clips.isEmpty
-        guard searching else { return display(matches: nil, previous: previous) }
-        if candidates == nil, pinnedOnly {
-            let pinned = clips.prefix(while: \.pinned)
-            if pinned.count <= 256 { candidates = pinned.map(\.id) }
+        guard searching else { return display(filteredIDs(), previous: previous) }
+        if candidates == nil, pinnedOnly || kind != nil {
+            let subset = filteredIDs(limit: candidateLimit + 1)
+            if subset.count <= candidateLimit { candidates = subset }
         }
         // Keep the last page inert while typing, never after a deletion or a filter change.
         if previousQuery == nil { clearResults() }
@@ -354,7 +360,8 @@ final class ClipboardHistory {
                 guard let reader = try self?.store.clipReader() else { return }
                 let matches = try await reader.matches(term, within: candidates)
                 try Task.checkCancellation()
-                self?.display(matches: matches, previous: previous)
+                guard let self else { return }
+                display(candidates?.filter(matches.contains) ?? filteredIDs(matching: matches), previous: previous)
             } catch {
                 guard !Task.isCancelled else { return }
                 self?.clearResults()
@@ -370,13 +377,22 @@ final class ClipboardHistory {
         selectedID = nil
     }
 
-    private func display(matches: Set<UUID>?, previous: UUID?) {
-        let visible = pinnedOnly ? clips.prefix(while: \.pinned) : clips[...]
+    private func filteredIDs(matching matches: Set<UUID>? = nil, limit: Int = .max) -> [UUID] {
         let kind = kind
-        resultIDs = visible.compactMap { clip in
-            if kind != nil && kind != clip.kind { return nil }
-            return matches?.contains(clip.id) == false ? nil : clip.id
+        let pinnedOnly = pinnedOnly
+        var ids: [UUID] = []
+        for clip in clips {
+            if pinnedOnly && !clip.pinned { break }
+            if let kind, kind != clip.kind { continue }
+            if let matches, !matches.contains(clip.id) { continue }
+            ids.append(clip.id)
+            if ids.count == limit { break }
         }
+        return ids
+    }
+
+    private func display(_ ids: [UUID], previous: UUID?) {
+        resultIDs = ids
         let index = previous.flatMap { resultIDs.firstIndex(of: $0) } ?? 0
         let start = max(0, index - pageSize / 2)
         show(start..<min(start + pageSize, resultCount))

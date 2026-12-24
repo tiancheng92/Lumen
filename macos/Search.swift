@@ -13,10 +13,11 @@ enum Scope: UInt8, CaseIterable {
         }
     }
 
+    var tabIndex: Int { Self.allCases.firstIndex(of: self)! }
+
     func next(backwards: Bool) -> Self {
         let tabs = Self.allCases
-        let index = tabs.firstIndex(of: self)!
-        return tabs[(index + (backwards ? tabs.count - 1 : 1)) % tabs.count]
+        return tabs[(tabIndex + (backwards ? tabs.count - 1 : 1)) % tabs.count]
     }
 }
 
@@ -97,16 +98,17 @@ enum Search {
         return (port ? ":" : "pid:") + query
     }
 
-    private static let commands: [(Hit, [String])] = [
-        (.screenshot, captureAliases), (.recording, recordingAliases), (.keyDisplay, keyDisplayAliases),
-        (.translate, translationAliases),
-        (.ocr, ocrAliases), (.document, documentAliases),
-        (.imageTranslation, imageTranslationAliases),
-        (.google, ["gs", "google"]), (.switchApps, switchAliases),
-        (.brew, ["brew", "homebrew", "services", "fuwu"]), (.processes, processAliases + portAliases),
-        (.uninstall, uninstallAliases),
-        (.passwords, passwordAliases), (.lockScreen, lockScreenAliases)
-    ] + DeveloperTool.allCases.map { ($0.hit, $0.aliases) }
+    private static let commands: [(hit: Hit, title: String, aliases: [String])] = {
+        let entries: [(Hit, [String])] = [
+            (.screenshot, captureAliases), (.recording, recordingAliases), (.keyDisplay, keyDisplayAliases),
+            (.translate, translationAliases), (.ocr, ocrAliases), (.document, documentAliases),
+            (.imageTranslation, imageTranslationAliases), (.google, ["gs", "google"]), (.switchApps, switchAliases),
+            (.brew, ["brew", "homebrew", "services", "fuwu"]), (.processes, processAliases + portAliases),
+            (.uninstall, uninstallAliases), (.passwords, passwordAliases), (.lockScreen, lockScreenAliases)
+        ] + DeveloperTool.allCases.map { ($0.hit, $0.aliases) }
+        return entries.map { hit, aliases in (hit, commandTerm(hit.title), aliases) }
+    }()
+    private static let allCommands = commands.map(\.hit) + WindowCommand.allCases.map(\.hit)
 
     private static func commandTerm(_ text: String) -> String {
         String(text.lazy.filter { !$0.isWhitespace }.prefix(commandLimit + 1)).lowercased()
@@ -114,17 +116,21 @@ enum Search {
 
     private static func commandResults(_ text: String, limit: Int) -> [Hit] {
         let term = commandTerm(text)
-        if term.isEmpty { return commands.map(\.0) + WindowCommand.allCases.map(\.hit) }
-        if let query = DeveloperTool.query(text) { return limit > 0 ? [query.tool.hit] : [] }
-        if processQuery(text) != nil { return limit > 0 ? [.processes] : [] }
-        var results = commands.compactMap { hit, aliases -> Hit? in
-            if hit.title.lowercased().filter({ !$0.isWhitespace }).contains(term)
+        if term.isEmpty { return allCommands }
+        guard limit > 0 else { return [] }
+        if let query = DeveloperTool.query(text) { return [query.tool.hit] }
+        if processQuery(text) != nil { return [.processes] }
+        var results = [Hit]()
+        for (hit, title, aliases) in commands {
+            if title.contains(term)
                 || aliases.contains(where: { $0.hasPrefix(term) })
-                || (hit == .brew && BrewFlow.matches(term)) { return hit }
-            return nil
+                || (hit == .brew && BrewFlow.matches(term)) {
+                results.append(hit)
+                if results.count == limit { return results }
+            }
         }
-        results += WindowCommand.matching(term).map(\.hit)
-        return Array(results.prefix(limit))
+        results += WindowCommand.matching(term).prefix(limit - results.count).map(\.hit)
+        return results
     }
 
     private static func addCommands(to rows: inout [Hit], for text: String, scope: Scope, limit: Int) {

@@ -19,10 +19,15 @@ extension CaptureTool {
 
 final class CaptureButton: NSButton {
     var selected = false {
-        didSet { if selected != oldValue { setAccessibilityValue(selected) } }
+        didSet {
+            if selected != oldValue {
+                setAccessibilityValue(selected)
+                refresh()
+            }
+        }
     }
     var swatch: NSColor?
-    var diameter: CGFloat = 14
+    var strokeWidth: CGFloat?
     var primary = false { didSet { refresh() } }
     private var hovered = false
 
@@ -53,7 +58,7 @@ final class CaptureButton: NSButton {
     override func mouseExited(with event: NSEvent) { hovered = false; refresh(animated: true) }
 
     func refresh(animated: Bool = false) {
-        let active = primary || selected
+        let active = primary || (selected && swatch == nil)
         let fill = active ? LumenStyle.primaryBlue : NSColor.white.withAlphaComponent(image == nil && !title.isEmpty ? 0.075 : 0)
         let background = hovered && isEnabled ? fill.blended(withFraction: active ? 0.08 : 0.12, of: .white) ?? fill : fill
         if animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, let layer {
@@ -62,22 +67,40 @@ final class CaptureButton: NSButton {
             fade.toValue = background.cgColor
             fade.duration = 0.11
             layer.add(fade, forKey: "hover")
-        }
+        } else { layer?.removeAnimation(forKey: "hover") }
         layer?.backgroundColor = background.cgColor
         layer?.borderWidth = active ? 0.8 : 0
         contentTintColor = .white
-        alphaValue = isEnabled ? 1 : 0.32
+        alphaValue = isEnabled ? 1 : 0.52
         needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        if primary {
+            let tint = NSGradient(starting: NSColor(LumenStyle.mint).withAlphaComponent(0.22),
+                                  ending: NSColor.systemPurple.withAlphaComponent(0.34))
+            tint?.draw(in: NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8), angle: 45)
+        }
+        if let width = strokeWidth {
+            let sample = CGRect(x: 5, y: bounds.midY - width / 2, width: bounds.width - 10, height: width)
+            NSColor.white.setFill()
+            NSBezierPath(roundedRect: sample, xRadius: width / 2, yRadius: width / 2).fill()
+            return
+        }
         guard let swatch else { super.draw(dirtyRect); return }
-        let dot = NSBezierPath(ovalIn: CGRect(x: bounds.midX - diameter / 2, y: bounds.midY - diameter / 2,
-                                                width: diameter, height: diameter))
+        let radius = min(8, bounds.width / 2 - 5)
+        let rect = CGRect(x: bounds.midX - radius, y: bounds.midY - radius, width: 2 * radius, height: 2 * radius)
+        let dot = NSBezierPath(ovalIn: rect)
         swatch.setFill()
         dot.fill()
-        NSColor.white.withAlphaComponent(0.25).setStroke()
+        NSColor.white.withAlphaComponent(0.32).setStroke()
         dot.stroke()
+        if selected {
+            let ring = NSBezierPath(ovalIn: rect.insetBy(dx: -3, dy: -3))
+            ring.lineWidth = 2
+            NSColor.white.setStroke()
+            ring.stroke()
+        }
     }
 }
 
@@ -95,6 +118,7 @@ final class CaptureToolbar: NSView {
     private var actions: [Item] = []
     private var offset: CGPoint?
     private var manual: CGPoint?
+    private var available: CGFloat = 0
     private weak var canvas: CaptureCanvas?
 
     init(canvas: CaptureCanvas) {
@@ -105,7 +129,7 @@ final class CaptureToolbar: NSView {
             addSubview(strip)
             strip.wantsLayer = true
             strip.layer?.backgroundColor = NSColor(LumenStyle.surface).cgColor
-            strip.layer?.cornerRadius = 13
+            strip.layer?.cornerRadius = 15
             strip.layer?.cornerCurve = .continuous
             strip.layer?.borderWidth = 0.8
             strip.layer?.borderColor = NSColor.white.withAlphaComponent(0.21).cgColor
@@ -114,13 +138,34 @@ final class CaptureToolbar: NSView {
             strip.layer?.shadowOpacity = 0.32
             strip.layer?.shadowRadius = 9
             strip.layer?.shadowOffset = CGSize(width: 0, height: -3)
+            if canvas.mode == .screenshot {
+                let sheen = CAGradientLayer()
+                sheen.colors = [NSColor.clear.cgColor, LumenStyle.blue.withAlphaComponent(0.095).cgColor]
+                sheen.cornerRadius = 15
+                sheen.cornerCurve = .continuous
+                sheen.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+                strip.layer?.addSublayer(sheen)
+            }
         }
+    }
+
+    private func layoutButtons(width: CGFloat, recording: Bool) {
+        available = width
+        for strip in subviews { strip.subviews.forEach { $0.removeFromSuperview() } }
+        buttons.removeAll()
+        actions.removeAll()
+        // Keep at least 28 pt per icon before wrapping the action group.
+        let compact = !recording && width < 15 * 28 + 232
+        let unit = min(34, floor(compact ? (width - 48) / 10 : (width - 232) / 15))
+        let shortLabels = compact && unit < 28
+        let scrollWidth: CGFloat = shortLabels ? unit : 76
+        let copyWidth: CGFloat = shortLabels ? 48 : 74
         var x: CGFloat = 7
-        let unit = min(32, floor((canvas.bounds.width - 230) / 15))
+        var y: CGFloat = recording ? 6 : compact ? 43 : 7
         func button(_ strip: NSView, _ item: Item, _ title: String, _ symbol: String?, _ shortcut: String = "",
                     width: CGFloat? = nil) -> CaptureButton {
-            let width = width ?? (item == .copy ? 65 : item == .scroll ? 74 : unit)
-            let b = CaptureButton(frame: CGRect(x: x, y: 6, width: width, height: 30))
+            let width = width ?? unit
+            let b = CaptureButton(frame: CGRect(x: x, y: y, width: width, height: recording ? 30 : 32))
             b.focusRingType = .none
             b.refusesFirstResponder = true
             b.title = ""
@@ -141,21 +186,21 @@ final class CaptureToolbar: NSView {
             return b
         }
         func separator(_ strip: NSView) {
-            let line = NSView(frame: CGRect(x: x + 5, y: 12, width: 1, height: 18))
+            let line = NSView(frame: CGRect(x: x + (recording ? 5 : 7), y: y + (recording ? 6 : 7), width: 1, height: 18))
             line.wantsLayer = true
             line.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.20).cgColor
             strip.addSubview(line)
-            x += 11
+            x += recording ? 11 : 14
         }
-        let grip = NSImageView(frame: CGRect(x: x, y: 10, width: 14, height: 22))
+        let grip = NSImageView(frame: CGRect(x: x, y: y + (recording ? 4 : 5), width: 14, height: 22))
         grip.image = NSImage(systemSymbolName: "circle.grid.3x3.fill", accessibilityDescription: "拖动工具条")
         grip.contentTintColor = NSColor(white: 0.65, alpha: 1)
         grip.toolTip = "拖动工具条"
         bar.addSubview(grip)
         x += 20
-        if canvas.mode == .recording {
-            let compact = canvas.bounds.width < 680
-            let unit: CGFloat = canvas.bounds.width < 530 ? 42 : 52
+        if recording {
+            let compact = width < 660
+            let unit: CGFloat = width < 510 ? 42 : 52
             let labels: [(Item, String, String, CGFloat)] = [
                 (.application, "应用 ▾", "", unit + 12), (.region, "区域", "", unit), (.display, "全屏", "F", unit),
                 (.systemAudio, "系统声音", "", compact ? 32 : 96), (.microphone, "麦克风", "", compact ? 32 : 82),
@@ -181,37 +226,43 @@ final class CaptureToolbar: NSView {
         for tool in CaptureTool.allCases {
             let item = tool.info
             let b = button(bar, .tool(tool), item.title, item.symbol, item.key)
+            if tool == .select { separator(bar) }
             if tool == .number { b.toolTip = "序号  N · 双击序号添加或编辑批注" }
         }
-        separator(bar)
+        let toolsWidth = x + 7
+        if compact {
+            y = 7
+            let actionsWidth = 5 * unit + 14 + scrollWidth + 6 + copyWidth
+            x = floor((toolsWidth - actionsWidth) / 2)
+        } else { separator(bar) }
         _ = button(bar, .undo, "撤销", "arrow.uturn.backward", "⌘Z")
         _ = button(bar, .redo, "重做", "arrow.uturn.forward", "⇧⌘Z")
         separator(bar)
-        let scroll = button(bar, .scroll, "长截图", "arrow.up.and.down.square", "S")
-        scroll.imagePosition = .imageLeading
+        let scroll = button(bar, .scroll, "长截图", "arrow.up.and.down.square", "S", width: scrollWidth)
+        scroll.imagePosition = shortLabels ? .imageOnly : .imageLeading
         scroll.title = "长截图"
         scroll.font = .systemFont(ofSize: 12, weight: .medium)
         _ = button(bar, .pin, "贴到桌面", "pin", "P")
         _ = button(bar, .save, "保存 PNG 到「下载」", "square.and.arrow.down", "⌘S")
         _ = button(bar, .cancel, "取消", "xmark", "Esc")
-        x += 4
-        let copy = button(bar, .copy, "复制", nil, "↵")
+        x += 6
+        let copy = button(bar, .copy, "复制", nil, "↵ 或 ⌘C", width: copyWidth)
         copy.primary = true
-        copy.attributedTitle = NSAttributedString(string: "复制 ↵",
+        copy.attributedTitle = NSAttributedString(string: shortLabels ? "复制" : "复制  ↵",
             attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.white])
-        bar.setFrameSize(CGSize(width: x + 7, height: 42))
+        bar.setFrameSize(CGSize(width: compact ? toolsWidth : x + 7, height: compact ? 82 : 46))
         x = 6
+        y = 4
+        let sampleWidth = min(29, floor((bar.frame.width - 26) / 12))
         let names = ["红色", "橙色", "黄色", "绿色", "蓝色", "紫色", "白色", "黑色"]
         for (i, color) in Self.colors.enumerated() {
-            button(palette, .color(i), names[i], nil).swatch = color
+            button(palette, .color(i), names[i], nil, width: sampleWidth).swatch = color
         }
         separator(palette)
         for width in Self.widths {
-            let dot = button(palette, .width(width), "粗细 \(width)", nil)
-            dot.swatch = .white
-            dot.diameter = CGFloat(width) + 2
+            button(palette, .width(width), "粗细 \(width)", nil, width: sampleWidth).strokeWidth = CGFloat(width)
         }
-        palette.setFrameSize(CGSize(width: x + 6, height: 42))
+        palette.setFrameSize(CGSize(width: x + 6, height: 40))
     }
 
     required init?(coder: NSCoder) { nil }
@@ -225,6 +276,9 @@ final class CaptureToolbar: NSView {
     func place(by rect: CGRect, reset: Bool = false) {
         guard let canvas else { return }
         if reset { manual = nil }
+        let limits = canvas.usable.insetBy(dx: 10, dy: 10)
+        let rebuild = limits.width != available
+        if rebuild { layoutButtons(width: limits.width, recording: canvas.mode == .recording) }
         let target: Item? = switch canvas.recordingTarget {
         case .application: .application
         case .region: .region
@@ -259,26 +313,42 @@ final class CaptureToolbar: NSView {
             case .record: button.isEnabled = canvas.recordingTarget != nil
             case .scroll:
                 button.isEnabled = !canvas.isLongImage && !marks.hasMarks
-                button.toolTip = marks.hasMarks ? "请在标注前开始长截图" : "长截图  S"
+                button.toolTip = canvas.isLongImage ? "正在编辑长截图" : marks.hasMarks ? "请在标注前开始长截图" : "长截图  S"
             default: break
             }
-            button.refresh()
+            if rebuild { button.refresh() }
         }
         palette.isHidden = canvas.mode == .recording || (tool == .select && !marks.hasSelection) || tool == .mosaic
-        let limits = canvas.usable.insetBy(dx: 10, dy: 10)
-        let extra: CGFloat = palette.isHidden ? 0 : 48
+        let extra = palette.isHidden ? 0 : palette.frame.height + 6
         let height = bar.frame.height + extra
-        let below = rect.minY - 12 - height >= limits.minY
-        let above = !below && rect.maxY + 12 + height <= limits.maxY
-        let y = below ? rect.minY - 12 - height : above ? rect.maxY + 12 : limits.minY
-        let point = manual ?? (canvas.isLongImage || (canvas.mode == .recording && rect == canvas.bounds)
-            ? CGPoint(x: limits.midX - bar.frame.width / 2, y: limits.minY)
-            : CGPoint(x: rect.maxX - bar.frame.width, y: y))
-        let x = min(max(limits.minX, point.x), limits.maxX - bar.frame.width)
-        frame = CGRect(x: x, y: min(max(limits.minY, point.y), limits.maxY - height),
+        let below = rect.minY - 12 - bar.frame.height
+        let above = rect.maxY + 12
+        let centered = canvas.isLongImage || rect == canvas.bounds
+        let x = centered ? limits.midX - bar.frame.width / 2 : rect.maxX - bar.frame.width
+        let y: CGFloat
+        if centered { y = limits.minY }
+        else if rect.minY - 12 - expandedHeight >= limits.minY { y = below }
+        else if above + expandedHeight <= limits.maxY { y = above }
+        else if below >= limits.minY { y = below }
+        else if above + height <= limits.maxY { y = above }
+        else { y = limits.minY }
+        let anchor = manual ?? CGPoint(x: x, y: y)
+        // Drag and pin the main strip independently of the style palette.
+        let paletteBelow = anchor.y >= limits.minY + extra && (anchor.y <= below || anchor.y + height > limits.maxY)
+        let offset = paletteBelow ? extra : 0
+        frame = CGRect(x: min(max(limits.minX, anchor.x.rounded()), limits.maxX - bar.frame.width),
+                       y: min(max(limits.minY, (anchor.y - offset).rounded()), limits.maxY - height),
                        width: bar.frame.width, height: height)
-        bar.setFrameOrigin(CGPoint(x: 0, y: below ? extra : 0))
-        palette.setFrameOrigin(CGPoint(x: 0, y: below ? 0 : 48))
+        bar.setFrameOrigin(CGPoint(x: 0, y: offset))
+        let inset = min(32, floor((bar.frame.width - palette.frame.width) / 2))
+        palette.setFrameOrigin(CGPoint(x: inset, y: paletteBelow ? 0 : bar.frame.height + 6))
+    }
+
+    var expandedHeight: CGFloat { bar.frame.height + (palette.superview == nil ? 0 : palette.frame.height + 6) }
+
+    func covers(_ point: CGPoint) -> Bool {
+        let local = convert(point, from: superview)
+        return bar.frame.contains(local) || (!palette.isHidden && palette.frame.contains(local))
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -286,7 +356,7 @@ final class CaptureToolbar: NSView {
         return hit is NSButton ? hit : self
     }
 
-    override func mouseDown(with event: NSEvent) { offset = convert(event.locationInWindow, from: nil) }
+    override func mouseDown(with event: NSEvent) { offset = bar.convert(event.locationInWindow, from: nil) }
     override func mouseDragged(with event: NSEvent) {
         guard let offset, let canvas else { return }
         manual = CGPoint(x: event.locationInWindow.x - offset.x, y: event.locationInWindow.y - offset.y)

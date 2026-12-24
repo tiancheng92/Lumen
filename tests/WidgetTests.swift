@@ -50,6 +50,10 @@ import SwiftUI
     let row = ProcessStat("   876  31.5  98304  Google Chrome Helper")
     precondition(row?.pid == 876 && row?.name == "Google Chrome Helper" && row?.cpu == 31.5 && row?.kilobytes == 98304)
     precondition(ProcessStat("bad") == nil && ProcessStat("1 nan 10 bad") == nil)
+    let sample = ["1 2 8 A", "2 1 9 B", "3 1 10 C", "4 5 7 D", "5 1 8 E"].compactMap { ProcessStat($0[...]) }
+    let leaders = ProcessStat.widgetLeaders(in: sample)
+    precondition(leaders[.cpu]?.map(\.pid) == [4, 1, 2] && leaders[.memory]?.map(\.pid) == [3, 2, 1])
+    precondition(ProcessStat.widgetLeaders(in: [])[.cpu]?.isEmpty == true)
     try store.set("widget_layout", "broken")
     let incomplete = try Widgets(store: store)
     precondition(!incomplete.layout.visible && incomplete.error != nil)

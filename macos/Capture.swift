@@ -26,7 +26,7 @@ final class ScreenshotController: NSObject {
     weak var editor: CaptureCanvas?
     var isActive: Bool { mode != nil }
 
-    func start(_ mode: CaptureMode = .screenshot) {
+    func start(_ mode: CaptureMode = .screenshot, returningTo target: NSRunningApplication? = nil) {
         guard !isActive else { cancel(); return }
         guard CaptureSource.requestAccess() else { return }
         if mode == .recording { loadRecordingOptions() }
@@ -37,8 +37,18 @@ final class ScreenshotController: NSObject {
                 let sources = try await CaptureSource.load()
                 try Task.checkCancellation()
                 guard !sources.isEmpty else { throw LumenError("没有可截图的显示器。") }
-                previous = NSWorkspace.shared.frontmostApplication
                 previousWindow = NSApp.keyWindow
+                let front = NSWorkspace.shared.frontmostApplication
+                previous = front == .current && previousWindow == nil ? target : front
+                if !NSApp.isActive {
+                    // Never cover the desktop with a frozen panel that cannot receive Escape.
+                    NSApp.activate()
+                    let deadline = ContinuousClock.now + .milliseconds(300)
+                    while !NSApp.isActive {
+                        guard .now < deadline else { cancel(); return }
+                        try await Task.sleep(for: .milliseconds(8))
+                    }
+                }
                 panels = sources.map { CapturePanel(source: $0, mode: mode) }
                 NotificationCenter.default.addObserver(self, selector: #selector(screenChanged),
                     name: NSApplication.didChangeScreenParametersNotification, object: nil)

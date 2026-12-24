@@ -65,6 +65,13 @@ import Carbon.HIToolbox
     }
     let windows = try Search.query("窗口管理", scope: .commands, limit: 10, ticket: 0)
     precondition(windows == WindowCommand.allCases.map(\.hit))
+    for term in ["截", "翻 译", "窗口", "半", "s", "左", "code", "b"] {
+        let matches = try Search.query(term, scope: .commands, limit: commands.count, ticket: 0)
+        for limit in [0, 1, 3] {
+            let limited = try Search.query(term, scope: .commands, limit: limit, ticket: 0)
+            precondition(limited == Array(matches.prefix(limit)), term)
+        }
+    }
     let unmatched = try Search.query("1+2", scope: .commands, limit: 10, ticket: 0)
     precondition(unmatched.isEmpty)
     launcher.selectScope(.commands)

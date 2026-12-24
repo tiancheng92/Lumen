@@ -7,6 +7,10 @@ import AppKit
     let manager = try WindowManager(store: store)
     let screen = CGRect(x: -1301, y: -70, width: 1301, height: 951)
     let other = CGRect(x: 0, y: 24, width: 1440, height: 876)
+    for area in [screen, other] {
+        let hint = WindowHint.placement(CGSize(width: 177, height: 39), in: area)
+        precondition(abs(hint.midX - area.midX) <= 0.5 && hint.minY == area.minY + 48)
+    }
     let normal = CGRect(x: -700, y: 100, width: 500, height: 400)
     let encoded = ChromeBounds.rectangle(normal)
     precondition(encoded?.descriptorType == typeQDRectangle)
@@ -78,10 +82,23 @@ import AppKit
     precondition(WindowAccess.position(destination, fitting: minimum, in: screen) ==
                  CGPoint(x: screen.maxX - minimum.width, y: screen.maxY - minimum.height))
     precondition(WindowAccess.position(quarter, fitting: CGSize(width: 2000, height: 2000), in: full) == full.origin)
+    let grow = CGSize(width: quarter.width + 64, height: quarter.height + 32)
+    let away = quarter.offsetBy(dx: -10, dy: -8).origin
+    for side in [quarter.offsetBy(dx: 0, dy: -80), quarter.offsetBy(dx: -80, dy: 0)] {
+        precondition(WindowAccess.growthOrigin(side, size: grow, fixed: away, in: full) == side.origin)
+    }
+    precondition(WindowAccess.growthOrigin(quarter, size: grow, fixed: away, in: full) == away)
+    precondition(WindowAccess.growthOrigin(quarter, size: grow, fixed: quarter.origin, in: full) ==
+                 CGPoint(x: quarter.minX - 1, y: quarter.minY))
+    let taller = CGSize(width: quarter.width, height: grow.height)
+    precondition(WindowAccess.growthOrigin(quarter, size: taller, fixed: quarter.origin, in: full) ==
+                 CGPoint(x: quarter.minX, y: quarter.minY - 1))
     let duration = WindowManager.duration(from: left, to: rightHalf)
-    precondition(duration <= 0.23)
-    precondition(WindowManager.duration(from: left, to: left.offsetBy(dx: 300, dy: 0)) < duration)
-    precondition(WindowManager.duration(from: left, to: left.offsetBy(dx: 4000, dy: 0)) <= 0.25)
+    precondition(duration == 0.26)
+    precondition(WindowManager.duration(from: left, to: left.offsetBy(dx: 300, dy: 0)) == 0.20)
+    precondition(WindowManager.duration(from: left, to: left.offsetBy(dx: 4000, dy: 0)) == 0.28)
+    precondition(WindowManager.interpolate(from: left, to: rightHalf, progress: 0.25).minX == 150)
+    precondition(WindowManager.interpolate(from: left, to: rightHalf, progress: 0.75).minX == 750)
     var lastX = left.minX
     for tick in 1...Int(ceil(duration * 120)) {
         let next = WindowManager.interpolate(from: left, to: rightHalf, progress: Double(tick) / (120 * duration))
@@ -94,6 +111,33 @@ import AppKit
     precondition(WindowManager.interpolate(from: halfway, to: screen, progress: 1.1) == screen)
     try manager.setGaps(window: 8, screen: 16)
     let bounds = screen.insetBy(dx: 16, dy: 16)
+    func place(_ command: WindowCommand, _ frame: CGRect) throws -> CGRect {
+        try manager.layout(command, frame: frame, screens: [other, screen], resizable: false).target
+    }
+    let centerX = bounds.minX + ((bounds.width - normal.width) / 2).rounded()
+    let centerY = bounds.minY + ((bounds.height - normal.height) / 2).rounded()
+    let rightX = bounds.maxX - normal.width, bottomY = bounds.maxY - normal.height
+    let placements: [WindowCommand: CGPoint] = [
+        .left: CGPoint(x: bounds.minX, y: centerY), .right: CGPoint(x: rightX, y: centerY),
+        .top: CGPoint(x: centerX, y: bounds.minY), .bottom: CGPoint(x: centerX, y: bottomY),
+        .topLeft: bounds.origin, .topRight: CGPoint(x: rightX, y: bounds.minY),
+        .bottomLeft: CGPoint(x: bounds.minX, y: bottomY), .bottomRight: CGPoint(x: rightX, y: bottomY),
+        .maximize: CGPoint(x: centerX, y: centerY)
+    ]
+    for command in commands {
+        let target = try place(command, normal)
+        let repeated = try place(command, target)
+        precondition(target.origin == placements[command] && target.size == normal.size && repeated == target)
+    }
+    let oversized = CGSize(width: screen.width + 20, height: screen.height + 20)
+    let pinned = WindowAccess.aligned(WindowCommand.bottomRight.frame(in: bounds, gap: 8), size: oversized, in: bounds)
+    precondition(pinned.origin == bounds.origin && pinned.size == oversized)
+    let fractional = CGRect(x: 140, y: 140, width: 423.5, height: 387.5)
+    let fixedTarget = try place(.right, fractional)
+    for step in 1...20 {
+        let tick = WindowManager.interpolate(from: fractional, to: fixedTarget, progress: CGFloat(step) / 20)
+        precondition(tick.size == fractional.size)
+    }
     let tl = try move(.topLeft, from: normal)
     let tr = try move(.topRight, from: normal)
     let bl = try move(.bottomLeft, from: normal)
@@ -114,6 +158,9 @@ import AppKit
     let same = try move(.right, from: right)
     precondition(same == right)
     try manager.setCycle(.displays)
+    let fixedRight = try place(.right, normal)
+    let fixedAcross = try place(.right, fixedRight)
+    precondition(fixedAcross.size == normal.size && fixedAcross.minX == other.minX + 16 && fixedAcross.midY == other.midY)
     let adjacent = try move(.right, from: right)
     precondition(adjacent == WindowCommand.left.frame(in: other.insetBy(dx: 16, dy: 16), gap: 8))
     let above = CGRect(x: -1200, y: -1150, width: 1440, height: 1000)
@@ -122,6 +169,9 @@ import AppKit
     let top = try move(.top, from: normal)
     let up = try manager.layout(.top, frame: top, screens: [screen, above, other])
     precondition(up.target == WindowCommand.bottom.frame(in: above.insetBy(dx: 16, dy: 16), gap: 8))
+    let fixedTop = try place(.top, normal)
+    let fixedUp = try manager.layout(.top, frame: fixedTop, screens: [screen, above, other], resizable: false).target
+    precondition(fixedUp.size == normal.size && fixedUp.maxY == above.maxY - 16 && fixedUp.midX == above.midX)
     try manager.bind(.left, to: nil)
     let restored = try WindowManager(store: Store(directory: directory))
     precondition(restored.shortcuts[.left] == nil && restored.shortcuts.count == 7)

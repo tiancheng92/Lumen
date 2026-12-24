@@ -214,6 +214,7 @@ struct CodexCard: View {
     let windows: [CodexWindow]
     var preview = false
     var warning = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if windows.count == 1, let window = windows.first {
@@ -226,7 +227,10 @@ struct CodexCard: View {
                         .stroke(window.remaining <= 10 ? Color.orange : .mint, style: StrokeStyle(lineWidth: 4, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                     Text("\(window.remaining)%").font(.system(size: 12, weight: .bold, design: .rounded))
-                }.frame(width: 40, height: 40).padding(2).accessibilityHidden(true)
+                        .contentTransition(.numericText())
+                }
+                .frame(width: 40, height: 40).padding(2).accessibilityHidden(true)
+                .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: window.remaining)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Codex · \(window.period)剩余").font(.system(size: 12, weight: .semibold))
                     HStack(spacing: 3) {
@@ -246,15 +250,24 @@ struct CodexCard: View {
                     Spacer()
                     Text("重置时间").foregroundStyle(.secondary)
                 }
-                ForEach(windows.indices, id: \.self) { i in
-                    let window = windows[i]
-                    HStack(spacing: 4) {
-                        Text(window.period)
-                        Text("\(window.remaining)%").bold().foregroundStyle(window.remaining <= 10 ? .orange : Color.mint)
-                        Spacer(minLength: 0)
-                        Text(window.resetTime).foregroundStyle(.secondary)
+                Grid(alignment: .trailing, horizontalSpacing: 4, verticalSpacing: 2) {
+                    ForEach(windows.indices, id: \.self) { i in
+                        let window = windows[i]
+                        let color = window.remaining <= 10 ? Color.orange : LumenStyle.accent
+                        GridRow {
+                            Text(window.period).gridColumnAlignment(.leading)
+                            Text("\(window.remaining)%").bold().foregroundStyle(color).contentTransition(.numericText())
+                            GeometryReader { bar in
+                                if bar.size.width >= 20 {
+                                    Capsule().fill(Color.primary.opacity(0.1))
+                                    Capsule().fill(color.gradient).frame(width: bar.size.width * CGFloat(window.remaining) / 100)
+                                }
+                            }.frame(height: 3).layoutPriority(-1).accessibilityHidden(true)
+                            Text(window.resetTime).foregroundStyle(.secondary)
+                        }
                     }
                 }
+                .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: windows.map(\.remaining))
             }.font(.system(size: 11)).monospacedDigit()
         }
     }

@@ -220,4 +220,22 @@ struct ProcessStat {
             ProcessStat($0, sampledAt: sampledAt)
         }
     }
+
+    static func widgetLeaders(in sample: [Self]) -> [WidgetKind: [Self]] {
+        func topThree(by higher: (Self, Self) -> Bool) -> [Self] {
+            var top: [Self] = []
+            for item in sample {
+                let rank = top.firstIndex { higher(item, $0) } ?? top.endIndex
+                guard rank < 3 else { continue }
+                top.insert(item, at: rank)
+                if top.count > 3 { top.removeLast() }
+            }
+            return top
+        }
+        return [.cpu: topThree { $0.cpu > $1.cpu }, .memory: topThree { $0.kilobytes > $1.kilobytes }]
+    }
+
+    static func sampleWidgetLeaders() async -> [WidgetKind: [Self]] {
+        await Task.detached(priority: .utility) { widgetLeaders(in: (try? sample()) ?? []) }.value
+    }
 }

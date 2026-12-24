@@ -84,6 +84,43 @@ import AppKit
             try? FileManager.default.removeItem(at: directory)
         }
         session.loadRecordingOptions()
+        let sample = CaptureCanvas(source: capture)
+        let tools = sample.subviews.compactMap { $0 as? CaptureToolbar }.first!
+        let bar = tools.subviews[0], palette = tools.subviews[1]
+        for width in [320, 375, 480, 510, 671, 672, 760, 900] {
+            sample.setFrameSize(CGSize(width: width, height: 480))
+            let area = sample.usable.insetBy(dx: 10, dy: 10)
+            let crop = CGRect(x: area.midX - 40, y: 86, width: 80, height: 110)
+            sample.perform(.tool(.select))
+            tools.place(by: crop, reset: true)
+            let origin = bar.convert(CGPoint.zero, to: sample)
+            precondition(palette.isHidden && !tools.frame.intersects(crop))
+            sample.perform(.tool(.arrow))
+            tools.place(by: crop)
+            precondition(!palette.isHidden && area.contains(tools.frame) && !tools.frame.intersects(crop))
+            precondition(bar.convert(CGPoint.zero, to: sample) == origin && !bar.frame.intersects(palette.frame))
+            for strip in [bar, palette] {
+                let buttons = strip.subviews.compactMap { $0 as? CaptureButton }
+                precondition(buttons.count == (strip === bar ? 17 : 12) && tools.bounds.contains(strip.frame))
+                for (i, button) in buttons.enumerated() {
+                    precondition(strip.bounds.contains(button.frame) && button.action != nil && button.toolTip != nil)
+                    precondition(buttons.dropFirst(i + 1).allSatisfy { !$0.frame.intersects(button.frame) })
+                }
+            }
+            tools.place(by: sample.bounds)
+            precondition(area.contains(tools.frame) && abs(tools.frame.midX - area.midX) <= 0.5)
+            precondition(tools.covers(CGPoint(x: tools.frame.midX, y: tools.frame.minY + 15)))
+            precondition(!tools.covers(CGPoint(x: tools.frame.minX + 2, y: tools.frame.maxY - 15)))
+        }
+        let styles = palette.subviews.compactMap { $0 as? CaptureButton }
+        styles.first { $0.swatch == .systemBlue }!.performClick(nil)
+        styles.first { $0.strokeWidth == 6 }!.performClick(nil)
+        tools.place(by: sample.bounds)
+        precondition(sample.marks.color == .systemBlue && sample.marks.width == 6)
+        precondition(styles.filter(\.selected).count == 2)
+        sample.perform(.tool(.mosaic))
+        tools.place(by: sample.bounds)
+        precondition(palette.isHidden)
         let recording = CaptureCanvas(source: capture, mode: .recording)
         let controls = recording.subviews.first { $0 is CaptureToolbar }!
         let actions = controls.subviews.flatMap(\.subviews).compactMap { $0 as? CaptureButton }

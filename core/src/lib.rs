@@ -162,23 +162,11 @@ fn app_score(name: &str, query: &str) -> Option<i32> {
     Some(480 - 6 * gaps - length)
 }
 
-fn file_scorer(query: &str) -> impl Fn(&str) -> Option<i32> + '_ {
+fn file_matcher(query: &str) -> impl Fn(&str) -> bool + '_ {
     let mut terms = query.split_whitespace();
     let first = Finder::new(terms.next().unwrap_or_default());
     move |name| {
-        let score = match name.strip_prefix(query) {
-            Some("") => 900,
-            Some(rest) if rest.starts_with('.') => 760,
-            Some(_) => 625,
-            None => {
-                first.find(name.as_bytes())?;
-                if !terms.clone().all(|term| name.contains(term)) {
-                    return None;
-                }
-                420
-            }
-        };
-        Some(score)
+        first.find(name.as_bytes()).is_some() && terms.clone().all(|term| name.contains(term))
     }
 }
 
@@ -260,10 +248,11 @@ fn search(
             }
         }
         if !query.is_empty() || (scope == 2 && recent < limit) {
-            let score_file = file_scorer(query);
+            let matches = file_matcher(query);
             let mut recent_paths = catalog.usage.keys().map(String::as_str).peekable();
             let mut path = String::new();
             files.visit(query, ticket, |parent, title, name, directory, chars| {
+                let mut check_terms = false;
                 let score = if query.is_empty() {
                     if !directory {
                         return;
@@ -271,8 +260,14 @@ fn search(
                     -((memchr::memchr_iter(b'/', parent.as_bytes()).count() * 100 + name.len())
                         as i32)
                 } else {
-                    let Some(score) = score_file(name) else {
-                        return;
+                    let score = match name.strip_prefix(query) {
+                        Some("") => 900,
+                        Some(rest) if rest.starts_with('.') => 760,
+                        Some(_) => 625,
+                        None => {
+                            check_terms = true;
+                            420
+                        }
                     };
                     score - chars.min(90) as i32 - ((parent.len() + title.len()) / 5).min(80) as i32
                 };
@@ -298,6 +293,10 @@ fn search(
                             break;
                         }
                     }
+                }
+                // Only scan for substrings when a match could still enter the result list.
+                if check_terms && !matches(name) {
+                    return;
                 }
                 path.clear();
                 path.push_str(parent);
@@ -503,9 +502,9 @@ mod tests {
 
     #[test]
     fn filenames_match_all_terms_literally() {
-        assert!(file_scorer("预算 pdf")("预算 [2].pdf").is_some());
-        assert!(file_scorer("[2]")("预算 [2].pdf").is_some());
-        assert_eq!(file_scorer("report pdf")("report.txt"), None);
+        assert!(file_matcher("预算 pdf")("预算 [2].pdf"));
+        assert!(file_matcher("[2]")("预算 [2].pdf"));
+        assert!(!file_matcher("report pdf")("report.txt"));
     }
 
     #[test]

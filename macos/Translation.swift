@@ -107,6 +107,7 @@ struct TranslationView: View {
             }
         }
         .font(.system(size: 13))
+        .modifier(PageMotion(depth: 1, panel: panel))
         .onAppear {
             let firstVisit = languages == nil
             do {
