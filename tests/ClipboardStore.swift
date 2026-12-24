@@ -187,6 +187,15 @@ import SQLite3
         """
     precondition(sqlite3_exec(db, trigger, nil, nil, nil) == SQLITE_OK)
     mustFail { try store.removeClips([clip.id], retentionDays: 1) }
+    mustFail { try store.removeClips([clip.id], limits: ClipboardLimits(count: 100, mebibytes: 64)) }
+    expectEqual(try store.get("clipboard_max_count"), "0")
+    expectEqual(try store.get("clipboard_max_mib"), "0")
+    mustFail { try store.set("clipboard_missing_setting", "1") }
+    mustFail { try store.set("scope\0extra", "1") }
+    let oldFolders = try store.indexFolders()
+    precondition(sqlite3_exec(db, "DELETE FROM settings WHERE key='file_exclusions'", nil, nil, nil) == SQLITE_OK)
+    mustFail { try store.save(IndexFolders(roots: ["/different"], excluded: [])) }
+    expectEqual(try reopen().indexFolders(), oldFolders)
     let retention = try reopen().get("clipboard_retention_days")
     precondition(retention == "30")
     mustFail { try store.saveClip(other, removing: [clip.id]) }

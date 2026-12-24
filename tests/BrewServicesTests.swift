@@ -37,6 +37,11 @@ import Carbon.HIToolbox
     let log = executable.appendingPathExtension("actions")
     let flow = BrewFlow(brew: brew)
     flow.open()
+    let firstRead = flow.task
+    flow.close()
+    precondition(firstRead?.isCancelled == true && flow.task == nil)
+    flow.open()
+    await firstRead?.value
     await flow.task?.value
     precondition(flow.error == nil && flow.services == rows && flow.selected?.exitCode == 1)
     flow.showActions()
@@ -59,6 +64,8 @@ import Carbon.HIToolbox
     precondition(flow.confirmation == nil && !files.fileExists(atPath: log.path))
     chooseRestartAll()
     flow.confirmAll()
+    flow.close()
+    precondition(flow.task?.isCancelled == false)
     await flow.task?.value
     let events = try String(contentsOf: log, encoding: .utf8)
     precondition(events == "restart --all\n" && flow.confirmation == nil)

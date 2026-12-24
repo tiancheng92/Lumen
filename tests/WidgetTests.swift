@@ -129,6 +129,7 @@ import SwiftUI
 
 func testCodexPipe() async throws {
     let media = Pipe()
+    // Occupy Foundation's serial reader on purpose to catch any regression to bytes.lines.
     let listener = Task {
         var lines = media.fileHandleForReading.bytes.lines.makeAsyncIterator()
         return try await lines.next()

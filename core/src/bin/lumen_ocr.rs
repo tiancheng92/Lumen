@@ -38,33 +38,39 @@ struct Recognizer {
 }
 
 impl Recognizer {
-    fn open() -> Option<Self> {
-        let (library, data) = resources(&std::env::current_exe().ok()?)?;
-        let labels = alphabet(&std::fs::read_to_string(data.join("dict.txt")).ok()?)?;
+    fn open() -> Result<Self, Failure> {
+        let exe = std::env::current_exe().map_err(|_| Failure::Resources)?;
+        let (library, data) = resources(&exe).ok_or(Failure::Resources)?;
+        let dict =
+            std::fs::read_to_string(data.join("dict.txt")).map_err(|_| Failure::Dictionary)?;
+        let labels = alphabet(&dict).ok_or(Failure::Dictionary)?;
         let env = ort::init_from(library)
-            .ok()?
+            .map_err(|_| Failure::Runtime)?
             .with_telemetry(false)
             .build()
-            .ok()?;
+            .map_err(|_| Failure::Runtime)?;
         let session = Session::builder(&env)
-            .ok()?
+            .map_err(|_| Failure::Session)?
             .with_intra_threads(4)
-            .ok()?
+            .map_err(|_| Failure::Session)?
             .with_intra_op_spinning(false)
-            .ok()?
+            .map_err(|_| Failure::Session)?
             .commit_from_file(data.join("rec.onnx"))
-            .ok()?;
+            .map_err(|_| Failure::Model)?;
         let ([input], [output]) = (session.inputs(), session.outputs()) else {
-            return None;
+            return Err(Failure::Shape);
         };
-        if input.dtype().tensor_type()? != TensorElementType::Float32
-            || output.dtype().tensor_type()? != TensorElementType::Float32
-            || !matches!(&input.dtype().tensor_shape()?[..], [1 | -1, 3, 48, -1])
-            || !matches!(&output.dtype().tensor_shape()?[..], [1 | -1, _, n] if *n == labels.len() as i64)
+        if input.dtype().tensor_type() != Some(TensorElementType::Float32)
+            || output.dtype().tensor_type() != Some(TensorElementType::Float32)
+            || !matches!(
+                &input.dtype().tensor_shape().ok_or(Failure::Shape)?[..],
+                [1 | -1, 3, 48, -1]
+            )
+            || !matches!(&output.dtype().tensor_shape().ok_or(Failure::Shape)?[..], [1 | -1, _, n] if *n == labels.len() as i64)
         {
-            return None;
+            return Err(Failure::Shape);
         }
-        Some(Self { session, labels })
+        Ok(Self { session, labels })
     }
 
     fn line(&mut self, pixels: &[[u8; 4]], width: usize) -> Option<(String, f32)> {
@@ -149,28 +155,48 @@ fn read_frame(input: &mut impl Read, pixels: &mut Vec<[u8; 4]>) -> io::Result<Op
     Ok(Some(width))
 }
 
-fn run() -> Option<()> {
+// Stable exit codes let the launcher diagnose failures without reading model output or paths.
+#[derive(Debug)]
+#[repr(u8)]
+enum Failure {
+    Arguments = 10,
+    Resources = 11,
+    Dictionary = 12,
+    Runtime = 13,
+    Session = 14,
+    Model = 15,
+    Shape = 16,
+    Input = 17,
+    Inference = 18,
+    Output = 19,
+}
+
+fn run() -> Result<(), Failure> {
     if std::env::args_os().len() != 1 {
-        return None;
+        return Err(Failure::Arguments);
     }
     let mut recognizer = Recognizer::open()?;
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     let mut pixels = Vec::new();
-    while let Some(width) = read_frame(&mut input, &mut pixels).ok()? {
-        let (text, score) = recognizer.line(&pixels, width)?;
-        serde_json::to_writer(&mut output, &Line { text, score }).ok()?;
-        output.write_all(b"\n").ok()?;
-        output.flush().ok()?;
+    while let Some(width) = read_frame(&mut input, &mut pixels).map_err(|_| Failure::Input)? {
+        let (text, score) = recognizer.line(&pixels, width).ok_or(Failure::Inference)?;
+        serde_json::to_writer(&mut output, &Line { text, score }).map_err(|_| Failure::Output)?;
+        output
+            .write_all(b"\n")
+            .and_then(|_| output.flush())
+            .map_err(|_| Failure::Output)?;
     }
-    Some(())
+    Ok(())
 }
 
 fn main() -> ExitCode {
-    if run().is_some() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(stage) => {
+            eprintln!("ocr:{stage:?}");
+            ExitCode::from(stage as u8)
+        }
     }
 }
 

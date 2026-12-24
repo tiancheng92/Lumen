@@ -228,7 +228,7 @@ import AppKit
         precondition(view.marks.selectionNumber == 1 && entry.frame.minX > view.selection!.maxX)
         precondition(view.usable.contains(entry.frame) && !toolbar.frame.intersects(entry.frame))
         entry.stringValue = "双击添加批注"
-        precondition(view.control(entry, textView: NSTextView(), doCommandBy: #selector(NSResponder.insertNewline(_:))))
+        precondition(entry.delegate?.control?(entry, textView: NSTextView(), doCommandBy: #selector(NSResponder.insertNewline(_:))) == true)
         precondition(view.marks.selectionText == "双击添加批注")
         view.perform(.tool(.select))
         tap(1)
@@ -236,7 +236,7 @@ import AppKit
         let edit = view.subviews.compactMap { $0 as? NSTextField }.first!
         precondition(edit.stringValue == "双击添加批注")
         edit.stringValue = "取消修改"
-        precondition(view.control(edit, textView: NSTextView(), doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+        precondition(edit.delegate?.control?(edit, textView: NSTextView(), doCommandBy: #selector(NSResponder.cancelOperation(_:))) == true)
         precondition(view.marks.selectionNumber == 1 && view.marks.selectionText == "双击添加批注")
         let noted = view.marks.render(view.selection!)!
         precondition(ScreenshotController.copy(noted, to: board))
@@ -249,7 +249,7 @@ import AppKit
         tap(2, at: right)
         let atEdge = view.subviews.compactMap { $0 as? NSTextField }.first!
         precondition(view.usable.contains(atEdge.frame) && !toolbar.frame.intersects(atEdge.frame))
-        precondition(view.control(atEdge, textView: NSTextView(), doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+        precondition(atEdge.delegate?.control?(atEdge, textView: NSTextView(), doCommandBy: #selector(NSResponder.cancelOperation(_:))) == true)
         let tall = CGContext(data: nil, width: 440, height: Int(size.height * 4), bitsPerComponent: 8,
                              bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!.makeImage()!

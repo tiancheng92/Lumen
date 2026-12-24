@@ -82,6 +82,26 @@ struct State {
 }
 
 impl State {
+    fn edit(lock: &RwLock<Self>) -> std::sync::RwLockWriteGuard<'_, Self> {
+        lock.write().unwrap_or_else(|error| {
+            let mut state = error.into_inner();
+            *state = Self {
+                errors: 1,
+                ..Self::default()
+            };
+            lock.clear_poison();
+            state
+        })
+    }
+
+    fn failed(lock: &RwLock<Self>) {
+        let mut state = Self::edit(lock);
+        *state = Self {
+            errors: 1,
+            ..Self::default()
+        };
+    }
+
     fn folders_mut(&mut self) -> &mut BTreeMap<String, Vec<Entry>> {
         // The cached ranges index both the ordered folders and their children.
         self.order.take();
@@ -231,7 +251,7 @@ impl FileIndex {
             state: state.clone(),
             stop: tx.clone(),
         };
-        thread::spawn(move || {
+        let worker = move || {
             exclusions.paths = exclusions.paths.into_iter().map(canonical).collect();
             let blocked = Arc::new(exclusions);
             let selected: BTreeSet<_> = roots
@@ -261,7 +281,7 @@ impl FileIndex {
                 if let Some(cache) = cache {
                     cache.clear(&state);
                 }
-                state.write().unwrap().scanning = false;
+                State::edit(&state).scanning = false;
                 return;
             }
             // Subscribe first so a rename during the initial walk is not lost.
@@ -294,20 +314,20 @@ impl FileIndex {
                 let mut paths = watcher.paths_mut();
                 for root in watches {
                     if paths.add(root, RecursiveMode::Recursive).is_err() {
-                        state.write().unwrap().errors += 1;
+                        State::edit(&state).errors += 1;
                     }
                 }
                 if paths.commit().is_err() {
-                    state.write().unwrap().errors += 1;
+                    State::edit(&state).errors += 1;
                 }
             } else {
-                state.write().unwrap().errors += 1;
+                State::edit(&state).errors += 1;
             }
             // A manual rebuild leaves the old snapshot in place until atomic replacement.
             let reusable = cache.as_ref().filter(|_| !rebuild);
             let restored = reusable.and_then(|cache| cache.load(&state, &roots, &blocked));
             if restored.is_none() {
-                state.write().unwrap().clear();
+                State::edit(&state).clear();
                 if let Some(cache) = reusable {
                     cache.clear(&state);
                 }
@@ -320,7 +340,7 @@ impl FileIndex {
             {
                 cache.save(&state);
             }
-            state.write().unwrap().scanning = false;
+            State::edit(&state).scanning = false;
 
             let mut pending = false;
             let mut next_save = Instant::now();
@@ -351,7 +371,7 @@ impl FileIndex {
                 for event in std::iter::once(Some(first)).chain(rx.try_iter()) {
                     let Some(event) = event else { return };
                     let Ok(event) = event else {
-                        state.write().unwrap().errors += 1;
+                        State::edit(&state).errors += 1;
                         continue;
                     };
                     changed.extend(event.paths);
@@ -361,9 +381,23 @@ impl FileIndex {
                 }
                 refresh(&state, &roots, &blocked, changed);
                 pending = cache.is_some();
-                state.write().unwrap().revision += 1;
+                State::edit(&state).revision += 1;
             }
-        });
+        };
+        let failed = Arc::downgrade(&index.state);
+        let spawned = thread::Builder::new()
+            .name("Lumen index".into())
+            .spawn(move || {
+                // A failed worker must never publish a partially modified index or stay "scanning".
+                if std::panic::catch_unwind(worker).is_err()
+                    && let Some(failed) = failed.upgrade()
+                {
+                    State::failed(&failed);
+                }
+            });
+        if spawned.is_err() {
+            State::failed(&index.state);
+        }
         index
     }
 
@@ -394,7 +428,7 @@ impl FileIndex {
             .map(byte_mask)
             .fold(0, |a, b| a | b);
         let mut folded = String::new();
-        let state = self.state.read().unwrap();
+        let Ok(state) = self.state.read() else { return };
         let folders: Vec<_> = state.folders.iter().collect();
         let order = state.order.get_or_init(|| path_order(&folders));
         for (folder, range) in order {
@@ -473,7 +507,12 @@ impl FileIndex {
     }
 
     pub fn status(&self) -> Status {
-        let state = self.state.read().unwrap();
+        let Ok(state) = self.state.read() else {
+            return Status {
+                errors: 1,
+                ..Status::default()
+            };
+        };
         Status {
             count: state.count,
             scanning: state.scanning,
@@ -484,7 +523,7 @@ impl FileIndex {
 
     pub fn is_directory(&self, path: &str) -> Option<bool> {
         let (parent, name) = split_path(path);
-        let state = self.state.read().unwrap();
+        let state = self.state.read().ok()?;
         let items = state.folders.get(parent)?;
         let i = items.binary_search_by(|item| item.name().cmp(name)).ok()?;
         Some(items[i].directory)
@@ -495,8 +534,10 @@ impl FileIndex {
 fn canonical(path: PathBuf) -> PathBuf {
     for ancestor in path.ancestors() {
         if let Ok(mut absolute) = ancestor.canonicalize() {
-            if ancestor != path {
-                absolute.push(path.strip_prefix(ancestor).unwrap());
+            if ancestor != path
+                && let Ok(suffix) = path.strip_prefix(ancestor)
+            {
+                absolute.push(suffix);
             }
             return absolute;
         }
@@ -568,16 +609,14 @@ fn excluded(path: &Path) -> bool {
 
 fn scan(state: &Arc<RwLock<State>>, root: &Path, blocked: &Arc<Exclusions>) {
     if let Some(path) = root.to_str() {
-        state
-            .write()
-            .unwrap()
+        State::edit(state)
             .folders_mut()
             .entry(prefix(path))
             .or_default();
     }
     let mut batch = Vec::with_capacity(512);
     let flush = |batch: &mut Vec<(String, bool)>| {
-        let mut state = state.write().unwrap();
+        let mut state = State::edit(state);
         for (path, dir) in batch.drain(..) {
             state.insert(&path, dir);
         }
@@ -628,16 +667,19 @@ fn walk(
                     }
                     _ => root.to_owned(),
                 };
-                let mut state = state.write().unwrap();
+                let mut state = State::edit(state);
                 state.errors += 1;
                 state.incomplete.insert(retry);
                 continue;
             }
         };
-        if entry.depth() == 0 || !entry.file_type().is_some_and(|t| t.is_file() || t.is_dir()) {
+        let Some(kind) = entry.file_type() else {
+            continue;
+        };
+        if entry.depth() == 0 || !(kind.is_file() || kind.is_dir()) {
             continue;
         }
-        let dir = entry.file_type().unwrap().is_dir();
+        let dir = kind.is_dir();
         if let Ok(path) = entry.into_path().into_os_string().into_string() {
             add(path, dir);
         }
@@ -679,22 +721,23 @@ fn update(
     blocked: &Arc<Exclusions>,
 ) {
     let root = matcher.root();
+    let Ok(relative) = path.strip_prefix(root) else {
+        return;
+    };
     let Some(key) = path.to_str() else { return };
-    state.write().unwrap().remove(key, path == root);
+    State::edit(state).remove(key, path == root);
     let Ok(meta) = path.symlink_metadata() else {
         return;
     };
     let dir = meta.is_dir();
     if !(meta.is_file() || dir)
         || blocked.contains(path, dir)
-        || matcher
-            .matched(path.strip_prefix(root).unwrap(), dir)
-            .is_ignore()
+        || matcher.matched(relative, dir).is_ignore()
     {
         return;
     }
     if path != matcher.root() {
-        state.write().unwrap().insert(key, dir);
+        State::edit(state).insert(key, dir);
     }
     if dir {
         scan(state, path, blocked);
@@ -703,6 +746,27 @@ fn update(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_panicking_writer_cannot_break_search_or_status() {
+        let index = FileIndex {
+            state: Arc::default(),
+            stop: mpsc::channel().0,
+        };
+        let _ = std::panic::catch_unwind(|| {
+            let mut state = index.state.write().unwrap();
+            state.insert("/partial", false);
+            panic!("simulated index failure");
+        });
+        assert_eq!(index.status().errors, 1);
+        assert_eq!(index.is_directory("/partial"), None);
+        index.visit("", TICKET.load(Ordering::Relaxed), |_, _, _, _, _| panic!());
+        State::failed(&index.state);
+        assert!(!index.state.is_poisoned());
+        assert!(!index.status().scanning);
+        assert_eq!(index.status().count, 0);
+        assert_eq!(index.status().errors, 1);
+    }
+
     use super::*;
     use std::{fs, os::unix::fs::symlink};
 
@@ -904,6 +968,29 @@ mod tests {
             .add_path(cloud.join("visible"));
         assert!(relevant(&mut event, &roots, &blocked));
         assert_eq!(event.paths, [cloud.join("visible")]);
+    }
+
+    #[test]
+    fn explicitly_selected_build_directory_only_opens_that_scope() {
+        let dir = std::env::temp_dir().join(format!("lumen-exception-{}", std::process::id()));
+        let chosen = dir.join("build");
+        let ignored = dir.join("dist");
+        for path in [&chosen, &ignored] {
+            fs::create_dir_all(path.join("target")).unwrap();
+            fs::write(path.join("target/artifact"), []).unwrap();
+            fs::write(path.join("readme"), []).unwrap();
+        }
+        let index = FileIndex::start(
+            vec![dir.clone(), chosen.clone()],
+            Exclusions::new(vec![], vec![]).unwrap(),
+            None,
+            false,
+        );
+        wait_for(&index, &[("readme", false)]);
+        fs::write(chosen.join("later"), []).unwrap();
+        wait_for(&index, &[("later", false), ("readme", false)]);
+        drop(index);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

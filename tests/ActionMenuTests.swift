@@ -4,6 +4,23 @@ import Carbon.HIToolbox
 @MainActor
 func testActions(_ launcher: Launcher) throws {
     let menu = launcher.actions
+    let store = launcher.store
+    for action in LauncherKey.allCases {
+        let saved = try store.get(action.setting)
+        defer { try? store.set(action.setting, saved) }
+        try store.set(action.setting, action.fallback.rawValue)
+        expectEqual(try action.saved(in: store), action.fallback)
+        try store.set(action.setting, "")
+        if action == .lockScreen {
+            expectEqual(try action.saved(in: store), nil)
+        } else {
+            do { _ = try action.saved(in: store); preconditionFailure("Invalid shortcut accepted") }
+            catch is LumenError {}
+        }
+    }
+    launcher.hotkeys[.clipboard] = .failed("conflict")
+    precondition(launcher.binding(for: .clipboard) == nil && launcher.hotkeys[.clipboard]?.error == "conflict")
+    launcher.hotkeys[.clipboard] = nil
     func event(_ code: Int, _ flags: NSEvent.ModifierFlags) -> NSEvent {
         NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
                          windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
@@ -39,11 +56,11 @@ func testActions(_ launcher: Launcher) throws {
     precondition(WindowCommand.allCases.allSatisfy { $0.defaultShortcut != recording && $0.hotKeyID != LauncherKey.recording.rawValue })
     var recordingToggles = 0
     launcher.toggleRecording = { recordingToggles += 1 }
-    launcher.recordingShortcut = recording
+    launcher.hotkeys[.recording] = .registered(recording)
     precondition(launcher.handleScreenShortcut(recording, repeating: false) && recordingToggles == 1)
     precondition(launcher.handleScreenShortcut(recording, repeating: true) && recordingToggles == 1)
     precondition(launcher.handleScreenShortcut(recording, repeating: false) && recordingToggles == 2)
-    launcher.recordingShortcut = nil
+    launcher.hotkeys[.recording] = nil
     precondition(!launcher.handleScreenShortcut(recording, repeating: false) && recordingToggles == 2)
     precondition(Hit.recording.captureKey == .recording && LauncherKey.recording.captureMode == nil)
     launcher.selected = launcher.hits.firstIndex(of: .recording)!
@@ -73,10 +90,10 @@ func testActions(_ launcher: Launcher) throws {
     precondition(Shortcut(rawValue: savedLock) == lockKey && lockKey == LauncherKey.lockScreen.fallback)
     var locks = 0
     launcher.lockScreen = { locks += 1 }
-    launcher.lockScreenShortcut = lockKey
+    launcher.hotkeys[.lockScreen] = .registered(lockKey)
     precondition(launcher.handleScreenShortcut(lockKey, repeating: false) && locks == 1)
     precondition(launcher.handleScreenShortcut(lockKey, repeating: true) && locks == 1)
-    launcher.lockScreenShortcut = nil
+    launcher.hotkeys[.lockScreen] = nil
     precondition(!launcher.handleScreenShortcut(lockKey, repeating: false) && locks == 1)
     launcher.selected = launcher.hits.firstIndex(of: .lockScreen)!
     launcher.open()
@@ -84,22 +101,22 @@ func testActions(_ launcher: Launcher) throws {
     launcher.lockScreen = {}
     var requested: CaptureMode?
     launcher.takeScreenshot = { requested = $0 }
-    launcher.ocrShortcut = ocr
+    launcher.hotkeys[.ocr] = .registered(ocr)
     precondition(launcher.boundAction(for: ocr) == .ocr)
     precondition(launcher.handleScreenShortcut(ocr, repeating: true) && requested == nil)
     precondition(launcher.handleScreenShortcut(ocr, repeating: false) && requested == .ocr)
     let customOCR = Shortcut(event: event(kVK_ANSI_O, [.option, .command]))!
-    launcher.ocrShortcut = customOCR
+    launcher.hotkeys[.ocr] = .registered(customOCR)
     requested = nil
     precondition(launcher.boundAction(for: ocr) == nil && !launcher.handleScreenShortcut(ocr, repeating: false))
     precondition(launcher.handleScreenShortcut(customOCR, repeating: false) && requested == .ocr)
-    launcher.ocrShortcut = nil
-    launcher.documentShortcut = document
+    launcher.hotkeys[.ocr] = nil
+    launcher.hotkeys[.document] = .registered(document)
     requested = nil
     precondition(launcher.boundAction(for: document) == .document)
     precondition(launcher.handleScreenShortcut(document, repeating: true) && requested == nil)
     precondition(launcher.handleScreenShortcut(document, repeating: false) && requested == .document)
-    launcher.documentShortcut = nil
+    launcher.hotkeys[.document] = nil
     precondition(!launcher.handleScreenShortcut(document, repeating: false))
     for (hit, mode) in [(Hit.screenshot, CaptureMode.screenshot), (.imageTranslation, .translation),
                         (.ocr, .ocr), (.document, .document)] {

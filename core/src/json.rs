@@ -1,4 +1,4 @@
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::c_char;
 
 fn format_json(input: &str, pretty: bool) -> Result<String, String> {
     // Validate first, then change only whitespace to preserve key order, duplicate keys and numbers.
@@ -57,17 +57,15 @@ unsafe extern "C" fn lumen_format_json(
     pretty: bool,
     valid: *mut bool,
 ) -> *mut c_char {
-    if input.is_null() || valid.is_null() {
+    if valid.is_null() {
         return std::ptr::null_mut();
     }
-    let Ok(input) = (unsafe { CStr::from_ptr(input) }).to_str() else {
+    let Some(input) = (unsafe { super::input(input) }) else {
         return std::ptr::null_mut();
     };
     let result = format_json(input, pretty);
     unsafe { *valid = result.is_ok() };
-    CString::new(result.unwrap_or_else(|error| error))
-        .unwrap()
-        .into_raw()
+    super::output(result.unwrap_or_else(|error| error))
 }
 
 #[test]

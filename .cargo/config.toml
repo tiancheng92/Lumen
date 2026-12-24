@@ -1,0 +1,3 @@
+[build]
+# Direct Cargo and rust-analyzer invocations run outside the source tree.
+target-dir = "../.lumen-cargo"

@@ -163,22 +163,22 @@ fn filter(image: &mut [Pixel], w: usize, h: usize) -> bool {
 
     // Horizontal stamps need corroboration from a second impression of the same ink.
     shapes.sort_unstable_by_key(|s| (s.2.len(), s.0));
-    for pair in shapes.windows(2) {
-        let [(ink, peak, bars, group), (other, level, pattern, second)] = pair else {
-            continue;
-        };
-        if bars.len() == pattern.len()
-            && ink.abs_diff(*other) <= ink / 20
-            && peak.abs_diff(*level) <= 3
-            && bars
-                .iter()
-                .zip(pattern)
-                .map(|(x, y)| x.abs_diff(*y))
-                .sum::<u32>()
-                <= ink / 8
-        {
-            for &j in group.iter().chain(second) {
-                tiles[j].suppress = *peak.max(level);
+    for (i, (ink, peak, bars, group)) in shapes.iter().enumerate() {
+        for (other, level, pattern, second) in &shapes[i + 1..] {
+            if pattern.len() != bars.len() || other - ink > ink / 20 {
+                break;
+            }
+            if peak.abs_diff(*level) <= 3
+                && bars
+                    .iter()
+                    .zip(pattern)
+                    .map(|(x, y)| x.abs_diff(*y))
+                    .sum::<u32>()
+                    <= ink / 8
+            {
+                for &j in group.iter().chain(second) {
+                    tiles[j].suppress = tiles[j].suppress.max(*peak.max(level));
+                }
             }
         }
     }
@@ -202,6 +202,27 @@ fn filter(image: &mut [Pixel], w: usize, h: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_across_an_intervening_unrelated_pattern() {
+        let white = [255; 4];
+        let gray = [222, 222, 222, 255];
+        let mut image = vec![white; 160 * 192];
+        // Three profiles of equal width and 200, 201, 202 ink pixels.
+        for (n, y) in [16, 80, 144].into_iter().enumerate() {
+            for x in [18, 33, 54, 68, 87] {
+                let x = if n == 1 { 105 - x } else { x };
+                for row in y..y + 10 {
+                    image[row * 160 + x..row * 160 + x + 4].fill(gray);
+                }
+            }
+            image[(y + 10) * 160 + 18..(y + 10) * 160 + 18 + n].fill(gray);
+        }
+        assert!(filter(&mut image, 160, 192));
+        assert_eq!(image[16 * 160 + 18], white);
+        assert_eq!(image[80 * 160 + 18], gray);
+        assert_eq!(image[144 * 160 + 18], white);
+    }
 
     #[test]
     fn repeated_ink_needs_a_matching_pattern_and_keeps_foreground() {

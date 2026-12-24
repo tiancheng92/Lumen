@@ -8,7 +8,26 @@ import VisionKit
     // An empty Vision transcript ensures the text actually comes from the packaged helper.
     var rows = [ClipRecognition.Line(text: "", rect: CGRect(x: 65, y: 214, width: 390, height: 112)),
                 ClipRecognition.Line(text: "", rect: CGRect(x: 65, y: 66, width: 790, height: 108))]
+    let idle = Process()
+    idle.executableURL = URL(fileURLWithPath: "/bin/sh")
+    idle.arguments = ["-c", #"echo '{"payload":{"bundleIdentifier":"test","title":"ready","playing":false}}'; exec /bin/sleep 15"#]
+    var ready = false
+    let media = Task { try await NowPlayingSession.observe(idle) { ready = $0?.title == "ready" } }
+    defer { media.cancel() }
+    let until = ContinuousClock.now + .seconds(2)
+    while !ready && ContinuousClock.now < until { try await Task.sleep(for: .milliseconds(5)) }
+    precondition(ready)
+    let stalled = Process()
+    stalled.executableURL = URL(fileURLWithPath: "/bin/sleep")
+    stalled.arguments = ["15"]
+    do {
+        try await CaptureDocumentText.recognize(source, lines: &rows, using: stalled, timeout: .milliseconds(120))
+        preconditionFailure("Stalled OCR succeeded")
+    } catch let error as LumenError { precondition(error.message.contains("超时")) }
     try await CaptureDocumentText.recognize(source, lines: &rows)
+    precondition(idle.isRunning && !stalled.isRunning)
+    media.cancel()
+    _ = await media.result
     checkBody(rows.map(\.text).joined())
     let corrected = try await CaptureDocument.correct(source, corners: CaptureDocument.fullPage, enhance: true)
     try await checkOCRPin(corrected, document: true)

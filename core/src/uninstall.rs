@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
-use std::ffi::{CString, c_char};
+use std::ffi::c_char;
 use std::fs::{self, Metadata};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -185,21 +185,17 @@ fn scan(request: Request) -> Option<Vec<Candidate>> {
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn lumen_uninstall_scan(request: *const c_char) -> *mut c_char {
-    if request.is_null() {
-        return std::ptr::null_mut();
-    }
-    super::decode(request)
+    unsafe { super::decode(request) }
         .and_then(scan)
         .and_then(|rows| serde_json::to_vec(&rows).ok())
-        .and_then(|json| CString::new(json).ok())
-        .map_or(std::ptr::null_mut(), CString::into_raw)
+        .map_or(std::ptr::null_mut(), super::output)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-    use std::ffi::CStr;
+    use std::ffi::{CStr, CString};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::atomic::{AtomicUsize, Ordering};
 

@@ -6,6 +6,11 @@ export CARGO_TARGET_DIR="$build/cargo"
 export MACOSX_DEPLOYMENT_TARGET=14.0
 export CGO_ENABLED=1
 export CGO_CFLAGS="${CGO_CFLAGS:--O2 -g} -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+case ${1:-} in
+    test) testing=1; shift ;;
+    "") testing=0 ;;
+    *) echo "Usage: ./build.sh [test [--debug] [group ...]]" >&2; exit 2 ;;
+esac
 cargo build --manifest-path core/Cargo.toml --release --locked --lib --bin LumenOCR
 [[ -x "$CARGO_TARGET_DIR/release/LumenOCR" ]] || { echo "Missing LumenOCR executable" >&2; exit 1; }
 cp "$CARGO_TARGET_DIR/release/LumenOCR" "$build/LumenOCR"
@@ -13,17 +18,52 @@ cp "$CARGO_TARGET_DIR/release/LumenOCR" "$build/LumenOCR"
 bash scripts/paddleocr.sh "$build"
 swiftflags=(-swift-version 6 -target "$(uname -m)-apple-macosx$MACOSX_DEPLOYMENT_TARGET" -import-objc-header macos/Lumen.h
     -L "$CARGO_TARGET_DIR/release" -llumen -framework CoreServices)
-if [[ ${1:-} == test ]]; then
-    cargo test --manifest-path core/Cargo.toml --locked
-    (cd onepassword && go test -mod=readonly ./...)
-    xcrun swiftc "${swiftflags[@]}" macos/{Applications,ApplicationEvents,ApplicationToggle,AppSwitcher,SwitchPanel,SwitchTabs,SwitchMenu,AppShortcuts,ApplicationSettings,Settings,ModifierTap,FullDiskAccess,Store,Search,ProcessOutput,ProcessInspector,ProcessFlow,ProcessView,OnePassword,PasswordSDK,PasswordFill,PasswordFlow,PasswordView,BrewServices,BrewFlow,BrewView,Calculator,DeveloperTool,DeveloperView,CodeLanguage,CodePreview,FilePreview,ExchangeRates,Shortcut,WindowManager,WindowAccess,WindowSettings,ActionMenu,Launcher,PanelView,ClipboardView,ClipboardPanel,LumenStyle,LumenMark,Clip,ClipDocuments,ClipMarkup,ClipRecognition,ClipboardHistory,ModelClient,ModelViews,Translation,Uninstall,UninstallTarget,UninstallPanel,UninstallView,Widgets,WidgetViews,CodexWidget,AgendaWidget,WeatherWidget,NowPlayingSession,NowPlayingWidget}.swift macos/Capture*.swift tests/*.swift -o "$build/tests"
-    "$build/tests"
-    exit
+sources=()
+while IFS= read -r -d '' source; do
+    if [[ $testing == 1 && ${source##*/} == Lumen.swift ]]; then continue; fi
+    sources+=("$source")
+done < <(find macos -type f -name '*.swift' -print0)
+if [[ $testing == 1 ]]; then
+    debug=0
+    failed=()
+    if [[ ${1:-} == --debug ]]; then debug=1; shift; fi
+    if [[ $# == 0 ]]; then
+        cargo test --manifest-path core/Cargo.toml --locked || failed+=(Rust)
+        (cd onepassword && go test -mod=readonly ./...) || failed+=(Go)
+    fi
+    sources+=(tests/*.swift)
+    if [[ $debug == 1 ]]; then
+        objects="$build/debug"
+        mkdir -p "$objects"
+        map="$objects/outputs.json"
+        {
+            printf '{"":{"swift-dependencies":"%s/main.swiftdeps"}' "$objects"
+            for file in "${sources[@]}"; do
+                path="$objects/${file##*/}"
+                printf ',"%s":{"object":"%s.o","swift-dependencies":"%s.swiftdeps","dependencies":"%s.d"}' "$file" "$path" "$path" "$path"
+            done
+            echo '}'
+        } > "$map"
+        swiftflags+=(-Onone -g -pch-output-dir "$objects" -incremental -emit-dependencies -output-file-map "$map")
+    fi
+    xcrun swiftc "${swiftflags[@]}" "${sources[@]}" -o "$build/tests"
+    if [[ $# == 0 ]]; then
+        suites=$("$build/tests" --list)
+        [[ -n "$suites" ]] || { echo "No test suites found" >&2; exit 1; }
+        read -r -a all_suites <<< "$suites"
+        set -- "${all_suites[@]}"
+    fi
+    for suite in "$@"; do
+        echo "== Swift: $suite =="
+        "$build/tests" "$suite" || failed+=("$suite")
+    done
+    if (( ${#failed[@]} )); then echo "Failed: ${failed[*]}" >&2; exit 1; fi
+    exit 0
 fi
 bash scripts/media.sh "$build"
-xcrun swiftc "${swiftflags[@]}" -Osize -whole-module-optimization -Xlinker -dead_strip macos/*.swift -o "$build/Lumen"
+xcrun swiftc "${swiftflags[@]}" -Osize -whole-module-optimization -Xlinker -dead_strip "${sources[@]}" -o "$build/Lumen"
 xcrun strip -x "$build/Lumen"
-xcrun swiftc -swift-version 6 macos/LumenMark.swift scripts/Icon.swift -o "$build/Icon"
+xcrun swiftc -swift-version 6 macos/App/LumenMark.swift scripts/Icon.swift -o "$build/Icon"
 "$build/Icon" "$build/Lumen.iconset"
 iconutil -c icns "$build/Lumen.iconset" -o "$build/Lumen.icns"
 xcrun swift -swift-version 6 scripts/Install.swift "$build"

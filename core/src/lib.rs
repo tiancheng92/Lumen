@@ -14,8 +14,9 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char};
 use std::path::{Component, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
+// These two locks only swap complete immutable handles. A failed swap leaves a valid handle.
 static FILES: RwLock<Option<Arc<FileIndex>>> = RwLock::new(None);
 static CATALOG: LazyLock<RwLock<Arc<Catalog>>> = LazyLock::new(Default::default);
 static TICKET: AtomicU64 = AtomicU64::new(0);
@@ -60,9 +61,20 @@ struct Status {
     scanning: bool,
 }
 
-// Swift passes non-null, NUL-terminated UTF-8 strings for the duration of each call.
-fn decode<T: serde::de::DeserializeOwned>(json: *const c_char) -> Option<T> {
-    serde_json::from_slice(unsafe { CStr::from_ptr(json) }.to_bytes()).ok()
+// Swift lends each non-null, NUL-terminated buffer for the duration of the call.
+unsafe fn input<'a>(raw: *const c_char) -> Option<&'a str> {
+    if raw.is_null() {
+        return None;
+    }
+    unsafe { CStr::from_ptr(raw) }.to_str().ok()
+}
+
+unsafe fn decode<T: serde::de::DeserializeOwned>(json: *const c_char) -> Option<T> {
+    serde_json::from_str(unsafe { input(json) }?).ok()
+}
+
+fn output(value: impl Into<Vec<u8>>) -> *mut c_char {
+    CString::new(value).map_or(std::ptr::null_mut(), CString::into_raw)
 }
 
 #[unsafe(no_mangle)]
@@ -75,11 +87,11 @@ unsafe extern "C" fn lumen_start(
         roots,
         excluded,
         patterns,
-    }) = decode(json)
+    }) = (unsafe { decode(json) })
     else {
         return false;
     };
-    let Ok(directory) = unsafe { CStr::from_ptr(directory) }.to_str() else {
+    let Some(directory) = (unsafe { input(directory) }) else {
         return false;
     };
     let directory = PathBuf::from(directory);
@@ -99,7 +111,7 @@ unsafe extern "C" fn lumen_start(
         return false;
     };
     let cache = directory.join(".file-index");
-    let mut active = FILES.write().unwrap();
+    let mut active = FILES.write().unwrap_or_else(PoisonError::into_inner);
     *active = if roots.is_empty() {
         let _ = std::fs::remove_file(cache);
         None
@@ -116,7 +128,7 @@ unsafe extern "C" fn lumen_start(
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn lumen_catalog(json: *const c_char) -> bool {
-    let Some(mut catalog) = decode::<Catalog>(json) else {
+    let Some(mut catalog) = (unsafe { decode::<Catalog>(json) }) else {
         return false;
     };
     for app in &mut catalog.apps {
@@ -125,7 +137,7 @@ unsafe extern "C" fn lumen_catalog(json: *const c_char) -> bool {
             *name = name.to_lowercase();
         }
     }
-    *CATALOG.write().unwrap() = Arc::new(catalog);
+    *CATALOG.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(catalog);
     true
 }
 
@@ -133,7 +145,7 @@ unsafe extern "C" fn lumen_catalog(json: *const c_char) -> bool {
 extern "C" fn lumen_status() -> Status {
     FILES
         .read()
-        .unwrap()
+        .unwrap_or_else(PoisonError::into_inner)
         .as_deref()
         .map_or_else(Status::default, FileIndex::status)
 }
@@ -192,7 +204,7 @@ fn search(
         |hits: &mut BinaryHeap<Reverse<Hit>>, score: i32, title: &str, path: &str, kind| {
             let score = score + usage(path);
             if hits.len() == limit {
-                if score <= hits.peek().unwrap().0.score {
+                if hits.peek().is_none_or(|worst| score <= worst.0.score) {
                     return;
                 }
                 hits.pop();
@@ -240,7 +252,7 @@ fn search(
                     insert(
                         &mut hits,
                         0,
-                        path.rsplit('/').next().unwrap(),
+                        path.rsplit('/').next().unwrap_or(path),
                         path,
                         if directory { "folder" } else { "file" },
                     );
@@ -271,8 +283,11 @@ fn search(
                     };
                     score - chars.min(90) as i32 - ((parent.len() + title.len()) / 5).min(80) as i32
                 };
-                if hits.len() == limit && score <= hits.peek().unwrap().0.score {
-                    if query.is_empty() || score + MAX_USAGE <= hits.peek().unwrap().0.score {
+                if hits.len() == limit
+                    && let Some(worst) = hits.peek()
+                    && score <= worst.0.score
+                {
+                    if query.is_empty() || score + MAX_USAGE <= worst.0.score {
                         return;
                     }
                     // Both streams follow full path order. Check bonus eligibility without
@@ -339,14 +354,51 @@ fn search(
     rows
 }
 
-struct ClipQuery(Vec<Box<str>>);
+// This in-memory filter can only reject records. Confirm every candidate against the original text.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ClipMask([u64; 4]);
+
+impl ClipMask {
+    fn add(&mut self, bytes: &[u8]) {
+        for triple in bytes.windows(3) {
+            let word = u32::from_le_bytes([triple[0], triple[1], triple[2], 0]);
+            let bit = (word.wrapping_mul(0x9e3779b1) >> 24) as usize;
+            self.0[bit / 64] |= 1 << (bit % 64);
+        }
+    }
+}
+
+struct ClipQuery {
+    terms: Vec<Box<str>>,
+    required: ClipMask,
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn lumen_clip_mask(bytes: *const u8, length: usize) -> ClipMask {
+    // Long records saturate the filter. Skip hashing them and always do the full check.
+    if bytes.is_null() || length > 4096 {
+        return ClipMask([u64::MAX; 4]);
+    }
+    let mut mask = ClipMask::default();
+    mask.add(unsafe { std::slice::from_raw_parts(bytes, length) });
+    mask
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn lumen_clip_candidate(mask: ClipMask, query: *const ClipQuery) -> bool {
+    let Some(query) = (unsafe { query.as_ref() }) else {
+        return false;
+    };
+    mask.0
+        .iter()
+        .zip(query.required.0)
+        .all(|(have, need)| have & need == need)
+}
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn lumen_clip_query(raw: *const c_char) -> *mut ClipQuery {
-    if raw.is_null() {
-        return std::ptr::null_mut();
-    }
-    let Ok(query) = (unsafe { CStr::from_ptr(raw) }).to_str() else {
+    let Some(query) = (unsafe { input(raw) }) else {
         return std::ptr::null_mut();
     };
     // Swift lends the input only for this call. Keep one copy of each word for the entire scan.
@@ -357,7 +409,11 @@ unsafe extern "C" fn lumen_clip_query(raw: *const c_char) -> *mut ClipQuery {
         .map(Box::from)
         .collect();
     terms.sort_unstable_by_key(|word| Reverse(word.len()));
-    Box::into_raw(Box::new(ClipQuery(terms)))
+    let mut required = ClipMask::default();
+    for term in &terms {
+        required.add(term.as_bytes());
+    }
+    Box::into_raw(Box::new(ClipQuery { terms, required }))
 }
 
 #[unsafe(no_mangle)]
@@ -381,7 +437,7 @@ unsafe extern "C" fn lumen_clip_matches(
     let Ok(text) = std::str::from_utf8(data) else {
         return false;
     };
-    let ClipQuery(terms) = unsafe { &*query };
+    let ClipQuery { terms, .. } = unsafe { &*query };
     terms.iter().all(|word| text.contains(word.as_ref()))
 }
 
@@ -390,7 +446,7 @@ unsafe extern "C" fn lumen_calculate(raw: *const c_char) -> *mut c_char {
     use serde_json::json;
     use units::Conversion;
 
-    let Ok(input) = (unsafe { CStr::from_ptr(raw) }).to_str() else {
+    let Some(input) = (unsafe { input(raw) }) else {
         return std::ptr::null_mut();
     };
     let input = input.trim();
@@ -418,7 +474,7 @@ unsafe extern "C" fn lumen_calculate(raw: *const c_char) -> *mut c_char {
             None => return std::ptr::null_mut(),
         }
     };
-    CString::new(result.to_string()).unwrap().into_raw()
+    output(result.to_string())
 }
 
 #[unsafe(no_mangle)]
@@ -431,12 +487,12 @@ unsafe extern "C" fn lumen_search(
     if TICKET.load(Ordering::Relaxed) != ticket {
         return std::ptr::null_mut();
     }
-    let Some(raw) = (unsafe { CStr::from_ptr(raw) }).to_str().ok() else {
+    let Some(raw) = (unsafe { input(raw) }) else {
         return std::ptr::null_mut();
     };
     let query = raw.trim().to_lowercase();
-    let catalog = Arc::clone(&CATALOG.read().unwrap());
-    let files = FILES.read().unwrap().clone();
+    let catalog = Arc::clone(&CATALOG.read().unwrap_or_else(PoisonError::into_inner));
+    let files = FILES.read().unwrap_or_else(PoisonError::into_inner).clone();
     let results = search(
         &catalog,
         files.as_deref(),
@@ -451,14 +507,13 @@ unsafe extern "C" fn lumen_search(
     if let Some(previous) = files
         && FILES
             .read()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .is_none_or(|current| !Arc::ptr_eq(&previous, current))
     {
         return std::ptr::null_mut();
     }
-    let json = serde_json::to_vec(&results).unwrap();
-    CString::new(json).unwrap().into_raw()
+    serde_json::to_vec(&results).map_or(std::ptr::null_mut(), output)
 }
 
 #[unsafe(no_mangle)]
@@ -473,12 +528,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ffi_rejects_bad_strings_without_replacing_the_index() {
+        let bad = c"\xff".as_ptr();
+        let scope = c"{\"roots\":[],\"excluded\":[]}".as_ptr();
+        for value in [std::ptr::null(), bad] {
+            unsafe {
+                assert!(!lumen_start(value, c"/".as_ptr(), false));
+                assert!(!lumen_start(scope, value, false));
+                assert!(!lumen_catalog(value));
+                assert!(lumen_search(value, 0, 5, TICKET.load(Ordering::Relaxed)).is_null());
+                assert!(lumen_calculate(value).is_null());
+                assert!(lumen_clip_query(value).is_null());
+            }
+        }
+        assert!(output(b"bad\0string".to_vec()).is_null());
+    }
+
+    #[test]
     fn clipboard_terms_can_span_source_and_contents() {
         let text = "safari 链接 hello\0世界";
         unsafe {
             let query = lumen_clip_query(CString::new("safari　世界 hello 世界").unwrap().as_ptr());
             assert!(!query.is_null());
-            assert_eq!((*query).0.len(), 3);
+            assert_eq!((*query).terms.len(), 3);
             assert!(lumen_clip_matches(text.as_ptr(), text.len(), query));
             assert!(!lumen_clip_matches(text.as_ptr(), 3, query));
             assert!(!lumen_clip_matches([0xff].as_ptr(), 1, query));
@@ -487,6 +559,36 @@ mod tests {
             assert!(!lumen_clip_matches(text.as_ptr(), text.len(), absent));
             lumen_clip_query_free(absent);
             assert!(lumen_clip_query(c"\xff".as_ptr()).is_null());
+        }
+    }
+
+    #[test]
+    fn negative_filter_never_discards_literal_matches() {
+        let text = "ab safari 中文链接 hello\0世界 😃";
+        unsafe {
+            let mask = lumen_clip_mask(text.as_ptr(), text.len());
+            for term in [
+                "a",
+                "ab",
+                "世界 safari",
+                "链接　文",
+                "😃",
+                "hello",
+                "中文链",
+            ] {
+                let query = lumen_clip_query(CString::new(term).unwrap().as_ptr());
+                assert!(lumen_clip_candidate(mask, query));
+                assert!(lumen_clip_matches(text.as_ptr(), text.len(), query));
+                lumen_clip_query_free(query);
+            }
+            let query = lumen_clip_query(c"unrelated".as_ptr());
+            assert!(!lumen_clip_candidate(mask, query));
+            assert!(lumen_clip_candidate(
+                lumen_clip_mask(std::ptr::null(), usize::MAX),
+                query
+            ));
+            assert!(!lumen_clip_candidate(mask, std::ptr::null()));
+            lumen_clip_query_free(query);
         }
     }
 

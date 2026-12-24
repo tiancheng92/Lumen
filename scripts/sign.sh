@@ -30,7 +30,9 @@ if [[ -z "$hash" ]]; then
     hash=$(identity)
 fi
 [[ "$hash" =~ ^[0-9A-Fa-f]{40}$ ]] || { echo "Expected one $name identity." >&2; exit 1; }
-codesign --force --sign "$hash" --options runtime --timestamp=none "$target/Contents/Frameworks/MediaRemoteAdapter.framework"
+media="$target/Contents/Frameworks/MediaRemoteAdapter.framework"
+codesign --force --sign "$hash" --options runtime --timestamp=none "$media"
+codesign --verify --strict --verbose=2 -R="identifier \"com.vandenbe.MediaRemoteAdapter\" and certificate leaf = H\"$hash\"" "$media"
 runtime="$target/Contents/Frameworks/libonnxruntime.dylib"
 codesign --force --sign "$hash" --identifier local.lumen.launcher.onnxruntime --options runtime --timestamp=none "$runtime"
 codesign --verify --strict --verbose=2 -R="identifier \"local.lumen.launcher.onnxruntime\" and certificate leaf = H\"$hash\"" "$runtime"

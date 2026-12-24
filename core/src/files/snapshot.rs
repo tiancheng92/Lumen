@@ -2,9 +2,11 @@ use super::{Entry, Exclusions, State, prefix, scan, split_path, walk};
 use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
-    hash::{DefaultHasher, Hash, Hasher},
     io::Write,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
     time::{SystemTime, UNIX_EPOCH},
@@ -12,7 +14,7 @@ use std::{
 
 pub(super) struct Snapshot {
     path: PathBuf,
-    scope: DefaultHasher,
+    scope: Fingerprint,
     started: u64,
 }
 
@@ -20,38 +22,75 @@ fn changed(meta: &fs::Metadata, since: u64) -> bool {
     i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()) >= i128::from(since)
 }
 
-fn stamp(path: &Path) -> Result<(u64, i64, i64), std::io::ErrorKind> {
-    path.metadata()
-        .map(|m| (m.ino(), m.ctime(), m.ctime_nsec()))
-        .map_err(|e| e.kind())
+// Persistent, non-security checksum: FNV-1a over explicit little-endian fields.
+#[derive(Clone, Copy)]
+struct Fingerprint(u64);
+
+impl Fingerprint {
+    const EMPTY: Self = Self(0xcbf29ce484222325);
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+
+    fn field(&mut self, bytes: &[u8]) {
+        self.write(&(bytes.len() as u64).to_le_bytes());
+        self.write(bytes);
+    }
+
+    fn stamp(&mut self, path: &Path, root: bool) {
+        match path.metadata() {
+            Ok(meta) => {
+                self.write(&[1]);
+                self.write(&meta.ino().to_le_bytes());
+                if root {
+                    self.write(&meta.dev().to_le_bytes());
+                } else {
+                    self.write(&meta.ctime().to_le_bytes());
+                    self.write(&meta.ctime_nsec().to_le_bytes());
+                }
+            }
+            Err(error) => {
+                self.write(&[0]);
+                self.write(&error.raw_os_error().unwrap_or(-1).to_le_bytes());
+            }
+        }
+    }
 }
 
 fn rules(dir: &Path) -> u64 {
-    let mut hash = DefaultHasher::new();
+    let mut hash = Fingerprint::EMPTY;
     for file in super::IGNORE_FILES {
-        stamp(&dir.join(file)).hash(&mut hash);
+        hash.stamp(&dir.join(file), false);
     }
-    hash.finish()
+    hash.0
 }
 
 impl Snapshot {
     pub(super) fn new(path: PathBuf, roots: &[PathBuf], blocked: &Exclusions) -> Self {
-        let mut scope = DefaultHasher::new();
-        ("Lumen index v3", roots, &blocked.paths).hash(&mut scope);
-        if !blocked.patterns.is_empty() {
-            blocked.patterns.hash(&mut scope);
-        }
+        let mut scope = Fingerprint::EMPTY;
+        scope.write(b"Lumen index v4");
+        scope.write(&(roots.len() as u64).to_le_bytes());
         for root in roots {
-            root.metadata()
-                .ok()
-                .map(|m| (m.dev(), m.ino()))
-                .hash(&mut scope);
+            scope.field(root.as_os_str().as_bytes());
+            scope.stamp(root, true);
             for parent in root.ancestors().skip(1) {
-                rules(parent).hash(&mut scope);
+                scope.write(&rules(parent).to_le_bytes());
             }
         }
+        scope.write(&(blocked.paths.len() as u64).to_le_bytes());
+        for path in &blocked.paths {
+            scope.field(path.as_os_str().as_bytes());
+        }
+        scope.write(&(blocked.patterns.len() as u64).to_le_bytes());
+        for pattern in &blocked.patterns {
+            scope.field(pattern.as_bytes());
+        }
         if let Some(global) = ignore::gitignore::gitconfig_excludes_path() {
-            (&global, stamp(&global)).hash(&mut scope);
+            scope.field(global.as_os_str().as_bytes());
+            scope.stamp(&global, false);
         }
         // Subscriptions precede traversal. Changes during the walk must also be replayed on restart.
         let started = SystemTime::now()
@@ -66,9 +105,9 @@ impl Snapshot {
     }
 
     fn checksum(&self, bytes: &[u8]) -> [u8; 8] {
-        let mut hash = self.scope.clone();
+        let mut hash = self.scope;
         hash.write(bytes);
-        hash.finish().to_le_bytes()
+        hash.0.to_le_bytes()
     }
 
     pub(super) fn load(
@@ -164,7 +203,7 @@ impl Snapshot {
             children.sort_unstable_by(|a, b| a.name().cmp(b.name()));
             children.dedup_by(|a, b| a.name() == b.name());
             children.shrink_to_fit();
-            let mut index = state.write().unwrap();
+            let mut index = State::edit(state);
             index.count += children.len();
             if let Some(previous) = index.folders_mut().insert(prefix(dir.to_str()?), children) {
                 index.count -= previous.len();
@@ -175,14 +214,16 @@ impl Snapshot {
 
     // Only the active index can publish or remove a snapshot during a scope switch.
     fn commit(&self, state: &Arc<RwLock<State>>, action: impl FnOnce() -> std::io::Result<()>) {
-        let active = crate::FILES.read().unwrap();
+        let active = crate::FILES
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if active
             .as_ref()
             .is_some_and(|index| Arc::ptr_eq(&index.state, state))
             && let Err(error) = action()
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            state.write().unwrap().errors += 1;
+            State::edit(state).errors += 1;
         }
     }
 
@@ -195,7 +236,7 @@ impl Snapshot {
             return;
         }
         let mut data = self.started.to_le_bytes().to_vec();
-        let index = state.read().unwrap();
+        let Ok(index) = state.read() else { return };
         for (prefix, children) in &index.folders {
             let dir = if prefix == "/" {
                 "/"
@@ -238,15 +279,29 @@ impl Snapshot {
         {
             Ok(file) => file,
             Err(_) => {
-                state.write().unwrap().errors += 1;
+                State::edit(state).errors += 1;
                 return;
             }
         };
         if file.write_all(&data).is_ok() {
             self.commit(state, || fs::rename(&tmp, &self.path));
         } else {
-            state.write().unwrap().errors += 1;
+            State::edit(state).errors += 1;
         }
         let _ = fs::remove_file(tmp);
     }
+}
+
+#[test]
+fn stable_fingerprint_and_field_boundaries() {
+    let mut hash = Fingerprint::EMPTY;
+    hash.write(b"hello");
+    assert_eq!(hash.0, 0xa430d84680aabd0b);
+    let mut a = Fingerprint::EMPTY;
+    let mut b = a;
+    a.field(b"ab");
+    a.field(b"c");
+    b.field(b"a");
+    b.field(b"bc");
+    assert_ne!(a.0, b.0);
 }

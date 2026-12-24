@@ -434,6 +434,7 @@ enum Integration {
         precondition(SearchPanel.editableInput(in: panel, excluding: search) === filter)
         try await testSearchInput(reopened)
         try await testReturnToSearch(reopened)
+        try await testPanelPages(reopened)
         try testNavigation(reopened)
         let devPanel = SearchPanel(reopened)
         let developer = DeveloperView(panel: devPanel, tool: .json, input: "{}")
@@ -449,7 +450,6 @@ enum Integration {
         testFilePreview(launcher)
         try testActions(launcher)
         testInlineTranslation(launcher)
-        try await testPasswords(launcher)
         print("Panel appearance, SQLite persistence, contrast and menu template OK")
     }
 
@@ -660,153 +660,188 @@ enum Integration {
     }
 
     @MainActor static func main() async throws {
+        let suites = ["launcher", "search", "widgets", "window", "tools", "capture", "clipboard", "passwords", "pipes"]
+        let selected = CommandLine.arguments.dropFirst()
+        if selected.elementsEqual(["--list"]) { print(suites.joined(separator: " ")); return }
+        for suite in selected.isEmpty ? suites : Array(selected) {
+            do { try await run(suite) }
+            catch {
+                FileHandle.standardError.write(Data("[\(suite)] \(error)\n".utf8))
+                exit(1)
+            }
+        }
+    }
+
+    @MainActor static func run(_ suite: String) async throws {
         let fm = FileManager.default
         let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let folder = base.appendingPathComponent("流光一闪")
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: base) }
-        try await testSearchPause()
-        try await testAppearance()
-        try await testAppChanges()
-        try testPersistentIndex()
-        try testWidgets()
-        try await testCodexPipe()
-        try await testCodexCache()
-        try testWindowManagement()
-        testModifierTap()
-        try testAppShortcuts(directory: base)
-        try await testApplicationToggle()
-        try await testExchangeRates()
-        try await testBrewServices()
-        try testDeveloperTools()
-        testCodeLanguage()
-        try await testCodeHighlight()
-        try await testProcessInspector()
-        try await testProcessFlow()
-        try testCaptureSource()
-        try await testCaptureAudio()
-        try testCaptureMarks()
-        try testCaptureEditor()
-        try await testCaptureDocument()
-        try await testCaptureStitch()
-        testAgendaWidget()
-        try await testWeatherWidget()
-        precondition(FullDiskAccess.status(for: EPERM) == .unavailable)
-        precondition(FullDiskAccess.status(for: EACCES) == .unavailable)
-        precondition(FullDiskAccess.status(for: ENOENT) == .unknown)
-        precondition(FullDiskAccess.settingsURL.query == "Privacy_AllFiles")
-        precondition(FullDiskAccess.isNavigationRow(role: kAXButtonRole, identifier: "完全磁盘访问权限_Navigator"))
-        precondition(FullDiskAccess.isNavigationRow(role: kAXButtonRole, identifier: "完全磁盘访问权限_Navigator, 8"))
-        precondition(!FullDiskAccess.isNavigationRow(role: kAXButtonRole, identifier: "文件与文件夹_Navigator, 0"))
-        precondition(!FullDiskAccess.isNavigationRow(role: kAXCheckBoxRole, identifier: "完全磁盘访问权限_Navigator"))
-        precondition(!FullDiskAccess.isNavigationRow(role: kAXButtonRole, identifier: "Lumen_Toggle"))
-        try testUninstallTarget()
-        try testUninstallPreview()
-        let sample = try testClip()
-        try testClipboardStore(directory: base, clip: sample)
-        try await testClipboardHistory(directory: base)
-        try testClipMarkup()
-        let samplePNG = try await Task.detached(priority: .utility) { try await testClipRecognition() }.value
-        try await testCaptureOCR(samplePNG)
-        try await testCaptureTranslation(samplePNG)
-        try await testLazyClipboard(directory: base, png: samplePNG)
-        try await testClipExtraction(directory: base, png: samplePNG)
-        try await testClipDocuments(directory: base)
-        print("Vision OCR, document extraction, encrypted backfill and search OK")
-        try await testModelClient()
-        try testTranslation()
-        print("Clipboard formats, privacy, encrypted storage, history and Chat Completions OK")
-        let file = folder.appendingPathComponent("Lumen's 测试 2026.md")
-        try Data().write(to: file)
-        let store = try Store(directory: base)
-        try store.set("scope", "2")
-        let defaultKey = try store.get("hotkey")
-        let login = try store.get("launch_at_login")
-        precondition(Shortcut(rawValue: defaultKey) == .standard && login == "0")
-        precondition(Shortcut(rawValue: "37:512") == nil)
-        let custom = Shortcut(rawValue: "37:6400")!
-        try store.set("hotkey", custom.rawValue)
-        try store.set(LauncherKey.lockScreen.setting, "")
-        let scopes = IndexFolders(roots: [base.path], excluded: [])
-        try store.save(scopes)
-        try Search.start(store.indexFolders(), in: store)
-        let apps = Applications.scan(roots: try store.roots("application_roots"))
-        try Search.update(.init(apps: apps, usage: [:], favorites: []))
-        func waitForIndex() {
-            let deadline = Date().addingTimeInterval(5)
-            while lumen_status().scanning && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
-            precondition(!lumen_status().scanning && lumen_status().errors == 0)
+        switch suite {
+        case "launcher":
+            try await testSearchPause()
+            try await testAppearance()
+        case "search":
+            try await testAppChanges()
+            try testPersistentIndex()
+            let file = folder.appendingPathComponent("Lumen's 测试 2026.md")
+            try Data().write(to: file)
+            let store = try Store(directory: base)
+            try store.set("scope", "2")
+            let defaultKey = try store.get("hotkey")
+            let login = try store.get("launch_at_login")
+            precondition(Shortcut(rawValue: defaultKey) == .standard && login == "0")
+            precondition(Shortcut(rawValue: "37:512") == nil)
+            let custom = Shortcut(rawValue: "37:6400")!
+            try store.set("hotkey", custom.rawValue)
+            try store.set(LauncherKey.lockScreen.setting, "")
+            let scopes = IndexFolders(roots: [base.path], excluded: [])
+            try store.save(scopes)
+            try Search.start(store.indexFolders(), in: store)
+            let apps = Applications.scan(roots: try store.roots("application_roots"))
+            try Search.update(.init(apps: apps, usage: [:], favorites: []))
+            func waitForIndex() {
+                let deadline = Date().addingTimeInterval(5)
+                while lumen_status().scanning && Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
+                precondition(!lumen_status().scanning && lumen_status().errors == 0)
+            }
+            waitForIndex()
+            lumen_request(2)
+            func check(_ query: String, _ first: String?, _ scope: Scope = .all) throws {
+                let hits = try Search.query(query, scope: scope, limit: 10, ticket: 2)
+                if hits.first?.url.lastPathComponent != first { throw LumenError("Unexpected result for \(query) : \(hits.first?.path ?? "empty")") }
+            }
+            try check("Calculator", "Calculator.app")
+            if Locale.preferredLanguages.first?.hasPrefix("zh-Hans") == true {
+                for word in ["计算器", "jsq", "jisuanqi"] { try check(word, "Calculator.app") }
+            }
+            try check("Safari", "Safari.app", .apps)
+            try check("Calculator", nil, .files)
+            try check("流光一闪", "流光一闪", .files)
+            try check("测试 md", file.lastPathComponent)
+            try check("lumen's 测试", file.lastPathComponent, .files)
+            try check("流光一闪/lumen", file.lastPathComponent, .files)
+            let opened = try Search.query("测试 md", scope: .files, limit: 1, ticket: 2)[0]
+            try store.record(opened.path)
+            let reopened = try Store(directory: base)
+            let savedScope = try reopened.get("scope")
+            let savedKey = try reopened.get("hotkey")
+            let lockKey = try reopened.get(LauncherKey.lockScreen.setting)
+            precondition(lockKey.isEmpty)
+            let savedFolders = try reopened.indexFolders()
+            precondition(Shortcut(rawValue: savedKey) == custom && savedFolders == scopes)
+            let usage = try reopened.usage()
+            precondition(savedScope == "2" && usage[opened.path] != nil)
+            try Search.update(.init(apps: apps, usage: usage, favorites: []))
+            try check("", file.lastPathComponent)
+            for scope in [Scope.all, .apps] {
+                let list = try Search.query("  ", scope: scope, limit: 1, ticket: 2)
+                let paths = list.filter { $0.kind == .app }.map(\.path)
+                precondition(paths.count == apps.count && Set(paths) == Set(apps.map(\.path)))
+                precondition(list.count == apps.count + (scope == .all ? 1 : 0))
+            }
+            try check("测试 md", nil, .apps)
+            let favorites = apps.suffix(2).map(\.path)
+            for path in favorites + favorites { try store.setFavorite(path, enabled: true) }
+            let restored = try Store(directory: base).favoritePaths()
+            precondition(restored == favorites)
+            try Search.update(.init(apps: apps, usage: usage, favorites: restored))
+            for scope in [Scope.all, .apps] {
+                let rows = try Search.query("", scope: scope, limit: 1, ticket: 2)
+                precondition(rows.prefix(restored.count).map(\.path) == restored)
+                precondition(rows.filter { $0.kind == .app }.count == apps.count)
+            }
+            try check("", file.lastPathComponent, .files)
+            for path in favorites { try store.setFavorite(path, enabled: false) }
+            try Search.update(.init(apps: apps, usage: usage, favorites: []))
+            let stale = try Search.query("Calculator", scope: .all, limit: 10, ticket: 1)
+            precondition(stale.isEmpty)
+            try store.save(IndexFolders(roots: [base.path], excluded: [folder.path]))
+            try Search.start(reopened.indexFolders(), in: reopened)
+            waitForIndex()
+            try check("测试 md", nil)
+            try check("", nil, .files)
+            try store.save(IndexFolders(roots: [], excluded: []))
+            try Search.start(reopened.indexFolders(), in: reopened)
+            precondition(!lumen_status().scanning && lumen_status().count == 0)
+            try check("Calculator", "Calculator.app")
+            try Search.start(scopes, in: reopened)
+            waitForIndex()
+            try check("测试 md", file.lastPathComponent)
+            print("Swift 6 ↔ Rust OK · \(apps.count) apps · SQLite, shortcut, scopes, exclusions, paths, history, cancellation")
+        case "widgets":
+            try testWidgets()
+            try await testCodexPipe()
+            try await testCodexCache()
+            testAgendaWidget()
+            try await testWeatherWidget()
+        case "window":
+            try testWindowManagement()
+            testModifierTap()
+            try testAppShortcuts(directory: base)
+            try await testApplicationToggle()
+        case "tools":
+            try await testExchangeRates()
+            try await testBrewServices()
+            try testDeveloperTools()
+            testCodeLanguage()
+            try await testCodeHighlight()
+            try await testProcessInspector()
+            try await testProcessFlow()
+            precondition(FullDiskAccess.status(for: EPERM) == .unavailable)
+            precondition(FullDiskAccess.status(for: EACCES) == .unavailable)
+            precondition(FullDiskAccess.status(for: ENOENT) == .unknown)
+            precondition(FullDiskAccess.settingsURL.query == "Privacy_AllFiles")
+            precondition(FullDiskAccess.isNavigationRow(role: kAXButtonRole, identifier: "完全磁盘访问权限_Navigator"))
+            precondition(FullDiskAccess.isNavigationRow(role: kAXButtonRole, identifier: "完全磁盘访问权限_Navigator, 8"))
+            precondition(!FullDiskAccess.isNavigationRow(role: kAXButtonRole, identifier: "文件与文件夹_Navigator, 0"))
+            precondition(!FullDiskAccess.isNavigationRow(role: kAXCheckBoxRole, identifier: "完全磁盘访问权限_Navigator"))
+            precondition(!FullDiskAccess.isNavigationRow(role: kAXButtonRole, identifier: "Lumen_Toggle"))
+            try testUninstallTarget()
+            try testUninstallPreview()
+            try await testModelClient()
+            try testTranslation()
+        case "capture":
+            try testCaptureSource()
+            try await testCaptureAudio()
+            try testCaptureMarks()
+            try testCaptureEditor()
+            try await testCaptureDocument()
+            try await testCaptureStitch()
+            let samplePNG = try await Task.detached(priority: .utility) { try await testClipRecognition() }.value
+            try await testCaptureOCR(samplePNG)
+            try await testCaptureTranslation(samplePNG)
+        case "clipboard":
+            let sample = try testClip()
+            try testClipboardStore(directory: base, clip: sample)
+            try await testClipboardHistory(directory: base)
+            try testClipMarkup()
+            let samplePNG = try await Task.detached(priority: .utility) { try await testClipRecognition() }.value
+            try await testLazyClipboard(directory: base, png: samplePNG)
+            try await testClipExtraction(directory: base, png: samplePNG)
+            try await testClipDocuments(directory: base)
+            print("Vision OCR, document extraction, encrypted backfill and search OK")
+        case "pipes":
+            try await testProcessPipes()
+        case "passwords":
+            let store = try Store(directory: base)
+            try store.set("file_roots", "")
+            let board = NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+            try await testPasswords(Launcher(store: store, board: board))
+        default:
+            throw LumenError("Unknown test group \(suite). Use --list to see available groups.")
         }
-        waitForIndex()
-        lumen_request(2)
-        func check(_ query: String, _ first: String?, _ scope: Scope = .all) throws {
-            let hits = try Search.query(query, scope: scope, limit: 10, ticket: 2)
-            if hits.first?.url.lastPathComponent != first { throw LumenError("Unexpected result for \(query) : \(hits.first?.path ?? "empty")") }
-        }
-        try check("Calculator", "Calculator.app")
-        if Locale.preferredLanguages.first?.hasPrefix("zh-Hans") == true {
-            for word in ["计算器", "jsq", "jisuanqi"] { try check(word, "Calculator.app") }
-        }
-        try check("Safari", "Safari.app", .apps)
-        try check("Calculator", nil, .files)
-        try check("流光一闪", "流光一闪", .files)
-        try check("测试 md", file.lastPathComponent)
-        try check("lumen's 测试", file.lastPathComponent, .files)
-        try check("流光一闪/lumen", file.lastPathComponent, .files)
-        let opened = try Search.query("测试 md", scope: .files, limit: 1, ticket: 2)[0]
-        try store.record(opened.path)
-        let reopened = try Store(directory: base)
-        let savedScope = try reopened.get("scope")
-        let savedKey = try reopened.get("hotkey")
-        let lockKey = try reopened.get(LauncherKey.lockScreen.setting)
-        precondition(lockKey.isEmpty)
-        let savedFolders = try reopened.indexFolders()
-        precondition(Shortcut(rawValue: savedKey) == custom && savedFolders == scopes)
-        let usage = try reopened.usage()
-        precondition(savedScope == "2" && usage[opened.path] != nil)
-        try Search.update(.init(apps: apps, usage: usage, favorites: []))
-        try check("", file.lastPathComponent)
-        for scope in [Scope.all, .apps] {
-            let list = try Search.query("  ", scope: scope, limit: 1, ticket: 2)
-            let paths = list.filter { $0.kind == .app }.map(\.path)
-            precondition(paths.count == apps.count && Set(paths) == Set(apps.map(\.path)))
-            precondition(list.count == apps.count + (scope == .all ? 1 : 0))
-        }
-        try check("测试 md", nil, .apps)
-        let favorites = apps.suffix(2).map(\.path)
-        for path in favorites + favorites { try store.setFavorite(path, enabled: true) }
-        let restored = try Store(directory: base).favoritePaths()
-        precondition(restored == favorites)
-        try Search.update(.init(apps: apps, usage: usage, favorites: restored))
-        for scope in [Scope.all, .apps] {
-            let rows = try Search.query("", scope: scope, limit: 1, ticket: 2)
-            precondition(rows.prefix(restored.count).map(\.path) == restored)
-            precondition(rows.filter { $0.kind == .app }.count == apps.count)
-        }
-        try check("", file.lastPathComponent, .files)
-        for path in favorites { try store.setFavorite(path, enabled: false) }
-        try Search.update(.init(apps: apps, usage: usage, favorites: []))
-        let stale = try Search.query("Calculator", scope: .all, limit: 10, ticket: 1)
-        precondition(stale.isEmpty)
-        try store.save(IndexFolders(roots: [base.path], excluded: [folder.path]))
-        try Search.start(reopened.indexFolders(), in: reopened)
-        waitForIndex()
-        try check("测试 md", nil)
-        try check("", nil, .files)
-        try store.save(IndexFolders(roots: [], excluded: []))
-        try Search.start(reopened.indexFolders(), in: reopened)
-        precondition(!lumen_status().scanning && lumen_status().count == 0)
-        try check("Calculator", "Calculator.app")
-        try Search.start(scopes, in: reopened)
-        waitForIndex()
-        try check("测试 md", file.lastPathComponent)
-        print("Swift 6 ↔ Rust OK · \(apps.count) apps · SQLite, shortcut, scopes, exclusions, paths, history, cancellation")
     }
 }
-
 
 extension Store {
     func loadClips(migrate: Bool = false) throws -> [Clip] {
         try loadHeaders(migrate: migrate).map { try clip($0.id) }
     }
+}
+
+func expectEqual<T: Equatable>(_ actual: T, _ expected: T, file: StaticString = #fileID, line: UInt = #line) {
+    precondition(actual == expected, "Expected \(expected), got \(actual)", file: file, line: line)
 }
