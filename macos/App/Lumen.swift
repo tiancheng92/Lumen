@@ -133,12 +133,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
                 return noErr
             }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
             guard result == noErr else { throw LumenError("系统未能注册全局快捷键") }
-            do {
-                try register(LauncherKey.search.saved(in: store))
-            } catch {
-                launcher.hotkeys[.search] = .failed(error.localizedDescription)
-                throw error
-            }
+            try launcher.restoreShortcuts(register)
         } catch {
             NSAlert(error: error).runModal()
             if panel == nil { NSApp.terminate(nil) }
@@ -346,25 +341,6 @@ final class Lumen: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func registerRemainingShortcuts() {
-        let launcher = panel.launcher
-        func restore(_ action: LauncherKey) {
-            do {
-                if let choice = try action.saved(in: launcher.store) {
-                    try register(choice, for: action)
-                }
-            } catch { launcher.hotkeys[action] = .failed(error.localizedDescription) }
-        }
-        // Preserve the existing priority when an update adds a new default.
-        restore(.clipboard)
-        launcher.windows.retry()
-        restore(.capture)
-        launcher.appShortcuts.retry()
-        for action in LauncherKey.allCases where ![.search, .clipboard, .capture].contains(action) {
-            restore(action)
-        }
-    }
-
     private func register(_ choice: Shortcut?, for action: LauncherKey = .search) throws {
         let launcher = panel.launcher
         let id = action.rawValue
@@ -386,12 +362,9 @@ final class Lumen: NSObject, NSApplicationDelegate {
             UnregisterEventHotKey(newKey)
             throw error
         }
-        let previous = keys.updateValue(newKey, forKey: id)
-        if let previous { UnregisterEventHotKey(previous) }
+        if let previous = keys.updateValue(newKey, forKey: id) { UnregisterEventHotKey(previous) }
         launcher.hotkeys[action] = .registered(choice)
         if action == .search || action == .recording { updateStatusItem() }
-        // Also covers a broken primary binding repaired later from the menu.
-        if action == .search, previous == nil { registerRemainingShortcuts() }
     }
 
     @objc private func choose(_ item: NSMenuItem) {

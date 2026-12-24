@@ -42,6 +42,7 @@ struct CodexReply: Decodable {
     }
 
     let id: Int
+    private let method: String?
     private let result: Result?
     var windows: [CodexWindow] {
         guard let limits = result?.rateLimitsByLimitId?.codex ?? result?.rateLimits,
@@ -72,13 +73,16 @@ struct CodexReply: Decodable {
     }
 
     static func readLimits(using process: Process) async throws -> [CodexWindow] {
-        let session = try ProcessSession(process, limit: 1024 * 1024) { data in
-            try? JSONDecoder().decode(Self.self, from: data)
+        let session = try ProcessSession<Self>(process, limit: 1024 * 1024) { data in
+            // Server requests can reuse our numeric IDs but always have a method.
+            guard let reply = try? JSONDecoder().decode(Self.self, from: data),
+                  reply.method == nil, reply.id == 1 || reply.id == 2 else { return nil }
+            return reply
         }
         defer { session.stop() }
         let deadline = ContinuousClock.now + .seconds(12)
         func send(_ message: String) async throws -> Self {
-            try await session.request(Data((message + "\n").utf8), timeout: ContinuousClock.now.duration(to: deadline))
+            try await session.request(Data((message + "\n").utf8), deadline: deadline)
         }
         let ready = try await send(#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"lumen","title":"Lumen","version":"1"}}}"#)
         guard ready.id == 1, ready.result != nil else { throw LumenError("暂时无法读取用量") }

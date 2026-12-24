@@ -1,4 +1,5 @@
 import AppKit
+import os
 
 private func helper(_ script: String) -> Process {
     let process = Process()
@@ -15,7 +16,64 @@ private func waitForProcess(_ process: Process, running: Bool) async throws {
     expectEqual(process.isRunning, running)
 }
 
+private func testCancelDuringRead() async throws {
+    let pipe = Pipe()
+    let fd = pipe.fileHandleForReading.fileDescriptor
+    let state = OSAllocatedUnfairLock(initialState: (reader: ProcessPipe?.none, lines: [Data]()))
+    let reader = ProcessPipe(pipe.fileHandleForReading, .lines(16)) { result in
+        guard case .success(let line?) = result else { preconditionFailure("Unexpected pipe event") }
+        state.withLock {
+            $0.lines.append(line)
+            $0.reader?.cancel()
+        }
+    }
+    state.withLock { $0.reader = reader }
+    defer { state.withLock { $0.reader = nil } }
+    try pipe.fileHandleForWriting.write(contentsOf: Data("first\nsecond\nthird\n".utf8))
+    // The source closes the descriptor after its last read callback returns.
+    let end = ContinuousClock.now + .seconds(2)
+    while fcntl(fd, F_GETFL) != -1 && ContinuousClock.now < end {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    precondition(fcntl(fd, F_GETFL) == -1)
+    expectEqual(state.withLock { $0.lines }, [Data("first\n".utf8)])
+}
+
+private func testSessionAdmission() async throws {
+    let ready = OSAllocatedUnfairLock(initialState: false)
+    let release = DispatchSemaphore(value: 0)
+    let process = helper("read -r x; echo ready; echo \"$x\"; read -r y; echo \"$y\"")
+    let channel = try ProcessSession(process, limit: 64) { data -> Data? in
+        guard data == Data("ready\n".utf8) else { return data }
+        ready.withLock { $0 = true }
+        _ = release.wait(timeout: .now() + 3)
+        return nil
+    }
+    defer { release.signal(); channel.stop() }
+    let first = Task { try await channel.request(Data("first\n".utf8), timeout: .seconds(4)) }
+    let end = ContinuousClock.now + .seconds(2)
+    while !ready.withLock({ $0 }) && ContinuousClock.now < end {
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    precondition(ready.withLock { $0 })
+    do {
+        _ = try await channel.request(Data("busy\n".utf8), timeout: .seconds(1))
+        preconditionFailure("Concurrent request accepted")
+    } catch let error as URLError { expectEqual(error.code, .resourceUnavailable) }
+    release.signal()
+    expectEqual(try await first.value, Data("first\n".utf8))
+    for timeout in [Duration.zero, .milliseconds(-1)] {
+        do {
+            _ = try await channel.request(Data("expired\n".utf8), timeout: timeout)
+            preconditionFailure("Expired request accepted")
+        } catch let error as URLError { expectEqual(error.code, .timedOut) }
+    }
+    expectEqual(try await channel.request(Data("next\n".utf8), timeout: .seconds(2)), Data("next\n".utf8))
+}
+
 @MainActor func testProcessPipes() async throws {
+    try await testSessionAdmission()
+    try await testCancelDuringRead()
     let result = try await helper("printf ok; /usr/bin/head -c 9000 /dev/zero >&2; exit 7")
         .capturedOutput(timeout: .seconds(2), limit: 2)
     expectEqual(result.status, 7)

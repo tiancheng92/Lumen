@@ -18,8 +18,9 @@ enum CaptureDocumentText {
         let url = root.appendingPathComponent(packaged ? "Contents/Helpers/LumenOCR" : "LumenOCR")
         if packaged {
             let library = root.appendingPathComponent("Contents/Frameworks/libonnxruntime.dylib")
-            guard Process.signedByLumen(url, identifier: "local.lumen.launcher.ocr"),
-                  Process.signedByLumen(library, identifier: "local.lumen.launcher.onnxruntime") else {
+            guard let signature = LumenSignature(),
+                  signature.verifies(url, identifier: "local.lumen.launcher.ocr"),
+                  signature.verifies(library, identifier: "local.lumen.launcher.onnxruntime") else {
                 LumenLog.ocr.error("OCR component signature mismatch")
                 throw LumenError("无法验证本机文字识别组件签名")
             }
@@ -51,9 +52,7 @@ enum CaptureDocumentText {
                 var width = UInt32(row.width).littleEndian
                 var frame = withUnsafeBytes(of: &width) { Data($0) }
                 frame.append(bytes.assumingMemoryBound(to: UInt8.self), count: row.bytesPerRow * row.height)
-                let remaining = ContinuousClock.now.duration(to: deadline)
-                guard remaining > .zero else { throw URLError(.timedOut) }
-                let reading = try await session.request(frame, timeout: min(timeout, remaining))
+                let reading = try await session.request(frame, deadline: min(.now + timeout, deadline))
                 // Keep Vision's language-corrected line when Paddle is uncertain.
                 guard reading.score >= 0.7, lines[i].confidence < 0.95 || reading.score >= 0.95 else { continue }
                 let value = reading.text.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -166,6 +166,24 @@ final class Launcher {
 
     func show() { panel?.showLauncher() }
 
+    func restoreShortcuts(_ register: (Shortcut, LauncherKey) throws -> Void) throws {
+        func restore(_ action: LauncherKey) {
+            do {
+                if let choice = try action.saved(in: store) { try register(choice, action) }
+            } catch { hotkeys[action] = .failed(error.localizedDescription) }
+        }
+        // Keep binding priority, but delay the search error alert until every group has tried.
+        restore(.search)
+        restore(.clipboard)
+        windows.retry()
+        restore(.capture)
+        appShortcuts.retry()
+        for action in LauncherKey.allCases where ![.search, .clipboard, .capture].contains(action) {
+            restore(action)
+        }
+        if let message = hotkeys[.search]?.error { throw LumenError(message) }
+    }
+
     func binding(for action: LauncherKey) -> Shortcut? {
         guard case .registered(let shortcut) = hotkeys[action] else { return nil }
         return shortcut

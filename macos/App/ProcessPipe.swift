@@ -36,7 +36,7 @@ final class ProcessPipe: @unchecked Sendable {
             switch mode {
             case .lines(let limit):
                 var start = bytes.startIndex
-                while start < bytes.endIndex {
+                while start < bytes.endIndex && !source.isCancelled {
                     let newline = bytes[start...].firstIndex(of: 10)
                     let end = newline.map { $0 + 1 } ?? bytes.endIndex
                     guard end - start <= limit - pending.count else {
@@ -73,6 +73,7 @@ final class ProcessPipe: @unchecked Sendable {
 // reply for the next request, particularly when the payload is a password.
 final class ProcessSession<Reply: Sendable>: @unchecked Sendable {
     private struct Pending {
+        var busy = false
         var waiting: CheckedContinuation<Reply, Error>?
         var failure: Error?
         var generation = 0
@@ -123,23 +124,37 @@ final class ProcessSession<Reply: Sendable>: @unchecked Sendable {
     }
 
     func request(_ bytes: Data, timeout: Duration) async throws -> Reply {
-        let data = bytes.withUnsafeBytes { DispatchData(bytes: $0) }
+        try await request(bytes, deadline: .now + timeout)
+    }
+
+    func request(_ bytes: Data, deadline: ContinuousClock.Instant) async throws -> Reply {
+        try Task.checkCancellation()
+        guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
+        // Only the caller that owns the request may cancel or stop this session.
+        try state.withLock { pending in
+            guard !pending.busy else { throw URLError(.resourceUnavailable) }
+            pending.busy = true
+        }
         var timer: Task<Void, Error>?
-        defer { timer?.cancel() }
+        defer {
+            timer?.cancel()
+            state.withLock { $0.busy = false }
+        }
+        let data = bytes.withUnsafeBytes { DispatchData(bytes: $0) }
+        guard ContinuousClock.now < deadline else { throw URLError(.timedOut) }
         do {
             let value = try await withTaskCancellationHandler {
                 try Task.checkCancellation()
                 return try await withCheckedThrowingContinuation { (waiting: CheckedContinuation<Reply, Error>) in
                     let generation = state.withLock { pending -> Int? in
                         if let failure = pending.failure { waiting.resume(throwing: failure); return nil }
-                        guard pending.waiting == nil else { waiting.resume(throwing: URLError(.resourceUnavailable)); return nil }
                         pending.generation &+= 1
                         pending.waiting = waiting
                         return pending.generation
                     }
                     guard let generation else { return }
                     timer = Task { [state] in
-                        try await Task.sleep(for: timeout)
+                        try await Task.sleep(until: deadline, tolerance: .zero)
                         Self.fail(state, URLError(.timedOut), generation: generation)
                     }
                     writer.write(offset: 0, data: data, queue: .global()) { [state] _, _, error in

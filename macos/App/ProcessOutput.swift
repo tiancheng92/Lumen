@@ -1,23 +1,49 @@
 import Foundation
 import Security
 
-extension Process {
-    static func signedByLumen(_ url: URL, identifier: String) -> Bool {
-        func signer(_ url: URL, _ identifier: String) -> SecCertificate? {
-            var code: SecStaticCode?
-            var info: CFDictionary?
-            guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
-                  SecStaticCodeCheckValidity(code, [], nil) == errSecSuccess,
-                  SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
-                  let fields = info as? [String: Any], fields[kSecCodeInfoIdentifier as String] as? String == identifier,
-                  let chain = fields[kSecCodeInfoCertificates as String] as? [SecCertificate] else { return nil }
-            return chain.first
-        }
-        guard let owner = signer(Bundle.main.bundleURL, "local.lumen.launcher"),
-              let component = signer(url, identifier) else { return false }
-        return CFEqual(owner, component)
+// One full bundle check per operation. Components are still verified before each launch.
+struct LumenSignature {
+    private let app: SecStaticCode
+    private let certificate: SecCertificate
+
+    init?() {
+        guard let owner = Self.validate(Bundle.main.bundleURL, "local.lumen.launcher") else { return nil }
+        (app, certificate) = owner
     }
 
+    private static func validate(_ url: URL, _ identifier: String) -> (SecStaticCode, SecCertificate)? {
+        var code: SecStaticCode?
+        var info: CFDictionary?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
+              SecStaticCodeCheckValidity(code, [], nil) == errSecSuccess,
+              SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let fields = info as? [String: Any], fields[kSecCodeInfoIdentifier as String] as? String == identifier,
+              let chain = fields[kSecCodeInfoCertificates as String] as? [SecCertificate],
+              let leaf = chain.first else { return nil }
+        return (code, leaf)
+    }
+
+    func verifies(_ url: URL, identifier: String) -> Bool {
+        guard let (_, leaf) = Self.validate(url, identifier) else { return false }
+        return CFEqual(certificate, leaf)
+    }
+
+    func verifiesScript(_ url: URL) -> Bool {
+        // A second media command can run after waiting for the first process to exit.
+        let fd = open(url.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY | O_NONBLOCK)
+        guard fd >= 0 else { return false }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size > 0,
+              info.st_size <= 1024 * 1024, let data = try? file.read(upToCount: Int(info.st_size)),
+              data.count == info.st_size else { return false }
+        let path = "Resources/" + url.lastPathComponent
+        return SecCodeValidateFileResource(app, path as CFString, data as CFData, []) == errSecSuccess
+    }
+}
+
+extension Process {
     func stopIfRunning() {
         guard isRunning else { return }
         terminate()

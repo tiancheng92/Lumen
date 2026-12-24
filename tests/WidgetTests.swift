@@ -146,10 +146,15 @@ func testCodexPipe() async throws {
     let cli = Process()
     cli.executableURL = URL(fileURLWithPath: "/bin/sh")
     cli.arguments = ["-c", #"""
-    read -r init && echo '{"id":1,"result":{}}'
+    read -r init || exit 1
+    echo '{"id":1,"method":"example/request","params":{}}'
+    echo '{"id":1,"result":{}}'
+    echo '{"id":71,"method":"example/request","params":{}}'
     read -r ready && read -r request || exit 1
     case "$request" in *account/rateLimits/read*) ;; *) exit 1 ;; esac
     echo '{"method":"notification"}'
+    echo '{"id":2,"method":"example/request","params":{}}'
+    echo '{"id":99,"result":{}}'
     printf '%s' '{"id":2,"result":{"rateLimits":'
     echo '{"primary":{"usedPercent":23}}}}'
     read -r eof

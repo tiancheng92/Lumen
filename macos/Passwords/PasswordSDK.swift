@@ -13,7 +13,7 @@ actor PasswordSDK {
     private static func helper() throws -> Process {
         let app = Bundle.main.bundleURL
         let url = app.appending(path: "Contents/Helpers/Lumen1Password")
-        guard Process.signedByLumen(url, identifier: "local.lumen.launcher.1password") else {
+        guard let signature = LumenSignature(), signature.verifies(url, identifier: "local.lumen.launcher.1password") else {
             throw LumenError("无法验证 Lumen 的 1Password 组件签名。")
         }
         let libraries = ["/Applications", NSHomeDirectory() + "/Applications"].map {

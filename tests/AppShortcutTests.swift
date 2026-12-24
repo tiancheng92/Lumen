@@ -1,6 +1,35 @@
 import Carbon.HIToolbox
 import AppKit
 
+@MainActor private func testShortcutRestore(_ store: Store) throws {
+    try store.set("file_roots", "")
+    for command in WindowCommand.allCases { try store.set(command.setting, "") }
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let launcher = try Launcher(store: store, board: board, sessionActive: false)
+    let original = try store.get(LauncherKey.search.setting)
+    for raw in [original, "invalid"] {
+        try store.set(LauncherKey.search.setting, raw)
+        launcher.hotkeys.removeAll()
+        var attempts: [LauncherKey] = []
+        do {
+            try launcher.restoreShortcuts { key, action in
+                attempts.append(action)
+                if action == .search { throw LumenError("conflict") }
+                launcher.hotkeys[action] = .registered(key)
+            }
+            preconditionFailure("Missing search shortcut error")
+        } catch let error as LumenError {
+            expectEqual(launcher.hotkeys[.search]?.error, error.message)
+        }
+        expectEqual(attempts, LauncherKey.allCases.filter { raw == original || $0 != .search })
+        for action in LauncherKey.allCases where action != .search {
+            expectEqual(launcher.binding(for: action), action.fallback)
+        }
+        expectEqual(try store.get(LauncherKey.search.setting), raw)
+    }
+}
+
 @MainActor func testAppShortcuts(directory: URL) throws {
     let store = try Store(directory: directory)
     let manager = try AppShortcuts(store: store)
@@ -41,5 +70,6 @@ import AppKit
     let updated = try store.appShortcuts()
     precondition(updated == [second: control])
     try restored.bind(second, to: nil)
+    try testShortcutRestore(store)
     print("App shortcuts, modifier taps, conflicts and SQLite persistence OK")
 }

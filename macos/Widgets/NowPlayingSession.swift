@@ -37,11 +37,12 @@ struct NowPlayingSession: Sendable {
         ] as CFDictionary)
     }
 
-    private static func adapter(_ arguments: [String]) throws -> Process {
+    private static func adapter(_ arguments: [String], signedBy signature: LumenSignature?) throws -> Process {
         guard let cli = Bundle.main.url(forResource: "mediaremote-adapter", withExtension: "pl"),
               let frameworks = Bundle.main.privateFrameworksURL else { throw CocoaError(.fileNoSuchFile) }
         let framework = frameworks.appendingPathComponent("MediaRemoteAdapter.framework")
-        guard Process.signedByLumen(framework, identifier: "com.vandenbe.MediaRemoteAdapter") else {
+        guard let signature, signature.verifies(framework, identifier: "com.vandenbe.MediaRemoteAdapter"),
+              signature.verifiesScript(cli) else {
             LumenLog.media.error("Adapter signature mismatch")
             throw CocoaError(.fileReadNoPermission)
         }
@@ -54,7 +55,7 @@ struct NowPlayingSession: Sendable {
 
     static func observe(_ update: @MainActor @Sendable (Self?) -> Void) async {
         do {
-            let process = try adapter(["stream", "--no-diff", "--debounce=80"])
+            let process = try adapter(["stream", "--no-diff", "--debounce=80"], signedBy: LumenSignature())
             let center = NotificationCenter.default
             let token = center.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
                 process.stopIfRunning()
@@ -93,9 +94,9 @@ struct NowPlayingSession: Sendable {
         }
     }
 
-    private static func command(_ arguments: [String]) async -> Data? {
+    private static func command(_ arguments: [String], signedBy signature: LumenSignature?) async -> Data? {
         do {
-            let process = try adapter(arguments)
+            let process = try adapter(arguments, signedBy: signature)
             let result = try await process.capturedOutput(timeout: .seconds(3), limit: 1024 * 1024)
             guard result.status == 0 else {
                 LumenLog.media.error("Adapter exited with status \(result.status)")
@@ -109,14 +110,20 @@ struct NowPlayingSession: Sendable {
     }
 
     static func current() async -> Self? {
-        guard let data = await command(["get", "--no-artwork"]) else { return nil }
+        await current(signedBy: LumenSignature())
+    }
+
+    private static func current(signedBy signature: LumenSignature?) async -> Self? {
+        guard let data = await command(["get", "--no-artwork"], signedBy: signature) else { return nil }
         return decode(data)
     }
 
     func toggle() async -> Bool {
         // Commands address the system session. Don't affect a newly selected player.
-        guard let active = await Self.current(), active.appID == appID, active.title == title else { return false }
+        let signature = LumenSignature()
+        guard let active = await Self.current(signedBy: signature),
+              active.appID == appID, active.title == title else { return false }
         guard active.playing == playing else { return true }
-        return await Self.command(["send", "2"]) != nil
+        return await Self.command(["send", "2"], signedBy: signature) != nil
     }
 }
