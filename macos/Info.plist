@@ -9,8 +9,8 @@
     <key>CFBundleExecutable</key><string>Lumen</string>
     <key>CFBundleIconFile</key><string>Lumen.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.38.2</string>
-    <key>CFBundleVersion</key><string>135</string>
+    <key>CFBundleShortVersionString</key><string>0.38.3</string>
+    <key>CFBundleVersion</key><string>136</string>
     <key>NSMicrophoneUsageDescription</key><string>录屏时，仅在你开启「麦克风」后录制默认输入设备的声音，并保存到本机视频。</string>
     <key>LSMinimumSystemVersion</key><string>14.0</string>
     <key>LSUIElement</key><true/>

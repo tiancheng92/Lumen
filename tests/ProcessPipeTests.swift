@@ -20,13 +20,15 @@ private func testCancelDuringRead() async throws {
     let pipe = Pipe()
     let fd = pipe.fileHandleForReading.fileDescriptor
     let state = OSAllocatedUnfairLock(initialState: (reader: ProcessPipe?.none, lines: [Data]()))
-    let reader = ProcessPipe(pipe.fileHandleForReading, .lines(16)) { result in
+    let flags = fcntl(fd, F_GETFL)
+    let reader = try ProcessPipe(pipe.fileHandleForReading, .lines(16)) { result in
         guard case .success(let line?) = result else { preconditionFailure("Unexpected pipe event") }
         state.withLock {
             $0.lines.append(line)
             $0.reader?.cancel()
         }
     }
+    expectEqual(fcntl(fd, F_GETFL), flags | O_NONBLOCK)
     state.withLock { $0.reader = reader }
     defer { state.withLock { $0.reader = nil } }
     try pipe.fileHandleForWriting.write(contentsOf: Data("first\nsecond\nthird\n".utf8))
@@ -72,6 +74,11 @@ private func testSessionAdmission() async throws {
 }
 
 @MainActor func testProcessPipes() async throws {
+    let invalid = FileHandle(fileDescriptor: Int32.max, closeOnDealloc: false)
+    do {
+        _ = try ProcessPipe(invalid, .diagnostic) { _ in preconditionFailure("Invalid descriptor started reading") }
+        preconditionFailure("Invalid pipe descriptor accepted")
+    } catch let error as POSIXError { expectEqual(error.code, .EBADF) }
     try await testSessionAdmission()
     try await testCancelDuringRead()
     let result = try await helper("printf ok; /usr/bin/head -c 9000 /dev/zero >&2; exit 7")

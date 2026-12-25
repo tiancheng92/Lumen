@@ -18,11 +18,13 @@ cp "$CARGO_TARGET_DIR/release/LumenOCR" "$build/LumenOCR"
 bash scripts/paddleocr.sh "$build"
 swiftflags=(-swift-version 6 -target "$(uname -m)-apple-macosx$MACOSX_DEPLOYMENT_TARGET" -import-objc-header macos/Lumen.h
     -L "$CARGO_TARGET_DIR/release" -llumen -framework CoreServices)
+roots=(macos)
+if [[ $testing == 1 ]]; then roots+=(tests); fi
 sources=()
 while IFS= read -r -d '' source; do
-    if [[ $testing == 1 && ${source##*/} == Lumen.swift ]]; then continue; fi
+    if [[ $testing == 1 && $source == macos/App/Lumen.swift ]]; then continue; fi
     sources+=("$source")
-done < <(find macos -type f -name '*.swift' -print0)
+done < <(find "${roots[@]}" -type f -name '*.swift' -print0 | LC_ALL=C sort -z)
 if [[ $testing == 1 ]]; then
     debug=0
     failed=()
@@ -31,15 +33,15 @@ if [[ $testing == 1 ]]; then
         cargo test --manifest-path core/Cargo.toml --locked || failed+=(Rust)
         (cd onepassword && go test -mod=readonly ./...) || failed+=(Go)
     fi
-    sources+=(tests/*.swift)
     if [[ $debug == 1 ]]; then
         objects="$build/debug"
         mkdir -p "$objects"
+        (cd "$objects" && mkdir -p "${sources[@]%/*}")
         map="$objects/outputs.json"
         {
             printf '{"":{"swift-dependencies":"%s/main.swiftdeps"}' "$objects"
             for file in "${sources[@]}"; do
-                path="$objects/${file##*/}"
+                path="$objects/$file"
                 printf ',"%s":{"object":"%s.o","swift-dependencies":"%s.swiftdeps","dependencies":"%s.d"}' "$file" "$path" "$path" "$path"
             done
             echo '}'

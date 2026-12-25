@@ -18,7 +18,7 @@ enum CaptureDocumentText {
         let url = root.appendingPathComponent(packaged ? "Contents/Helpers/LumenOCR" : "LumenOCR")
         if packaged {
             let library = root.appendingPathComponent("Contents/Frameworks/libonnxruntime.dylib")
-            guard let signature = LumenSignature(),
+            guard let signature = LumenSignature(validateResources: true),
                   signature.verifies(url, identifier: "local.lumen.launcher.ocr"),
                   signature.verifies(library, identifier: "local.lumen.launcher.onnxruntime") else {
                 LumenLog.ocr.error("OCR component signature mismatch")

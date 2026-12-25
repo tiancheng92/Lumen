@@ -8,8 +8,12 @@ final class ProcessPipe: @unchecked Sendable {
     private let source: DispatchSourceRead
     private var pending = Data() // Only touched on this pipe's serial queue.
 
-    init(_ handle: FileHandle, _ mode: Mode, receive: @escaping @Sendable (Result<Data?, Error>) -> Void) {
+    init(_ handle: FileHandle, _ mode: Mode, receive: @escaping @Sendable (Result<Data?, Error>) -> Void) throws {
         let fd = handle.fileDescriptor
+        let flags = fcntl(fd, F_GETFL)
+        guard flags != -1, fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: DispatchQueue(label: "local.lumen.pipe"))
         source.setCancelHandler { try? handle.close() }
         source.setEventHandler { [weak self] in
@@ -93,11 +97,7 @@ final class ProcessSession<Reply: Sendable>: @unchecked Sendable {
         process.standardInput = input
         process.standardOutput = output
         if process.standardError == nil { process.standardError = FileHandle.nullDevice }
-        try process.run()
-        writer = DispatchIO(type: .stream, fileDescriptor: handle.fileDescriptor, queue: .global()) { _ in
-            try? handle.close()
-        }
-        reader = ProcessPipe(output.fileHandleForReading, .lines(limit)) { [state] result in
+        reader = try ProcessPipe(output.fileHandleForReading, .lines(limit)) { [state] result in
             do {
                 guard let line = try result.get() else { throw URLError(.networkConnectionLost) }
                 guard let reply = try decode(line) else { return }
@@ -110,6 +110,10 @@ final class ProcessSession<Reply: Sendable>: @unchecked Sendable {
             } catch {
                 Self.fail(state, error)
             }
+        }
+        try process.run()
+        writer = DispatchIO(type: .stream, fileDescriptor: handle.fileDescriptor, queue: .global()) { _ in
+            try? handle.close()
         }
     }
 

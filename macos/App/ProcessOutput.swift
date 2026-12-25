@@ -1,21 +1,22 @@
 import Foundation
 import Security
 
-// One full bundle check per operation. Components are still verified before each launch.
+// OCR loads bundled models. Media checks its script separately and 1Password only loads code.
 struct LumenSignature {
     private let app: SecStaticCode
     private let certificate: SecCertificate
 
-    init?() {
-        guard let owner = Self.validate(Bundle.main.bundleURL, "local.lumen.launcher") else { return nil }
+    init?(validateResources: Bool) {
+        let flags: SecCSFlags = validateResources ? [] : SecCSFlags(rawValue: kSecCSDoNotValidateResources)
+        guard let owner = Self.validate(Bundle.main.bundleURL, "local.lumen.launcher", flags: flags) else { return nil }
         (app, certificate) = owner
     }
 
-    private static func validate(_ url: URL, _ identifier: String) -> (SecStaticCode, SecCertificate)? {
+    private static func validate(_ url: URL, _ identifier: String, flags: SecCSFlags = []) -> (SecStaticCode, SecCertificate)? {
         var code: SecStaticCode?
         var info: CFDictionary?
         guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess, let code,
-              SecStaticCodeCheckValidity(code, [], nil) == errSecSuccess,
+              SecStaticCodeCheckValidity(code, flags, nil) == errSecSuccess,
               SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
               let fields = info as? [String: Any], fields[kSecCodeInfoIdentifier as String] as? String == identifier,
               let chain = fields[kSecCodeInfoCertificates as String] as? [SecCertificate],
@@ -64,13 +65,13 @@ extension Process {
         let (events, feed) = AsyncThrowingStream<Event, Error>.makeStream()
         terminationHandler = { feed.yield(.exit($0.terminationStatus)) }
         try Task.checkCancellation()
-        try run()
-        let out = ProcessPipe(stdout.fileHandleForReading, .collect(limit)) { result in
+        let out = try ProcessPipe(stdout.fileHandleForReading, .collect(limit)) { result in
             do { feed.yield(.output(try result.get() ?? Data())) } catch { feed.finish(throwing: error) }
         }
-        let err = ProcessPipe(stderr.fileHandleForReading, .diagnostic) { result in
+        let err = try ProcessPipe(stderr.fileHandleForReading, .diagnostic) { result in
             do { feed.yield(.diagnostic(try result.get() ?? Data())) } catch { feed.finish(throwing: error) }
         }
+        try run()
         let timer = Task {
             try await Task.sleep(for: timeout)
             feed.finish(throwing: URLError(.timedOut))

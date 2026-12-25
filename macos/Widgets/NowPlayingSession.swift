@@ -55,7 +55,8 @@ struct NowPlayingSession: Sendable {
 
     static func observe(_ update: @MainActor @Sendable (Self?) -> Void) async {
         do {
-            let process = try adapter(["stream", "--no-diff", "--debounce=80"], signedBy: LumenSignature())
+            let process = try adapter(["stream", "--no-diff", "--debounce=80"],
+                                      signedBy: LumenSignature(validateResources: false))
             let center = NotificationCenter.default
             let token = center.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
                 process.stopIfRunning()
@@ -73,16 +74,16 @@ struct NowPlayingSession: Sendable {
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
         try Task.checkCancellation()
-        try process.run()
         // Full snapshots supersede one another while the UI is busy.
         let (lines, feed) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        let reader = ProcessPipe(pipe.fileHandleForReading, .lines(20 * 1024 * 1024)) { result in
+        let reader = try ProcessPipe(pipe.fileHandleForReading, .lines(20 * 1024 * 1024)) { result in
             switch result {
             case .success(let line?): feed.yield(line)
             case .success(nil): feed.finish()
             case .failure(let error): feed.finish(throwing: error)
             }
         }
+        try process.run()
         defer {
             reader.cancel()
             feed.finish()
@@ -110,7 +111,7 @@ struct NowPlayingSession: Sendable {
     }
 
     static func current() async -> Self? {
-        await current(signedBy: LumenSignature())
+        await current(signedBy: LumenSignature(validateResources: false))
     }
 
     private static func current(signedBy signature: LumenSignature?) async -> Self? {
@@ -120,7 +121,7 @@ struct NowPlayingSession: Sendable {
 
     func toggle() async -> Bool {
         // Commands address the system session. Don't affect a newly selected player.
-        let signature = LumenSignature()
+        let signature = LumenSignature(validateResources: false)
         guard let active = await Self.current(signedBy: signature),
               active.appID == appID, active.title == title else { return false }
         guard active.playing == playing else { return true }
