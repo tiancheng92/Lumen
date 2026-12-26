@@ -18,7 +18,8 @@ final class CaptureMovie: NSObject, SCStreamOutput, @unchecked Sendable {
     private var redraw: DispatchWorkItem?
     private let size: CGSize
     private let stripHeight: CGFloat
-    private lazy var graphite = CIImage(color: CIColor(red: 0.08, green: 0.085, blue: 0.10))
+    private lazy var graphite = CIImage(color: CIColor(red: 0.048, green: 0.058, blue: 0.093))
+    private lazy var stripDivider = CIImage(color: CIColor(red: 1, green: 1, blue: 1, alpha: 0.14))
     // Both 420v buffers are already Rec. 709. A second transfer conversion lifts midtones.
     private lazy var context = CIContext(options: [.cacheIntermediates: false, .workingColorSpace: NSNull()])
     private var pool: CVPixelBufferPool?
@@ -179,7 +180,9 @@ final class CaptureMovie: NSObject, SCStreamOutput, @unchecked Sendable {
             }
             strip = layer.composited(over: strip)
         }
-        strip = strip.cropped(to: CGRect(x: 0, y: 0, width: size.width, height: stripHeight))
+        strip = stripDivider.cropped(to: CGRect(x: 0, y: stripHeight - 1, width: size.width, height: 1))
+            .composited(over: strip)
+            .cropped(to: CGRect(x: 0, y: 0, width: size.width, height: stripHeight))
         let screen = CIImage(cvPixelBuffer: source).transformed(by: CGAffineTransform(translationX: 0, y: stripHeight))
         context.render(screen.composited(over: strip), to: result,
                        bounds: CGRect(origin: .zero, size: size), colorSpace: CGColorSpace(name: CGColorSpace.itur_709))

@@ -301,24 +301,20 @@ private struct Mark: Equatable {
 
     func drawSelection(_ context: CGContext) {
         let controls = handles
-        let blue = LumenStyle.primaryBlue.cgColor
         if tool != .line && tool != .arrow {
             let frame = controls.isEmpty ? box.insetBy(dx: -4, dy: -4) : box
-            context.setLineWidth(1)
-            context.setStrokeColor(NSColor.white.cgColor)
+            context.saveGState()
+            context.setLineWidth(1.5)
+            context.setStrokeColor(NSColor.black.withAlphaComponent(0.45).cgColor)
             context.stroke(frame)
+            context.setLineWidth(1.1)
             context.setLineDash(phase: 0, lengths: [4, 3])
-            context.setStrokeColor(blue)
+            context.setStrokeColor(LumenStyle.blue.cgColor)
             context.stroke(frame)
-            context.setLineDash(phase: 0, lengths: [])
+            context.restoreGState()
         }
-        context.setFillColor(NSColor.white.cgColor)
-        context.setStrokeColor(blue)
-        context.setLineWidth(1.5)
         for handle in controls {
-            let circle = CGRect(origin: handle.point, size: .zero).insetBy(dx: -4, dy: -4)
-            context.fillEllipse(in: circle)
-            context.strokeEllipse(in: circle)
+            CaptureChrome.drawHandle(at: handle.point, radius: 4.2, ringColor: LumenStyle.blue)
         }
     }
 

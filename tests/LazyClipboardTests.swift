@@ -16,6 +16,13 @@ import SQLite3
     func exec(_ sql: String) {
         precondition(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
     }
+    func searchRevision() -> Int64 {
+        var statement: OpaquePointer?
+        defer { sqlite3_finalize(statement) }
+        precondition(sqlite3_prepare_v2(db, "SELECT revision FROM clipboard_search_revision", -1, &statement, nil) == SQLITE_OK)
+        precondition(sqlite3_step(statement) == SQLITE_ROW)
+        return sqlite3_column_int64(statement, 0)
+    }
 
     let store = try open()
     board.setData(png, forType: .png)
@@ -27,14 +34,24 @@ import SQLite3
     exec("DROP TABLE clipboard_index; DROP TABLE clipboard_search; DROP TABLE clipboard_summary")
     let migrated = try open()
     var header = try migrated.loadHeaders()[0]
+    let reader = try migrated.clipReader(search: true)
+    let before = searchRevision()
+    expectEqual(try await reader.matches("识别文字", within: nil), [])
     header.extraction = nil
     image.extractedText = "已保存的识别文字"
     try migrated.updateExtraction(image, header: header)
+    expectEqual(try await reader.matches("识别文字", within: nil), [image.id])
+    let after = searchRevision()
+    precondition(after > before)
     header.pinned = true
     try migrated.updatePin(header)
+    try store.set("scope", "2")
+    expectEqual(searchRevision(), after)
     exec("DELETE FROM clipboard_search")
+    precondition(searchRevision() > after)
     let rebuilt = try ClipboardHistory(store: open(), board: board)
     rebuilt.load()
+    await rebuilt.finishWrites()
     precondition(rebuilt.selected?.pinned == true && rebuilt.selected?.searchDetails == image.extractedText)
     let thumbnail = await rebuilt.thumbnail(for: image.id, maxPixelSize: 96)
     precondition(thumbnail?.width == 96)
@@ -49,6 +66,7 @@ import SQLite3
     exec("UPDATE clipboard SET payload=zeroblob(length(payload))")
     let history = try ClipboardHistory(store: open(), board: board, browsing: false)
     history.load()
+    await history.finishWrites()
     precondition(history.clips.count == 1 && history.results.isEmpty)
     history.openPanel()
     history.query = "missing"
@@ -73,11 +91,11 @@ import SQLite3
     }
 
     // A type-scoped search must not decrypt unrelated records.
-    try history.record(image)
+    try await history.recordAndWait(image)
     board.clearContents()
     precondition(board.setString("person@example.org", forType: .string))
     let email = Clip.read(from: board, source: "Lazy test", bundleID: nil)!
-    try history.record(email)
+    try await history.recordAndWait(email)
     exec("UPDATE clipboard_search SET payload=zeroblob(length(payload)) WHERE id='\(image.id.uuidString)'")
     history.openPanel()
     history.query = "lazy"

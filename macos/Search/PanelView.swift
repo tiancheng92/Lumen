@@ -72,7 +72,15 @@ private struct SearchField: NSViewRepresentable {
         case .apps: "搜索应用名称、别名、拼音或首字母"
         case .files: "输入文件名、扩展名或路径"
         }
-        let placeholder = draft.map { $0.hit == .google ? "输入搜索词" : "输入要翻译的文本" } ?? prompt
+        let placeholder = draft.map {
+            switch $0.hit {
+            case .google: "输入搜索词"
+            case .ipLookup: "输入 IP 地址，留空查询本机出口 IP"
+            case .tlsInspect: "输入域名或地址，如 github.com 或 host:8443"
+            case .whoisLookup: "输入域名或公网 IP，如 apple.com 或 1.1.1.1"
+            default: "输入要翻译的文本"
+            }
+        } ?? prompt
         guard colorChanged || field.placeholderAttributedString?.string != placeholder else { return }
         field.setAccessibilityLabel(placeholder)
         field.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
@@ -81,13 +89,19 @@ private struct SearchField: NSViewRepresentable {
     }
 }
 
-private extension Hit {
+extension Hit {
     var commandColor: Color {
         switch self {
-        case .recording, .uninstall: Color(red: 0.75, green: 0.24, blue: 0.31)
+        case .recording, .uninstall, .cloudMusic, .quitLumen: Color(red: 0.75, green: 0.24, blue: 0.31)
         case .translate, .imageTranslation, .google: Color(red: 0.04, green: 0.45, blue: 0.46)
+        case .ipLookup: Color(red: 0.06, green: 0.48, blue: 0.68)
+        case .tlsInspect: Color(red: 0.08, green: 0.56, blue: 0.42)
+        case .whoisLookup: Color(red: 0.16, green: 0.44, blue: 0.78)
+        case .screenAnnotate: Color(red: 0.88, green: 0.34, blue: 0.24)
+        case .redactClipboard: Color(red: 0.72, green: 0.34, blue: 0.22)
+        case .subjectCutout: Color(red: 0.45, green: 0.34, blue: 0.82)
         case .ocr, .document, .processes, .brew: Color(red: 0.39, green: 0.34, blue: 0.76)
-        case .keyDisplay, .switchApps: Color(red: 0.22, green: 0.36, blue: 0.65)
+        case .keyDisplay, .switchApps, .restartLumen: Color(red: 0.22, green: 0.36, blue: 0.65)
         default: LumenStyle.primary
         }
     }
@@ -102,6 +116,8 @@ private extension Hit {
         case .ocr: return ("text.viewfinder", "框选后将截图固定在原处，可选取并复制图中文字", "框选识别文字")
         case .document: return ("doc.viewfinder", "框选屏幕中的文档，调整四角并校正透视", "框选文档")
         case .lockScreen: return ("lock.fill", "立即锁定这台 Mac，保持应用运行", "锁定屏幕")
+        case .restartLumen: return ("arrow.clockwise", "重新启动 Lumen，等待录制和写入安全完成后再启动", "重启 Lumen")
+        case .quitLumen: return ("power", "安全退出 Lumen，若正在录屏会先保存视频", "退出 Lumen")
         case .imageTranslation: return ("character.textbox", "将选区文字译为首选语言，置顶显示译图", "画框翻译")
         case .translate: return ("character.bubble", "使用大模型翻译文本", "打开翻译")
         case .uninstall: return ("trash", "先预览应用及关联文件，确认后移到废纸篓", "选择应用")
@@ -109,8 +125,54 @@ private extension Hit {
         case .processes: return ("waveform.path.ecg", "按名称、PID 或端口查找进程", "查看进程")
         case .passwords: return ("lock.shield", "查找登录或密码，打开并填充或复制字段", "搜索 1Password")
         case .google: return ("globe", "在默认浏览器中用 Google 搜索", "输入搜索词")
+        case .ipLookup: return ("network", "查询指定 IP 或本机出口 IP 地域信息，并展示本机内网 IP", "查询 IP")
+        case .tlsInspect: return ("lock.shield.fill", "直连检测域名 HTTPS / TLS 证书有效期、信任链、SAN 与指纹", "检测证书")
+        case .whoisLookup: return ("doc.text.magnifyingglass", "查询域名或公网 IP 的 WHOIS 注册商、到期时间、NS 与原始报文", "查询 WHOIS")
+        case .screenAnnotate: return ("pencil.and.outline", "在实时桌面上直接涂鸦、画箭头和激光笔标注，支持鼠标穿透", "开启桌面画笔")
+        case .redactClipboard: return ("eye.slash.fill", "本地识别并脱敏密钥、JWT、手机号、邮箱、证件号与 IP", "打开脱敏")
+        case .subjectCutout: return ("wand.and.stars", "使用 macOS Vision 本地分离图片前景主体，导出透明 PNG", "打开抠图")
+        case .cloudMusic: return ("music.note", "搜索网易云歌曲，播放个人云盘和本地音乐", "打开播放器")
+        case .bilibili: return ("tv", "浏览热门视频和个人推荐，在默认浏览器中观看", "浏览视频")
         case .switchApps: return ("square.stack.3d.up.fill", "按最近使用顺序切换正在运行的应用", "切换应用")
         default: return windowCommand.map { ($0.symbol, $0.rawValue, "调整窗口") }
+        }
+    }
+    var commandAliasHint: String? {
+        guard kind == .command else { return nil }
+        if let tool = developerTool {
+            switch tool {
+            case .timestamp: return "timestamp"
+            case .base64: return "base64"
+            case .cron: return "crontab"
+            case .json, .jwt: return nil
+            }
+        }
+        switch self {
+        case .screenshot: return "capture"
+        case .recording: return "record"
+        case .keyDisplay: return "keycast"
+        case .ocr: return "ocr"
+        case .document: return "scan"
+        case .lockScreen: return "lock"
+        case .restartLumen: return "restart"
+        case .quitLumen: return "quit"
+        case .imageTranslation: return "截图翻译"
+        case .translate: return "fy"
+        case .uninstall: return "uninstall"
+        case .brew: return "brew · services"
+        case .processes: return "ps · port"
+        case .passwords: return "1p"
+        case .google: return nil
+        case .ipLookup: return "myip"
+        case .tlsInspect: return "ssl · domain"
+        case .whoisLookup: return "domain"
+        case .screenAnnotate: return "draw · laser"
+        case .redactClipboard: return "redact"
+        case .subjectCutout: return "cutout · rmbg"
+        case .cloudMusic: return "wyy"
+        case .bilibili: return "bili · bz"
+        case .switchApps: return "switch"
+        default: return windowCommand?.rawValue
         }
     }
 }
@@ -121,7 +183,11 @@ private struct ResultRow: View {
     let selected: Bool
     let running: Bool
     let favorite: Bool
-    let commandKeys: String?
+    let aliasHint: String?
+    let shortcutKey: String?
+    let statusText: String?
+    let statusActive: Bool
+    let showKind: Bool
     let fileRevision: UInt?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered = false
@@ -129,11 +195,15 @@ private struct ResultRow: View {
     var body: some View {
         let command = hit.commandDetails
         HStack(spacing: 11) {
-            if let command {
+            if hit == .bilibili {
+                BilibiliIcon()
+            } else if hit == .cloudMusic {
+                CloudMusicIcon()
+            } else if let command {
                 Image(systemName: command.icon)
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(.white).frame(width: 24, height: 24)
-                    .background(hit.commandColor.gradient, in: RoundedRectangle(cornerRadius: 6))
+                    .background(hit.commandColor.gradient, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
             } else {
                 Image(nsImage: Applications.icon(for: hit.path, fileRevision: fileRevision))
                     .resizable().frame(width: 24, height: 24)
@@ -153,18 +223,28 @@ private struct ResultRow: View {
             if hit.kind == .folder || hit.kind == .file {
                 Text(verbatim: ((hit.path as NSString).deletingLastPathComponent as NSString).abbreviatingWithTildeInPath)
                     .truncationMode(.middle).frame(minWidth: 110, alignment: .leading)
+            } else if let aliasHint, !aliasHint.isEmpty {
+                Text(verbatim: aliasHint)
+                    .font(.system(size: 12))
+                    .foregroundStyle(LumenStyle.secondary.opacity(0.85))
+                    .truncationMode(.tail)
             }
             Spacer(minLength: 0)
             if favorite {
                 Image(systemName: "star.fill").font(.system(size: 12))
                     .foregroundStyle(.yellow).accessibilityLabel("已收藏")
             }
-            if hit == .keyDisplay, let commandKeys {
-                Text(commandKeys).font(.system(size: 12, weight: .medium))
-            } else if let commandKeys {
-                if !commandKeys.isEmpty { Text(commandKeys).lumenKey().fixedSize() }
-            } else {
-                Text(hit.kind.title).fixedSize()
+            if let statusText {
+                Text(statusText)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(statusActive ? LumenStyle.mint : LumenStyle.secondary)
+                    .fixedSize()
+            }
+            if let shortcutKey, !shortcutKey.isEmpty {
+                Text(shortcutKey).lumenKey().fixedSize()
+            }
+            if showKind {
+                Text(hit.kind.title).font(.system(size: 12)).fixedSize()
             }
         }
         .font(.system(size: 13.5)).foregroundStyle(LumenStyle.secondary)
@@ -219,7 +299,8 @@ struct PanelView: View {
     private static let mark = LumenMark.template(size: 24)
 
     var showsWidgets: Bool {
-        launcher.text.isEmpty && launcher.widgets.layout.visible && !launcher.widgets.layout.items.isEmpty
+        launcher.text.isEmpty && launcher.inlineCommand?.hit != .ipLookup
+            && launcher.widgets.layout.visible && !launcher.widgets.layout.items.isEmpty
     }
 
     var body: some View {
@@ -231,6 +312,7 @@ struct PanelView: View {
                 Group {
                     if launcher.widgetStripReady {
                         WidgetStrip(widgets: launcher.widgets)
+                            .environment(launcher.music)
                             .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: 4)))
                     } else {
                         // Keep the field responsive during activation and reserve the cards' space.
@@ -244,17 +326,24 @@ struct PanelView: View {
                 }
                 .padding([.horizontal, .top], 8)
             }
-            SearchResults(launcher: launcher)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .pageSlide(from: .leading, tab: launcher.scope.tabIndex)
-                .opacity(launcher.previewedFile == nil ? 1 : 0)
-                .allowsHitTesting(launcher.previewedFile == nil)
-                .accessibilityHidden(launcher.previewedFile != nil)
-                .overlay {
-                    if let hit = launcher.previewedFile {
-                        FilePreview(url: hit.url)
-                    }
+            if launcher.inlineCommand?.hit == .ipLookup {
+                IPLookupBody(flow: launcher.ipLookup) {
+                    launcher.editField("")
+                    launcher.focusField()
                 }
+            } else {
+                SearchResults(launcher: launcher)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .pageSlide(from: .leading, tab: launcher.scope.tabIndex)
+                    .opacity(launcher.previewedFile == nil ? 1 : 0)
+                    .allowsHitTesting(launcher.previewedFile == nil)
+                    .accessibilityHidden(launcher.previewedFile != nil)
+                    .overlay {
+                        if let hit = launcher.previewedFile {
+                            FilePreview(url: hit.url)
+                        }
+                    }
+            }
             if let hit = launcher.previewedFile {
                 FilePreviewFooter(launcher: launcher, hit: hit).lumenFooter()
             } else {
@@ -289,7 +378,7 @@ struct PanelView: View {
                 Text(draft.hit.title).font(.system(size: 19, weight: .medium)).foregroundStyle(LumenStyle.secondary)
                 Image(systemName: details.icon).font(.system(size: 14, weight: .medium))
                     .foregroundStyle(.white).frame(width: 23, height: 23)
-                    .background(draft.hit.commandColor.gradient, in: RoundedRectangle(cornerRadius: 6))
+                    .background(draft.hit.commandColor.gradient, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .accessibilityHidden(true)
             }
             SearchField(launcher: launcher, scope: selectedScope)
@@ -297,7 +386,18 @@ struct PanelView: View {
                 .frame(height: draft == nil ? 26 : 32)
                 .frame(width: draft.map {
                     let width = (String($0.input.prefix(100)) as NSString).size(withAttributes: [.font: SearchField.font]).width
-                    return min($0.hit == .google ? 510 : 570, max(170, width + 34))
+                    let limit: CGFloat = switch $0.hit {
+                    case .google: 510
+                    case .ipLookup: 490
+                    case .tlsInspect, .whoisLookup: 470
+                    default: 570
+                    }
+                    let floorWidth: CGFloat = switch $0.hit {
+                    case .ipLookup: 280
+                    case .tlsInspect, .whoisLookup: 260
+                    default: 170
+                    }
+                    return min(limit, max(floorWidth, width + 34))
                 })
                 .background(Color.primary.opacity(draft == nil ? 0 : 0.06), in: border)
                 .overlay(border.strokeBorder(LumenStyle.accent.opacity(draft == nil ? 0 : 0.6)).allowsHitTesting(false))
@@ -329,32 +429,93 @@ private struct SearchResults: View {
     }
 }
 
+extension Launcher {
+    func rowMetadata(for hit: Hit) -> (aliasHint: String?, shortcutKey: String?) {
+        switch hit.kind {
+        case .command:
+            let opt = commandOption(for: hit)
+            let globalShortcut: String?
+            if let key = hit.captureKey {
+                globalShortcut = binding(for: key)?.title
+            } else if hit == .lockScreen {
+                globalShortcut = binding(for: .lockScreen)?.title
+            } else if hit == .switchApps {
+                globalShortcut = commandShortcut(for: hit)?.title ?? (appSwitcher.active ? "⌘ Tab" : nil)
+            } else if let command = hit.windowCommand, !windows.conflicts.contains(command) {
+                globalShortcut = windows.shortcuts[command]?.title
+            } else {
+                globalShortcut = commandShortcut(for: hit)?.title
+            }
+            let inlineTrigger = primaryInlineTrigger(for: hit)
+            let keycap = globalShortcut ?? inlineTrigger
+
+            var hints: [String] = []
+            var seen = Set<String>()
+            if let keycap { seen.insert(keycap.lowercased()) }
+            if opt.aliasesCustomized {
+                let builtIn = CommandCatalog.descriptor(for: hit)?.builtInAliases ?? []
+                // Prioritize newly added custom aliases first, then kept built-in aliases.
+                let ordered = opt.addedCustomAliases(builtIn: builtIn) + opt.aliases
+                for alias in ordered {
+                    if seen.insert(alias.lowercased()).inserted { hints.append(alias) }
+                }
+                if globalShortcut != nil, let inlineTrigger, seen.insert(inlineTrigger.lowercased()).inserted {
+                    hints.append(inlineTrigger)
+                }
+            } else {
+                if globalShortcut != nil, let inlineTrigger, seen.insert(inlineTrigger.lowercased()).inserted {
+                    hints.append(inlineTrigger)
+                }
+                if let builtIn = hit.commandAliasHint {
+                    for part in builtIn.components(separatedBy: " · ") {
+                        let trimmed = part.trimmingCharacters(in: .whitespaces)
+                        if !trimmed.isEmpty && seen.insert(trimmed.lowercased()).inserted {
+                            hints.append(trimmed)
+                        }
+                    }
+                }
+            }
+            let aliasHint = hints.isEmpty ? nil : hints.prefix(3).joined(separator: " · ")
+            return (aliasHint, keycap)
+        case .app:
+            let aliases = appSearchOptions[hit.path]?.aliases ?? []
+            let aliasHint = aliases.isEmpty ? nil : aliases.prefix(3).joined(separator: " · ")
+            let shortcut = appShortcuts.conflicts.contains(hit.path) ? nil : appShortcuts.bindings[hit.path]?.title
+            return (aliasHint, shortcut)
+        case .folder, .file:
+            return (nil, nil)
+        }
+    }
+}
+
 private struct ResultButton: View {
     let launcher: Launcher
     let hit: Hit
     let index: Int
 
-    private var commandKeys: String? {
-        if hit == .keyDisplay { return launcher.keyDisplay.enabled ? "已开启" : "已关闭" }
-        guard launcher.scope == .commands else { return nil }
-        if let key = hit.captureKey { return launcher.binding(for: key)?.title ?? "" }
-        if hit == .lockScreen { return launcher.binding(for: .lockScreen)?.title ?? "" }
-        if hit == .google { return "gs" }
-        if let tool = hit.developerTool { return tool.rawValue }
-        if hit == .translate { return "tr" }
-        if hit == .switchApps, launcher.appSwitcher.active { return "⌘ Tab" }
-        if let command = hit.windowCommand, !launcher.windows.conflicts.contains(command) {
-            return launcher.windows.shortcuts[command]?.title ?? ""
+    private var statusBadge: (text: String, active: Bool)? {
+        if hit == .keyDisplay {
+            return (launcher.keyDisplay.enabled ? "已开启" : "已关闭", launcher.keyDisplay.enabled)
         }
-        return ""
+        if hit == .screenAnnotate {
+            let active = ScreenAnnotateController.shared.isActive
+            return (active ? "已开启" : "已关闭", active)
+        }
+        return nil
     }
 
     var body: some View {
+        let metadata = launcher.rowMetadata(for: hit)
+        let status = statusBadge
         Button { launcher.openResult(hit, at: index) } label: {
             ResultRow(hit: hit, selected: launcher.inlineCommand == nil && launcher.selected == index,
                       running: hit.kind == .app && launcher.runningPaths.contains(hit.path),
                       favorite: hit.kind == .app && launcher.favoritePaths.contains(hit.path),
-                      commandKeys: commandKeys,
+                      aliasHint: metadata.aliasHint,
+                      shortcutKey: metadata.shortcutKey,
+                      statusText: status?.text,
+                      statusActive: status?.active ?? false,
+                      showKind: launcher.scope == .all || (launcher.scope == .files && hit.kind != .command),
                       fileRevision: hit.kind == .file || hit.kind == .folder ? launcher.status.revision : nil)
         }
         .buttonStyle(.plain).focusable(false)
@@ -374,7 +535,6 @@ private struct ResultButton: View {
 private struct ResultList: View {
     let launcher: Launcher
     let browsing: Bool
-    private static let firstWindowCommand = WindowCommand.allCases.first?.hit
 
     private var browseTitle: String {
         switch launcher.scope {
@@ -416,10 +576,13 @@ private struct ResultList: View {
         ZStack {
             let sectionTitle = browsing ? browseTitle : "搜索结果"
             let count = browsing ? hits.prefix { $0.kind == .app && launcher.favoritePaths.contains($0.path) }.count : 0
+            let firstWindowIndex = browsing && launcher.scope == .commands ? hits.firstIndex { $0.windowCommand != nil } : nil
+            let topHeader = launcher.calculator.result?.title
+                ?? (count > 0 ? "收藏" : (firstWindowIndex == 0 ? "窗口管理" : sectionTitle))
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 0) {
-                        section(launcher.calculator.result?.title ?? (count > 0 ? "收藏" : sectionTitle)).id("list-top")
+                        section(topHeader).id("list-top")
                         LazyVStack(spacing: 0) {
                             // Each keystroke can replace every hit. Reuse the visible row positions.
                             ForEach(hits.indices, id: \.self) { index in
@@ -437,7 +600,7 @@ private struct ResultList: View {
                                             .accessibilityHint("按 Command 回车复制结果")
                                         }
                                     } else {
-                                        if browsing, launcher.scope == .commands, hit == Self.firstWindowCommand {
+                                        if let firstWindowIndex, firstWindowIndex > 0, index == firstWindowIndex {
                                             section("窗口管理").padding(.top, 6)
                                         } else if index > 0, index == count || (index == 1 && hits.first == .calculation) {
                                             section(sectionTitle).padding(.top, 6)
@@ -485,13 +648,22 @@ private struct SearchFooter: View {
             }
             .font(.system(size: 14, weight: .medium)).buttonStyle(LumenButton(.icon))
             if let draft = launcher.inlineCommand {
+                let exitLabel = switch draft.hit {
+                case .google: "退出快捷搜索"
+                case .ipLookup: "退出 IP 查询"
+                case .tlsInspect: "退出证书查询"
+                case .whoisLookup: "退出 WHOIS 查询"
+                default: "退出快捷翻译"
+                }
                 Button(action: launcher.cancelInline) {
                     HStack(spacing: 5) {
-                        Text(draft.hit == .google ? "退出快捷搜索" : "退出快捷翻译")
+                        Text(exitLabel)
                         Text("Esc").lumenKey()
                     }
                 }
-                if let message = launcher.message {
+                if draft.hit == .ipLookup && !launcher.ipLookup.copied.isEmpty {
+                    Label("已复制", systemImage: "checkmark.circle.fill").foregroundStyle(LumenStyle.mint)
+                } else if let message = launcher.message {
                     Text(message).foregroundStyle(.orange).help(message)
                 }
             } else if let message = launcher.message {
@@ -526,16 +698,51 @@ private struct SearchFooter: View {
             Spacer(minLength: 0)
             if let draft = launcher.inlineCommand {
                 let google = draft.hit == .google
+                let ipMode = draft.hit == .ipLookup
                 let empty = draft.input.allSatisfy(\.isWhitespace)
-                Button(action: launcher.submitInline) {
-                    HStack(spacing: 7) {
-                        Text(google ? "用 Google 搜索" : (empty ? "打开翻译页" : "用大模型翻译"))
-                        Text("↵").lumenKey()
-                    }.font(.system(size: 13))
+                if ipMode {
+                    HStack(spacing: 8) {
+                        Button { launcher.ipLookup.copySummary() } label: {
+                            HStack(spacing: 5) {
+                                Text(launcher.ipLookup.info != nil && launcher.ipLookup.copied == launcher.ipLookup.info?.summary ? "已复制" : "复制信息")
+                                Text("⌘").lumenKey()
+                                Text("↵").lumenKey()
+                            }.font(.system(size: 13))
+                        }
+                        .buttonStyle(LumenButton(.secondary))
+                        .disabled(launcher.ipLookup.info == nil)
+                        Button(action: launcher.submitInline) {
+                            HStack(spacing: 7) {
+                                Text(empty ? "查本机出口" : "查询地域")
+                                Text("↵").lumenKey()
+                            }.font(.system(size: 13))
+                        }
+                        .buttonStyle(LumenButton(.primary))
+                        .help(empty ? "查询当前出口 IP 地域信息" : "立即查询所输入 IP 的地域信息")
+                    }
+                } else {
+                    let submitTitle = switch draft.hit {
+                    case .google: "用 Google 搜索"
+                    case .tlsInspect: empty ? "打开证书页" : "检测证书"
+                    case .whoisLookup: empty ? "打开 WHOIS 页" : "查询 WHOIS"
+                    default: empty ? "打开翻译页" : "用大模型翻译"
+                    }
+                    let submitHelp = switch draft.hit {
+                    case .google: "在默认浏览器中用 Google 搜索"
+                    case .tlsInspect: "直连目标主机检测 HTTPS / TLS 证书"
+                    case .whoisLookup: "查询域名或公网 IP 的 WHOIS 注册信息"
+                    default: "在翻译页使用大模型翻译原文"
+                    }
+                    Button(action: launcher.submitInline) {
+                        HStack(spacing: 7) {
+                            Text(submitTitle)
+                            Text("↵").lumenKey()
+                        }.font(.system(size: 13))
+                    }
+                    .buttonStyle(LumenButton(.primary))
+                    .disabled(google && empty)
+                    .help(submitHelp)
                 }
-                .buttonStyle(LumenButton(.primary))
-                .disabled(google && empty)
-                .help(google ? "在默认浏览器中用 Google 搜索" : "在翻译页使用大模型翻译原文")
             } else if hit == .calculation {
                 Button { launcher.calculator.copy() } label: {
                     HStack(spacing: 5) {
@@ -554,21 +761,29 @@ private struct SearchFooter: View {
                                 Text("设置 1Password")
                             } else if hit == .keyDisplay {
                                 Text(launcher.keyDisplay.enabled ? "关闭按键显示" : "开启按键显示")
+                            } else if hit == .screenAnnotate {
+                                Text(ScreenAnnotateController.shared.isActive ? "关闭桌面画笔" : "开启桌面画笔")
                             } else {
                                 Text(hit == .recording ? launcher.recordingAction : hit.commandDetails?.action ?? "打开" + hit.kind.title)
                             }
                             Text("↵").lumenKey()
-                            if hit == .google {
+                            if hit == .google && hit == launcher.inlineCandidate {
                                 Text("或").font(.caption)
                                 Text("⇥").lumenKey()
                             }
                         }
                     }
                     .buttonStyle(LumenButton(.primary))
-                    if hit == .translate && hit == launcher.inlineCandidate {
+                    if (hit == .translate || hit == .ipLookup || hit == .tlsInspect || hit == .whoisLookup) && hit == launcher.inlineCandidate {
+                        let inlineLabel = switch hit {
+                        case .ipLookup: "输入 IP"
+                        case .tlsInspect: "输入域名"
+                        case .whoisLookup: "输入域名/IP"
+                        default: "输入原文"
+                        }
                         Button { launcher.beginInline(hit, command: launcher.text) } label: {
                             HStack(spacing: 5) {
-                                Text("输入原文")
+                                Text(inlineLabel)
                                 Text("⇥").lumenKey()
                             }
                         }.buttonStyle(LumenButton(.secondary)).help("按 Tab 或在命令后输入空格")

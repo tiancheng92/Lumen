@@ -18,12 +18,13 @@ struct UninstallView: View {
                 case .loading, .moving:
                     ProgressView(busy ? "正在核对并移到废纸篓…" : "正在核对应用和文件…").controlSize(.small)
                 case .result:
-                    VStack(spacing: 16) {
-                        Image(systemName: flow.failed ? "exclamationmark.triangle" : "checkmark.circle")
-                            .font(.system(size: 34)).foregroundStyle(flow.failed ? Color.orange : .green)
-                        Text(flow.message).font(.system(size: 15)).multilineTextAlignment(.center)
-                            .textSelection(.enabled).padding(.horizontal, 32)
-                    }
+                    LumenEmptyState(
+                        symbol: flow.failed ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                        tint: flow.failed ? LumenStyle.amber : LumenStyle.mint,
+                        title: flow.failed ? "操作未完全完成" : "已移到废纸篓",
+                        subtitle: flow.message
+                    )
+                    .textSelection(.enabled)
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
             .modifier(PageMotion(depth: flow.navigationDepth, panel: panel))
@@ -42,10 +43,7 @@ struct UninstallView: View {
     private var header: some View {
         HStack(spacing: 12) {
             if !busy {
-                Button(action: panel.back) {
-                    Image(systemName: "chevron.left").font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(LumenStyle.secondary).frame(width: 26, height: 34)
-                }.accessibilityLabel("返回").help("返回  Esc")
+                LumenBackButton(action: panel.back)
             }
             if browsing || flow.page == .files {
                 TextField(browsing ? "搜索要卸载的应用" : "筛选文件名或路径", text: $flow.query)
@@ -57,13 +55,17 @@ struct UninstallView: View {
                         Button("按大小排序") { flow.bySize = true }
                     } label: {
                         Label(flow.bySize ? "按大小" : "按路径", systemImage: flow.bySize ? "internaldrive" : "folder")
-                    }.menuStyle(.borderlessButton).tint(.primary).frame(width: 95)
+                    }
+                    .menuStyle(.borderlessButton).tint(LumenStyle.ink).fixedSize()
+                    .padding(.horizontal, 9).frame(height: 28)
+                    .background(Color.primary.opacity(0.07), in: LumenStyle.control)
+                    .overlay(LumenStyle.control.strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.7))
                 }
             } else {
-                Text(confirming ? "确认移到废纸篓" : "卸载应用").font(.system(size: 18, weight: .medium))
+                Text(confirming ? "确认移到废纸篓" : "卸载应用").font(.system(size: 17, weight: .semibold))
                 Spacer()
             }
-        }.padding(.horizontal, 16).frame(height: 61)
+        }.lumenPageHeader()
     }
 
     private var list: some View {
@@ -82,58 +84,61 @@ struct UninstallView: View {
                 }
             }
             .font(.system(size: 12, weight: .medium)).foregroundStyle(LumenStyle.secondary)
-            .lineLimit(1).padding(.horizontal, 18).frame(maxWidth: .infinity, alignment: .leading).frame(height: 34)
+            .lineLimit(1).padding(.horizontal, 18).frame(maxWidth: .infinity, alignment: .leading).frame(height: 36)
+            Divider().opacity(0.5)
             if confirming {
                 let keepingApp = !flow.selected.contains(flow.preview?.target.app ?? "")
                 let caution = keepingApp ? "保留应用本体，仅移除以下数据。" : "仅移除以下项目。"
                 let quit = flow.willQuit ? "将先请求退出应用，请保存工作。" : ""
-                Label(quit + caution + (flow.chosen.contains { $0.kind != .app } ? "所选目录包括其全部内容。" : ""),
-                      systemImage: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange).frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 18).padding(.bottom, 9)
+                LumenStatusBanner(
+                    message: quit + caution + (flow.chosen.contains { $0.kind != .app } ? "所选目录包括其全部内容。" : ""),
+                    kind: .warning
+                )
+                .padding(.horizontal, 14).padding(.top, 8).padding(.bottom, 4)
             }
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 1) {
-                        if browsing {
-                            ForEach(Array(apps.enumerated()), id: \.element.path) { index, app in
-                                Button { flow.open(app) } label: {
-                                    HStack(spacing: 10) {
-                                        Image(nsImage: NSWorkspace.shared.icon(forFile: app.path))
-                                            .resizable().frame(width: 26, height: 26)
-                                        Text(verbatim: app.title).font(.system(size: 14, weight: .medium))
-                                        Text(verbatim: app.path).foregroundStyle(LumenStyle.secondary)
-                                            .truncationMode(.middle)
-                                        Spacer()
-                                        Image(systemName: "chevron.right").foregroundStyle(LumenStyle.secondary)
-                                    }.lineLimit(1).padding(.horizontal, 10).frame(height: 40)
-                                        .contentShape(Rectangle())
-                                }.background(highlight(index)).id(app.path)
+            if paths.isEmpty {
+                LumenEmptyState(symbol: "magnifyingglass", title: "没有匹配项", subtitle: "试试更改关键词或筛选条件")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 2) {
+                            if browsing {
+                                ForEach(Array(apps.enumerated()), id: \.element.path) { index, app in
+                                    Button { flow.open(app) } label: {
+                                        HStack(spacing: 10) {
+                                            Image(nsImage: NSWorkspace.shared.icon(forFile: app.path))
+                                                .resizable().frame(width: 26, height: 26)
+                                            Text(verbatim: app.title).font(.system(size: 14, weight: .medium))
+                                            Text(verbatim: app.path).foregroundStyle(LumenStyle.secondary)
+                                                .truncationMode(.middle)
+                                            Spacer()
+                                            Image(systemName: "chevron.right").foregroundStyle(LumenStyle.secondary)
+                                        }.lineLimit(1).padding(.horizontal, 10).frame(height: 40)
+                                    }
+                                    .lumenRow(selected: !confirming && flow.index == index, accentBar: true)
+                                    .id(app.path)
+                                }
+                            } else {
+                                ForEach(Array(files.enumerated()), id: \.element.path) { index, file in
+                                    row(file, index)
+                                        .lumenRow(selected: !confirming && flow.index == index, accentBar: !confirming)
+                                        .id(file.path)
+                                }
                             }
-                        } else {
-                            ForEach(Array(files.enumerated()), id: \.element.path) { index, file in
-                                row(file, index).background(highlight(index)).id(file.path)
-                            }
-                        }
-                        if paths.isEmpty {
-                            Text("没有匹配项").foregroundStyle(LumenStyle.secondary).padding(.top, 110)
-                        }
-                    }.padding(.horizontal, 8)
-                }
-                .id(paths)
-                .onChange(of: flow.index) { _, index in
-                    if paths.indices.contains(index) { proxy.scrollTo(paths[index]) }
-                }
-            }.id(flow.page)
+                        }.padding(.horizontal, 8).padding(.top, 6).padding(.bottom, 8)
+                    }
+                    .id(paths)
+                    .onChange(of: flow.index) { _, index in
+                        if paths.indices.contains(index) { proxy.scrollTo(paths[index]) }
+                    }
+                }.id(flow.page)
+            }
             if flow.page == .files, let warning = flow.preview?.target.warning {
                 Label(warning, systemImage: "shield").font(.system(size: 12)).foregroundStyle(LumenStyle.secondary)
                     .padding(.vertical, 5)
             }
         }
-    }
-
-    private func highlight(_ index: Int) -> some View {
-        RoundedRectangle(cornerRadius: 10).fill(!confirming && flow.index == index ? LumenStyle.selection : .clear)
     }
 
     private func row(_ item: UninstallItem, _ index: Int) -> some View {
@@ -163,8 +168,10 @@ struct UninstallView: View {
             Text(item.size.map(UninstallFlow.bytes) ?? "未知")
                 .monospacedDigit().foregroundStyle(LumenStyle.secondary).fixedSize()
             Button { flow.reveal(item) } label: {
-                Image(systemName: "magnifyingglass").foregroundStyle(LumenStyle.secondary).frame(width: 22, height: 26)
-            }.accessibilityLabel("在访达中显示").help("在访达中显示  ⇧⌘O")
+                Image(systemName: "magnifyingglass").foregroundStyle(LumenStyle.secondary).frame(width: 26, height: 26)
+            }
+            .buttonStyle(LumenButton(.icon)).controlSize(.small)
+            .accessibilityLabel("在访达中显示").help("在访达中显示  ⇧⌘O")
         }
         .lineLimit(1).padding(.horizontal, 10).frame(height: 40).contentShape(Rectangle())
         .onTapGesture { if !confirming { flow.index = index } }
@@ -196,7 +203,11 @@ struct UninstallView: View {
                     HStack { Text("查看卸载预览"); Text("↵").lumenKey() }
                 }.buttonStyle(LumenButton(.primary)).disabled(flow.candidates.isEmpty)
             case .files:
-                Text("⌘↵ 勾选").foregroundStyle(LumenStyle.secondary).fixedSize()
+                HStack(spacing: 4) {
+                    Text("⌘").lumenKey()
+                    Text("↵").lumenKey()
+                    Text("勾选").foregroundStyle(LumenStyle.secondary)
+                }.fixedSize()
                 Button(action: flow.fileActions) {
                     HStack(spacing: 4) { Text("操作"); Text("⌘").lumenKey(); Text("K").lumenKey() }
                 }.buttonStyle(LumenButton(.secondary)).disabled(flow.files.isEmpty)
@@ -204,12 +215,12 @@ struct UninstallView: View {
                     HStack { Text("检查所选项目"); Text("↵").lumenKey() }
                 }.buttonStyle(LumenButton(.primary)).disabled(flow.selected.isEmpty)
             case .confirm:
+                Button(action: panel.back) {
+                    HStack(spacing: 6) { Text("取消"); Text("Esc").lumenKey() }
+                }.buttonStyle(LumenButton(.secondary))
                 Button(role: .destructive, action: flow.commit) {
                     Label(flow.willQuit ? "退出并移到废纸篓" : "移到废纸篓", systemImage: "trash")
-                        .fontWeight(.medium).foregroundStyle(.red)
-                }.buttonStyle(LumenButton(.secondary))
-                Button(action: panel.back) {
-                    HStack { Text("取消"); Text("Esc").lumenKey() }.frame(width: 124)
+                        .fontWeight(.semibold).foregroundStyle(LumenStyle.coral)
                 }.buttonStyle(LumenButton(.secondary))
             case .result:
                 Button("完成", action: panel.back).buttonStyle(LumenButton(.primary))

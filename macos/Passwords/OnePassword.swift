@@ -1,5 +1,4 @@
 import Foundation
-import Security
 
 struct PasswordItem: Identifiable, Sendable {
     let account: String
@@ -57,13 +56,7 @@ struct OnePassword: Sendable {
     }
 
     static func signed(_ url: URL, identifier: String) -> Bool {
-        let rule = "anchor apple generic and identifier \"\(identifier)\" and certificate leaf[subject.OU] = \"2BUA8C4S2C\""
-        var requirement: SecRequirement?
-        var code: SecStaticCode?
-        let flags = SecCSFlags()
-        guard SecRequirementCreateWithString(rule as CFString, flags, &requirement) == errSecSuccess, let requirement,
-              SecStaticCodeCreateWithPath(url as CFURL, flags, &code) == errSecSuccess, let code else { return false }
-        return SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess
+        LumenSignature.developerSigned(url, identifier: identifier, team: "2BUA8C4S2C")
     }
 
     private func fetch<T: Decodable>(_ request: PasswordRequest) async throws -> T {

@@ -11,12 +11,15 @@ func testActions(_ launcher: Launcher) throws {
         try store.set(action.setting, action.fallback.rawValue)
         expectEqual(try action.saved(in: store), action.fallback)
         try store.set(action.setting, "")
-        if action == .lockScreen {
+        if action != .search {
             expectEqual(try action.saved(in: store), nil)
         } else {
-            do { _ = try action.saved(in: store); preconditionFailure("Invalid shortcut accepted") }
+            do { _ = try action.saved(in: store); preconditionFailure("Empty search shortcut accepted") }
             catch is LumenError {}
         }
+        try store.set(action.setting, "invalid")
+        do { _ = try action.saved(in: store); preconditionFailure("Invalid shortcut accepted") }
+        catch is LumenError {}
     }
     launcher.hotkeys[.clipboard] = .failed("conflict")
     precondition(launcher.binding(for: .clipboard) == nil && launcher.hotkeys[.clipboard]?.error == "conflict")
@@ -139,6 +142,12 @@ func testActions(_ launcher: Launcher) throws {
         precondition(menu.results.map(\.keys) == keys)
         key(kVK_Escape)
     }
+    let photo = Hit(title: "sample.png", path: "/tmp/sample.png", kind: .file)
+    launcher.hits.append(photo)
+    launcher.showActions(for: photo)
+    precondition(menu.results.contains { $0.title == "一键抠图去背景" })
+    key(kVK_Escape)
+    launcher.hits.removeLast()
     var preview: String?
     launcher.showUninstall = { preview = $0 }
     launcher.showActions(for: app)

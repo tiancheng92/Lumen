@@ -33,6 +33,51 @@ extension SearchPanel {
         catch { history.error = error.localizedDescription }
     }
 
+    func redact(_ clip: ClipSummary, copy: Bool) {
+        guard history.sessionActive, !history.searching, !clip.text.isEmpty else { return }
+        let version = history.pasteboardVersion
+        history.redactionTask?.cancel()
+        history.redactionTask = Task {
+            do {
+                let source = clip.truncated
+                    ? try await history.store.clipReader().previewText(clip.id)
+                    : clip.text
+                try Task.checkCancellation()
+                if !copy {
+                    try PrivacyRedactor.validateSize(source.utf8.count)
+                    present(PrivacyRedactView(panel: self, input: source))
+                    return
+                }
+                let redacted = try await PrivacyRedactor.process(source)
+                try Task.checkCancellation()
+                guard version == history.pasteboardVersion else {
+                    throw LumenError("剪贴板已更新，未覆盖新内容。")
+                }
+                try history.copyRedacted(redacted.output)
+                history.error = nil
+                launcher.hide(restoreFocus: true)
+            } catch {
+                if !Task.isCancelled { history.error = error.localizedDescription }
+            }
+        }
+    }
+
+    func openCutout(_ clip: ClipSummary) {
+        guard !history.searching, clip.kind == .image else { return }
+        Task {
+            do {
+                guard let data = try await history.store.clipReader().original(clip.id).imageData else {
+                    history.error = "无法读取原图数据"
+                    return
+                }
+                let image = try SubjectCutout.loadCGImage(from: data)
+                present(SubjectCutoutView(panel: self, initialImage: image, initialLabel: clip.title))
+            } catch {
+                history.error = error.localizedDescription
+            }
+        }
+    }
+
     func handleClipboardKeyEquivalent(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
         guard flags == .command else { return false }
@@ -77,6 +122,12 @@ extension SearchPanel {
 extension ClipboardView: PanelPage {
     var pageTitle: String { "剪贴板历史" }
     var canRemember: Bool { false }
+
+    func leave() -> Bool {
+        history.redactionTask?.cancel()
+        history.redactionTask = nil
+        return true
+    }
 
     func show(restoring: NSView?, opening: Bool) {
         history.openPanel()

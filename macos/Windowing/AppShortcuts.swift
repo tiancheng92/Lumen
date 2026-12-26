@@ -48,9 +48,17 @@ enum AppShortcut: Equatable {
         bindings = try store.appShortcuts()
     }
 
-    func retry() {
+    func isRegistered(_ path: String) -> Bool {
+        registrations[path] != nil
+    }
+
+    func retry(isTaken: ((Shortcut) -> Bool)? = nil) {
         for (path, shortcut) in bindings where registrations[path] == nil {
-            if case .key = shortcut {
+            if case .key(let key) = shortcut {
+                if let isTaken, isTaken(key) {
+                    conflicts.insert(path)
+                    continue
+                }
                 do { try bind(path, to: shortcut) }
                 catch { conflicts.insert(path) }
             }

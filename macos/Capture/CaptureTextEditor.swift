@@ -56,11 +56,37 @@ final class CaptureTextEditor: NSObject, NSTextFieldDelegate {
 
     func draw(in context: CGContext) {
         guard let notes, let frame = noteFrame, !revealUnderNotes else { return }
+        let path = CaptureChrome.continuousPath(in: frame, radius: 12)
         context.saveGState()
-        context.addPath(CGPath(roundedRect: frame, cornerWidth: 10, cornerHeight: 10, transform: nil))
+        context.setShadow(offset: CGSize(width: 0, height: -4), blur: 12,
+                          color: NSColor.black.withAlphaComponent(0.35).cgColor)
+        context.addPath(path)
+        context.setFillColor(CaptureChrome.surface.cgColor)
+        context.fillPath()
+        context.restoreGState()
+
+        context.saveGState()
+        context.addPath(path)
         context.clip()
         notes.draw(in: CGRect(x: frame.minX, y: frame.maxY + noteOffset - notes.height,
                               width: frame.width, height: notes.height))
+        if notes.height > frame.height {
+            let maxOffset = max(1, notes.height - frame.height)
+            let fraction = noteOffset / maxOffset
+            let barHeight = max(22, frame.height * frame.height / notes.height)
+            let bar = CGRect(x: frame.maxX - 7, y: frame.maxY - 6 - barHeight - fraction * (frame.height - 12 - barHeight),
+                             width: 3.5, height: barHeight)
+            context.setFillColor(NSColor.black.withAlphaComponent(0.28).cgColor)
+            context.addPath(CaptureChrome.continuousPath(in: bar, radius: 1.75))
+            context.fillPath()
+        }
+        context.restoreGState()
+
+        context.saveGState()
+        context.addPath(CaptureChrome.continuousPath(in: frame.insetBy(dx: 0.4, dy: 0.4), radius: 11.6))
+        context.setStrokeColor(NSColor.white.withAlphaComponent(0.18).cgColor)
+        context.setLineWidth(0.8)
+        context.strokePath()
         context.restoreGState()
     }
 
@@ -76,8 +102,14 @@ final class CaptureTextEditor: NSObject, NSTextFieldDelegate {
         field.font = font
         field.textColor = marks.color
         field.isBezeled = false
-        field.backgroundColor = marks.color == .black ? .white : NSColor(white: 0.12, alpha: 0.94)
+        field.backgroundColor = marks.color == .black ? .white : CaptureChrome.surface.withAlphaComponent(0.94)
         field.drawsBackground = true
+        field.wantsLayer = true
+        field.layer?.cornerRadius = 6
+        field.layer?.cornerCurve = .continuous
+        field.layer?.masksToBounds = true
+        field.layer?.borderWidth = 1
+        field.layer?.borderColor = LumenStyle.blue.withAlphaComponent(0.75).cgColor
         field.usesSingleLineMode = true
         field.focusRingType = .none
         field.placeholderString = "输入文字"
@@ -89,9 +121,9 @@ final class CaptureTextEditor: NSObject, NSTextFieldDelegate {
             noteOffset = max(0, top + 46 - frame.height)
             field.frame = CGRect(x: frame.minX + 45, y: frame.maxY + noteOffset - top - 23 - height / 2,
                                  width: frame.width - 55, height: height)
-            field.wantsLayer = true
-            field.layer?.cornerRadius = 5
-            field.layer?.masksToBounds = true
+            field.layer?.cornerRadius = 7
+            field.layer?.borderWidth = 0.8
+            field.layer?.borderColor = NSColor.white.withAlphaComponent(0.28).cgColor
             canvas.needsDisplay = true
             field.appearance = NSAppearance(named: .darkAqua)
             field.backgroundColor = LumenStyle.primaryBlue

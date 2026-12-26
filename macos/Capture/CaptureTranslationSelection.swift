@@ -71,9 +71,29 @@ final class TranslationSelection: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.selectedTextBackgroundColor.withAlphaComponent(0.55).setFill()
+        guard selection.length > 0, let ctx = NSGraphicsContext.current?.cgContext else { return }
+        // Merge contiguous glyph rects on the same line into unified rounded highlights to prevent alpha seams.
+        var runs: [CGRect] = []
         for cell in result.cells where NSIntersectionRange(cell.range, selection).length > 0 {
-            cell.rect.fill(using: .sourceOver)
+            let rect = cell.rect
+            if let last = runs.last {
+                let verticalOverlap = min(last.maxY, rect.maxY) - max(last.minY, rect.minY)
+                let minHeight = max(1, min(last.height, rect.height))
+                let horizontalGap = max(rect.minX - last.maxX, last.minX - rect.maxX)
+                if verticalOverlap >= minHeight * 0.45 && horizontalGap <= max(last.height, rect.height) * 0.85 {
+                    runs[runs.count - 1] = last.union(rect)
+                    continue
+                }
+            }
+            runs.append(rect)
         }
+        ctx.saveGState()
+        ctx.setFillColor(LumenStyle.blue.withAlphaComponent(0.36).cgColor)
+        for run in runs {
+            let radius = min(4, run.height * 0.22)
+            ctx.addPath(CaptureChrome.continuousPath(in: run.insetBy(dx: -1, dy: -0.5), radius: radius))
+        }
+        ctx.fillPath()
+        ctx.restoreGState()
     }
 }

@@ -35,6 +35,7 @@ final class Store {
     }
     private var reader: ClipReader?
     private var searchReader: ClipReader?
+    private(set) lazy var clipWriter = ClipWriter(path: path)
 
     init(directory: URL, legacyKey: @escaping (String) throws -> SymmetricKey = Store.keychainKey) throws {
         self.legacyKey = legacyKey
@@ -49,8 +50,12 @@ final class Store {
         if (try? files.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeSymbolicLink {
             throw LumenError("Lumen 数据库不能是符号链接。")
         }
-        path = url.path
-        guard sqlite3_open(path, &db) == SQLITE_OK else { throw error }
+        // SQLite NOFOLLOW also rejects /var, which Foundation keeps as an alias for /private/var.
+        guard let parent = realpath(directory.path, nil) else { throw LumenError("Lumen 数据目录无效。") }
+        defer { free(parent) }
+        path = String(cString: parent) + "/Lumen.sqlite3"
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW
+        guard sqlite3_open_v2(path, &db, flags, nil) == SQLITE_OK else { throw error }
         try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
         sqlite3_busy_timeout(db, 1000)
         try run("PRAGMA foreign_keys=ON")
@@ -62,7 +67,8 @@ final class Store {
             // Old “never” was also the default. Do not silently delete any history on upgrade.
             let days = Self.defaultRetentionDays
             let cutoff = Date().addingTimeInterval(-Double(days) * 86_400)
-            if try get("clipboard_retention_days") == "0", let headers = try? loadHeaders(),
+            if try get("clipboard_retention_days") == "0", (try? hasLegacyClips()) == false,
+               let headers = try? loadHeaders(),
                !headers.contains(where: { !$0.pinned && $0.date <= cutoff }) {
                 try set("clipboard_retention_days", String(days))
             }
@@ -79,6 +85,23 @@ final class Store {
                 searchable INTEGER NOT NULL DEFAULT 1 CHECK(searchable IN (0, 1))
             )
             """)
+        try run("""
+            CREATE TABLE IF NOT EXISTS command_settings(
+                id TEXT PRIMARY KEY NOT NULL,
+                aliases TEXT NOT NULL DEFAULT '',
+                aliases_custom INTEGER NOT NULL DEFAULT 0 CHECK(aliases_custom IN (0, 1)),
+                inline_trigger TEXT NOT NULL DEFAULT '',
+                inline_enabled INTEGER NOT NULL DEFAULT 1 CHECK(inline_enabled IN (0, 1)),
+                shortcut TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0, 1))
+            )
+            """)
+        var hasAliasesCustomColumn = false
+        try run("SELECT 1 FROM pragma_table_info('command_settings') WHERE name='aliases_custom'") { _ in hasAliasesCustomColumn = true }
+        if !hasAliasesCustomColumn {
+            try run("ALTER TABLE command_settings ADD COLUMN aliases_custom INTEGER NOT NULL DEFAULT 0 CHECK(aliases_custom IN (0, 1))")
+            try run("UPDATE command_settings SET aliases_custom=1 WHERE aliases != ''")
+        }
         try run("""
             CREATE TABLE IF NOT EXISTS usage(
                 path TEXT PRIMARY KEY, opens INTEGER NOT NULL, last_open INTEGER NOT NULL
@@ -109,9 +132,20 @@ final class Store {
                 )
                 """)
         }
+        // Masks follow clipboard_search row order, including changes from other connections.
+        try run("CREATE TABLE IF NOT EXISTS clipboard_search_revision(id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL)")
+        try run("INSERT OR IGNORE INTO clipboard_search_revision VALUES(1, 0)")
+        for operation in ["INSERT", "UPDATE", "DELETE"] {
+            try run("""
+                CREATE TRIGGER IF NOT EXISTS clipboard_search_\(operation) AFTER \(operation) ON clipboard_search
+                BEGIN UPDATE clipboard_search_revision SET revision=revision+1; END
+                """)
+        }
         let translationLanguages = "zh:en"
         var defaults = [
             "launch_at_login": "0",
+            "attendance": try AttendanceSchedule().encoded,
+            "attendance_calendar": "",
             "scope": "0",
             "pop_to_root_seconds": "90",
             "onepassword_accounts": "",
@@ -142,6 +176,13 @@ final class Store {
             "clipboard_max_count": "0",
             "clipboard_max_mib": "0",
             "translation_languages": translationLanguages,
+            "music_web_session": "",
+            "bilibili_session": "",
+            "music_lyrics_enabled": "1",
+            "music_lyrics_translation": "1",
+            "music_lyrics_position": "",
+            "music_play_mode": "sequential",
+            "music_audio_quality": "highest",
             "model_url": "https://api.openai.com/v1",
             "model_name": "",
             "model_key": ""
@@ -156,14 +197,19 @@ final class Store {
         }
         // 0.9.7 stored an empty pair until the user chose two languages.
         try run("UPDATE settings SET value=? WHERE key='translation_languages' AND value=''", [translationLanguages])
+        // Remove retired Open Platform ncm-cli credentials/session keys if present.
+        try run("DELETE FROM settings WHERE key IN ('music_app_id', 'music_credentials', 'music_session')")
+        try run("DELETE FROM local_keys WHERE account='music'")
     }
 
-    private init(reading reader: ClipReader) throws {
-        path = reader.path
-        verifiedClipKey = reader.key
-        legacyKey = { _ in throw LumenError("后台读取无法迁移旧密钥。") }
-        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { throw error }
+    private init(clipboardAt path: String, readOnly: Bool, key: SymmetricKey? = nil) throws {
+        self.path = path
+        verifiedClipKey = key
+        legacyKey = { _ in throw LumenError("后台任务不能访问钥匙串。") }
+        let flags = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE
+        guard sqlite3_open_v2(path, &db, flags | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK else { throw error }
         sqlite3_busy_timeout(db, 1000)
+        if !readOnly { try run("PRAGMA foreign_keys=ON") }
     }
 
     deinit { sqlite3_close(db) }
@@ -200,7 +246,7 @@ final class Store {
             try body()
             try run("COMMIT")
         } catch {
-            try run("ROLLBACK")
+            if sqlite3_get_autocommit(db) == 0 { try? run("ROLLBACK") }
             throw error
         }
     }
@@ -286,6 +332,65 @@ final class Store {
                 INSERT INTO app_search(path, aliases, searchable) VALUES(?, ?, ?)
                 ON CONFLICT(path) DO UPDATE SET aliases=excluded.aliases, searchable=excluded.searchable
                 """, [path, aliases, options.searchable ? "1" : "0"])
+        }
+    }
+
+    func commandOptions() throws -> [String: CommandOption] {
+        var options: [String: CommandOption] = [:]
+        try run("SELECT id, aliases, aliases_custom, inline_trigger, inline_enabled, shortcut, enabled FROM command_settings") { row in
+            let id = String(cString: sqlite3_column_text(row, 0))
+            let rawAliases = String(cString: sqlite3_column_text(row, 1))
+            let aliasesCustom = sqlite3_column_int(row, 2) != 0
+            let rawTrigger = String(cString: sqlite3_column_text(row, 3))
+            let inlineEnabled = sqlite3_column_int(row, 4) != 0
+            let rawShortcut = String(cString: sqlite3_column_text(row, 5))
+            let enabled = sqlite3_column_int(row, 6) != 0
+            let parsedAliases = CommandOption.parseAliases(rawAliases)
+            let option = CommandOption(
+                aliases: aliasesCustom ? parsedAliases : [],
+                aliasesCustomized: aliasesCustom,
+                inlineTrigger: rawTrigger,
+                inlineEnabled: inlineEnabled,
+                shortcut: rawShortcut.isEmpty ? nil : Shortcut(rawValue: rawShortcut),
+                enabled: enabled
+            )
+            if !option.isDefault { options[id] = option }
+        }
+        return options
+    }
+
+    func setCommandOption(_ id: String, _ option: CommandOption) throws {
+        guard id.hasPrefix("lumen:"), !id.contains("\0") else { throw LumenError("无效的命令标识。") }
+        let aliases = (option.aliasesCustomized ? option.aliases : []).joined(separator: "\n")
+        let trigger = try CommandOption.validateInlineTrigger(option.inlineTrigger)
+        guard !aliases.contains("\0") else { throw LumenError("别名中不能包含空字符。") }
+        let normalized = CommandOption(
+            aliases: option.aliasesCustomized ? option.aliases : [],
+            aliasesCustomized: option.aliasesCustomized,
+            inlineTrigger: trigger,
+            inlineEnabled: option.inlineEnabled,
+            shortcut: option.shortcut,
+            enabled: option.enabled
+        )
+        if normalized.isDefault {
+            try run("DELETE FROM command_settings WHERE id=?", [id])
+        } else {
+            try run("""
+                INSERT INTO command_settings(id, aliases, aliases_custom, inline_trigger, inline_enabled, shortcut, enabled)
+                VALUES(?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    aliases=excluded.aliases,
+                    aliases_custom=excluded.aliases_custom,
+                    inline_trigger=excluded.inline_trigger,
+                    inline_enabled=excluded.inline_enabled,
+                    shortcut=excluded.shortcut,
+                    enabled=excluded.enabled
+                """, [
+                    id, aliases, normalized.aliasesCustomized ? "1" : "0", trigger,
+                    normalized.inlineEnabled ? "1" : "0",
+                    normalized.shortcut?.rawValue ?? "",
+                    normalized.enabled ? "1" : "0"
+                ])
         }
     }
 
@@ -412,7 +517,9 @@ final class Store {
         return item
     }
 
-    func loadHeaders(migrate: Bool = false) throws -> [ClipHeader] {
+    func legacyClipboardKey() throws -> SymmetricKey { try legacyKey("clipboard") }
+
+    func loadHeaders(migrate: Bool = false, migrationKey: SymmetricKey? = nil) throws -> [ClipHeader] {
         var key = try localKey("clipboard")
         if key == nil {
             try run("SELECT 1 FROM clipboard WHERE local=1 LIMIT 1") { _ in throw self.invalidClip }
@@ -466,14 +573,14 @@ final class Store {
             }
         }
         if !legacy.isEmpty {
-            let old = try legacyKey("clipboard")
+            let old = try migrationKey ?? legacyClipboardKey()
             try transaction {
                 let secret = try writingKey("clipboard")
                 for id in legacy {
                     try autoreleasepool {
                         let item = try original(id, key: old, legacy: true)
                         let header = ClipHeader(item)
-                        try writeClip(item, header: header, key: secret, migrating: true)
+                        try writeClip(item, data: PropertyListEncoder().encode(item), header: header, key: secret, migrating: true)
                         headers.append(header)
                     }
                 }
@@ -499,8 +606,9 @@ final class Store {
 
     private func writeIndex(_ clip: Clip, header: ClipHeader, key: SymmetricKey) throws {
         try writeMetadata(header, summary: ClipSummary(clip), key: key)
-        let search = "\(clip.source) \(clip.kind.title) \(clip.title) \(clip.searchDetails) \(clip.text)"
-        try writePart("clipboard_search", id: clip.id.uuidString, data: Data(search.lowercased().utf8), key: key)
+        var search = Clip.normalizedBytes("\(clip.source) \(clip.kind.title) \(clip.title) \(clip.searchDetails) ", lowercase: true)
+        search.append(Clip.normalizedBytes(clip.text, lowercase: true))
+        try writePart("clipboard_search", id: clip.id.uuidString, data: search, key: key)
     }
 
     private func readSummary(_ id: UUID, key: SymmetricKey) throws -> ClipSummary? {
@@ -546,6 +654,24 @@ final class Store {
         try transaction { try writeIndex(clip, header: header, key: key) }
     }
 
+    // Never share the UI connection or its transaction state with a clipboard worker.
+    actor ClipWriter {
+        private let path: String
+        private var connection: Store?
+        fileprivate init(path: String) { self.path = path }
+
+        func perform<T: Sendable>(_ work: @Sendable (Store) throws -> T) throws -> T {
+            if let connection { return try work(connection) }
+            let store = try Store(clipboardAt: path, readOnly: false)
+            connection = store
+            return try work(store)
+        }
+    }
+
+    func refreshClipboardKey() throws {
+        if verifiedClipKey == nil { verifiedClipKey = try localKey("clipboard") }
+    }
+
     actor ClipReader {
         fileprivate let path: String
         fileprivate let key: SymmetricKey
@@ -561,7 +687,7 @@ final class Store {
         private func database() throws -> Store {
             try Task.checkCancellation()
             if let connection { return connection }
-            let store = try Store(reading: self)
+            let store = try Store(clipboardAt: path, readOnly: true, key: key)
             connection = store
             return store
         }
@@ -590,18 +716,19 @@ final class Store {
                 sql += " WHERE id IN (\(slots))"
             } else {
                 sql += " ORDER BY rowid"
-                // Pin a single WAL snapshot before mapping ordinal positions to a data version.
+                // Read the revision and scan rows in one WAL snapshot.
                 try store.run("BEGIN")
             }
             defer { if candidates == nil { try? store.run("ROLLBACK") } }
             if candidates == nil {
-                try store.run("SELECT 1 FROM clipboard_search LIMIT 1")
-                try store.run("PRAGMA data_version") { row in
-                    let current = sqlite3_column_int64(row, 0)
-                    if version != current {
-                        masks.removeAll(keepingCapacity: true)
-                        version = current
-                    }
+                var current: Int64?
+                try store.run("SELECT revision FROM clipboard_search_revision WHERE id=1") { row in
+                    current = sqlite3_column_int64(row, 0)
+                }
+                guard let current else { throw store.invalidClip }
+                if version != current {
+                    masks.removeAll(keepingCapacity: true)
+                    version = current
                 }
             }
             var context = Array("clipboard_search:".utf8)
@@ -646,10 +773,9 @@ final class Store {
 
     func endClipSearch() { searchReader = nil }
 
-    private func writeClip(_ clip: Clip, header: ClipHeader, key: SymmetricKey, migrating: Bool = false) throws {
+    private func writeClip(_ clip: Clip, data: Data, header: ClipHeader, key: SymmetricKey, migrating: Bool = false) throws {
         guard header.id == clip.id else { throw invalidClip }
         let id = clip.id.uuidString
-        let data = try PropertyListEncoder().encode(clip)
         let payload = try seal(data, key: key, context: id)
         let sql = migrating
             ? "UPDATE clipboard SET payload=?2, local=1 WHERE id=?1 AND local=0"
@@ -666,9 +792,12 @@ final class Store {
         guard !ids.contains(clip.id) else { throw LumenError("无法同时保存和删除同一条记录。") }
         if verifiedClipKey == nil { _ = try loadHeaders() }
         var key = verifiedClipKey
+        // Large property lists should not hold SQLite's writer lock against the UI.
+        let data = try PropertyListEncoder().encode(clip)
+        let header = header ?? ClipHeader(clip)
         try transaction {
             let secret = try key ?? writingKey("clipboard")
-            try writeClip(clip, header: header ?? ClipHeader(clip), key: secret)
+            try writeClip(clip, data: data, header: header, key: secret)
             try deleteRows(ids)
             key = secret
         }
@@ -701,6 +830,50 @@ final class Store {
             let slots = Array(repeating: "?", count: batch.count).joined(separator: ",")
             try run("DELETE FROM clipboard WHERE local=1 AND id IN (\(slots))", batch.map(\.uuidString))
         }
+    }
+
+    private func webSession<T: Decodable>(_ account: String, name: String) throws -> T? {
+        let setting = account + "_session"
+        let stored = try get(setting)
+        guard !stored.isEmpty else { return nil }
+        guard let key = try localKey(account), let payload = Data(base64Encoded: stored),
+              let bytes = try? open(payload, key: key, context: Data(setting.utf8)),
+              let session = try? JSONDecoder().decode(T.self, from: bytes) else {
+            throw LumenError("无法读取\(name)登录状态，请重新扫码登录。")
+        }
+        return session
+    }
+
+    private func saveWebSession<T: Encodable>(_ session: T?, account: String) throws {
+        let setting = account + "_session"
+        try transaction {
+            guard let session else {
+                try set(setting, "")
+                try run("DELETE FROM local_keys WHERE account=?", [account])
+                return
+            }
+            let data = try JSONEncoder().encode(session)
+            let stored = try seal(data, key: writingKey(account), context: setting).base64EncodedString()
+            try set(setting, stored)
+        }
+    }
+
+    func musicWebSession() throws -> CloudMusicWeb.Session? {
+        let session: CloudMusicWeb.Session? = try webSession("music_web", name: "网易云音乐")
+        if session?.musicU.isEmpty == true { throw LumenError("无法读取网易云音乐登录状态，请重新扫码登录。") }
+        return session
+    }
+
+    func saveMusicWebSession(_ session: CloudMusicWeb.Session?) throws {
+        try saveWebSession(session?.musicU.isEmpty == true ? nil : session, account: "music_web")
+    }
+
+    func bilibiliSession() throws -> String? {
+        try webSession("bilibili", name: "B 站")
+    }
+
+    func saveBilibiliSession(_ session: String?) throws {
+        try saveWebSession(session, account: "bilibili")
     }
 
     func hasLegacyModelKey() throws -> Bool {

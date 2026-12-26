@@ -1,7 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 
-@MainActor func testPanelPages(_ launcher: Launcher) async throws {
+@MainActor func testPanelPages(_ launcher: Launcher, board: NSPasteboard) async throws {
     let panel = SearchPanel(launcher)
     panel.alphaValue = 0
     panel.ignoresMouseEvents = true
@@ -16,6 +16,34 @@ import Carbon.HIToolbox
     try launcher.setResetDelay(90)
     panel.showLauncher()
     let frame = panel.frame
+    panel.present(CloudMusicView(panel: panel))
+    expectEqual(panel.title, "Lumen · 网易云音乐")
+    precondition(launcher.music.visible && !launcher.music.busy && !launcher.music.connected)
+    panel.dismiss(immediately: true)
+    precondition(!launcher.music.visible)
+    panel.showLauncher()
+    precondition(launcher.music.visible)
+    panel.sendEvent(key(kVK_Escape))
+    precondition(panel.searchVisible && !launcher.music.visible && panel.frame == frame)
+    let videos = BilibiliFlow(store: launcher.store, client: BilibiliClient { request in
+        let list = #"{"code":0,"data":{"list":[{"bvid":"BV0000000001","title":"甲"},{"bvid":"BV0000000002","title":"乙"}]}}"#
+        return (Data(list.utf8), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    })
+    var opened: URL?
+    panel.present(BilibiliView(flow: videos, panel: panel) { opened = $0; return true })
+    await videos.task?.value
+    expectEqual(panel.title, "Lumen · B 站视频")
+    panel.sendEvent(key(kVK_DownArrow))
+    panel.sendEvent(key(kVK_Return))
+    expectEqual(opened?.absoluteString, "https://www.bilibili.com/video/BV0000000002/")
+    precondition(!panel.isPresented)
+    panel.dismiss(immediately: true)
+    panel.showLauncher()
+    precondition(videos.index == 1 && videos.task == nil)
+    panel.sendEvent(key(kVK_Tab))
+    precondition(videos.tab == .recommended)
+    panel.sendEvent(key(kVK_Escape))
+    precondition(panel.searchVisible && videos.task == nil)
     panel.showWidgets()
     expectEqual(panel.title, "Lumen · 管理小组件")
     precondition(panel.performKeyEquivalent(with: key(kVK_Return, .command)))
@@ -28,6 +56,32 @@ import Carbon.HIToolbox
     panel.showLauncher()
     precondition(SearchPanel.editableInput(in: panel.contentView!, excluding: launcher.field) === editor)
     precondition(panel.performKeyEquivalent(with: key(kVK_ANSI_W, .command)) && panel.searchVisible)
+
+    panel.present(PrivacyRedactView(panel: panel, input: "private fixture"))
+    panel.dismiss(immediately: true)
+    panel.showLauncher()
+    precondition(panel.searchVisible)
+
+    let history = launcher.clipboard
+    board.clearContents()
+    let prefix = String(repeating: "a ", count: 160)
+    precondition(board.setString(prefix + "hello@example.org", forType: .string))
+    let clip = Clip.read(from: board, source: "Fixture", bundleID: nil)!
+    try await history.recordAndWait(clip)
+    let summary = ClipSummary(clip)
+    precondition(summary.truncated)
+    board.clearContents()
+    panel.toggleClipboard()
+    panel.redact(summary, copy: true)
+    board.clearContents()
+    precondition(board.setString("newer copy", forType: .string))
+    await history.redactionTask?.value
+    precondition(board.string(forType: .string) == "newer copy" && history.error != nil)
+    panel.redact(summary, copy: true)
+    await history.redactionTask?.value
+    precondition(board.string(forType: .string) == prefix + "[EMAIL]" && history.error == nil)
+    panel.dismiss(immediately: true)
+    panel.showLauncher()
 
     panel.present(TranslationView(panel: panel, input: ""))
     var returns: [Bool] = []
@@ -83,6 +137,10 @@ import Carbon.HIToolbox
         precondition(!panel.isVisible && settings.isVisible && settings.parent == nil)
         precondition(settings.level == .normal && !settings.hidesOnDeactivate)
     }
+    do {
+        try await AppRelaunch.launchReplacement(bundleURL: URL(fileURLWithPath: "/tmp/LumenNotAnApp"))
+        preconditionFailure("Non-app bundle should not relaunch")
+    } catch is LumenError {}
     print("Settings stay open independently after search and clipboard dismissal OK")
     print("Subpage routing, editor restoration, shortcuts, authorization focus and protected moves OK")
 }

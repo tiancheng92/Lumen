@@ -5,6 +5,7 @@ enum SettingsPage: String, CaseIterable {
     case general = "通用"
     case appearance = "外观"
     case widgets = "小组件"
+    case commands = "命令管理"
     case applications = "应用管理"
     case switcher = "应用切换"
     case windows = "窗口管理"
@@ -14,28 +15,31 @@ enum SettingsPage: String, CaseIterable {
     case translation = "翻译"
     case model = "大模型"
     case passwords = "1Password"
+    case cloudMusic = "网易云音乐"
 
     static let groups: [(title: String, pages: [SettingsPage])] = [
         ("启动与界面", [.general, .appearance, .widgets]),
-        ("应用与窗口", [.applications, .switcher, .windows]),
+        ("命令与应用", [.commands, .applications, .switcher, .windows]),
         ("内容工具", [.files, .clipboard, .capture, .translation]),
-        ("服务与集成", [.model, .passwords])
+        ("服务与集成", [.model, .passwords, .cloudMusic])
     ]
 
     var tint: Color {
         switch self {
         case .general, .appearance, .widgets: LumenStyle.accent
-        case .applications, .switcher, .windows: LumenStyle.sky
+        case .commands, .applications, .switcher, .windows: LumenStyle.sky
         case .files, .clipboard, .capture, .translation: LumenStyle.mint
         case .model, .passwords: LumenStyle.amber
+        case .cloudMusic: LumenStyle.coral
         }
     }
 
     var summary: String {
         switch self {
-        case .general: "启动行为、搜索重置与快捷键"
+        case .general: "启动行为、打卡提醒与快捷键"
         case .appearance: "搜索与剪贴板的背景颜色和透明度"
         case .widgets: "选择小组件，调整显示顺序"
+        case .commands: "全部内置命令的别名、内联触发词与快捷键"
         case .applications: "设置应用别名、快捷键与搜索开关"
         case .switcher: "设置 ⌘Tab 的切换方式和预览样式"
         case .windows: "配置窗口布局与快捷键"
@@ -45,6 +49,7 @@ enum SettingsPage: String, CaseIterable {
         case .translation: "画框翻译、目标语言与模型"
         case .model: "配置模型服务和连接信息"
         case .passwords: "管理可用于搜索的 1Password 账户"
+        case .cloudMusic: "账号登录、音质规格与桌面字幕"
         }
     }
 
@@ -53,6 +58,7 @@ enum SettingsPage: String, CaseIterable {
         case .general: "gearshape"
         case .appearance: "paintpalette"
         case .widgets: "rectangle.3.group"
+        case .commands: "terminal"
         case .applications: "square.grid.2x2"
         case .switcher: "square.stack.3d.up"
         case .windows: "macwindow.on.rectangle"
@@ -62,6 +68,7 @@ enum SettingsPage: String, CaseIterable {
         case .model: "cpu"
         case .translation: "character.bubble"
         case .passwords: "lock.shield"
+        case .cloudMusic: "music.note"
         }
     }
 }
@@ -96,8 +103,8 @@ final class SettingsWindow: NSWindow {
 
     func show(_ page: SettingsPage?) {
         launcher.hide()
-        if page == .clipboard { launcher.clipboard.load() }
         if let page { navigation.page = page }
+        if navigation.page == .clipboard { launcher.clipboard.load() }
         navigation.open = true
         makeKeyAndOrderFront(nil)
         // The nonactivating search panel can be key while another app owns the foreground.
@@ -124,6 +131,7 @@ final class SettingsWindow: NSWindow {
                 return
             }
             if launcher.handleScreenShortcut(shortcut, repeating: event.isARepeat) { return }
+            if launcher.handleCommandShortcut(shortcut, repeating: event.isARepeat) { return }
             // Some key events reach the field editor without a key-equivalent pass.
             if handleEditing(event) { return }
         }
@@ -131,8 +139,8 @@ final class SettingsWindow: NSWindow {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-           event.charactersIgnoringModifiers == "w" {
+        if event.modifierFlags.intersection([.command, .shift, .control, .option]) == .command,
+           event.charactersIgnoringModifiers?.lowercased() == "w" {
             performClose(nil)
             return true
         }
@@ -196,15 +204,22 @@ struct SettingsView: View {
             Divider()
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 13) {
-                    Image(systemName: navigation.page.icon)
-                        .font(.system(size: 21, weight: .medium))
-                        .foregroundStyle(navigation.page.tint)
-                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace, options: .speed(2)))
-                        .frame(width: 44, height: 44)
-                        .background(navigation.page.tint.opacity(0.18).gradient, in: LumenStyle.card)
-                        .overlay(LumenStyle.card.strokeBorder(LumenStyle.rim, lineWidth: 0.8))
-                        .animation(reduceMotion ? nil : LumenStyle.feedback, value: navigation.page)
-                        .accessibilityHidden(true)
+                    Group {
+                        if navigation.page == .cloudMusic {
+                            CloudMusicGlyph(size: 28)
+                                .foregroundStyle(navigation.page.tint)
+                        } else {
+                            Image(systemName: navigation.page.icon)
+                                .font(.system(size: 21, weight: .medium))
+                                .foregroundStyle(navigation.page.tint)
+                                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace, options: .speed(2)))
+                        }
+                    }
+                    .frame(width: 44, height: 44)
+                    .background(navigation.page.tint.opacity(0.18).gradient, in: LumenStyle.card)
+                    .overlay(LumenStyle.card.strokeBorder(LumenStyle.rim, lineWidth: 0.8))
+                    .animation(reduceMotion ? nil : LumenStyle.feedback, value: navigation.page)
+                    .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(navigation.page.rawValue).font(.system(size: 22, weight: .semibold))
                             .accessibilityAddTraits(.isHeader)
@@ -219,6 +234,7 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.horizontal, 26).frame(height: 84)
+                Divider().opacity(0.45)
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         switch navigation.page {
@@ -228,13 +244,15 @@ struct SettingsView: View {
                             appearanceSettings
                         case .widgets:
                             WidgetSettings(launcher: launcher)
+                        case .commands:
+                            CommandSettings(launcher: launcher, register: register)
                         case .applications:
                             ApplicationSettings(launcher: launcher, window: window)
                         case .switcher:
-                            switcherSettings.padding(.horizontal, 16).lumenCard()
-                            if let error { Text(error).foregroundStyle(.orange) }
+                            switcherSettings
+                            if let error { settingsNotice(error, kind: .error) }
                         case .windows:
-                            WindowSettings(manager: launcher.windows, window: window)
+                            WindowSettings(launcher: launcher, window: window)
                         case .capture:
                             captureSettings
                         case .files:
@@ -245,20 +263,22 @@ struct SettingsView: View {
                         case .model:
                             ModelSettings(store: launcher.store)
                         case .translation:
-                            shortcutRow("画框翻译快捷键", for: .imageTranslation)
-                                .padding(.horizontal, 16).lumenCard()
-                            if let error { Text(error).foregroundStyle(.orange) }
+                            SettingsSection(title: "画框翻译快捷键", topSpacing: 0) {
+                                shortcutRow("画框翻译快捷键", for: .imageTranslation)
+                            }
+                            if let error { settingsNotice(error, kind: .error) }
                             TranslationSettings(store: launcher.store) { navigation.page = .model }
                         case .passwords:
                             PasswordAccountSettings(launcher: launcher, open: navigation.open)
+                        case .cloudMusic:
+                            CloudMusicSettings(store: launcher.store, music: launcher.music, open: navigation.open)
                         }
                         if navigation.page == .files, let error {
-                            Label(error, systemImage: "exclamationmark.circle")
-                                .foregroundStyle(.orange).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
+                            settingsNotice(error, kind: .error)
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 26).padding(.top, 2).padding(.bottom, 24)
+                    .padding(.horizontal, 26).padding(.top, 14).padding(.bottom, 24)
                 }
                 .pageSlide(from: .trailing)
                 .id(navigation.page)
@@ -310,7 +330,7 @@ private struct SettingsSidebar: View {
                     Text("Lumen").font(.system(size: 19, weight: .bold, design: .rounded))
                     Text("流光一闪").font(.system(size: 12)).foregroundStyle(LumenStyle.secondary)
                 }
-            }.padding(.leading, 18).padding(.top, 34).padding(.bottom, 14)
+            }.padding(.leading, 18).padding(.top, 30).padding(.bottom, 14)
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 13) {
@@ -331,7 +351,7 @@ private struct SettingsSidebar: View {
             }
             Divider().padding(.horizontal, 18)
             Text("版本 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
-                .font(.system(size: 12)).foregroundStyle(.secondary).padding(.leading, 21).frame(height: 36)
+                .font(.system(size: 12)).foregroundStyle(LumenStyle.secondary).padding(.leading, 21).frame(height: 36)
         }
         .frame(width: 202)
         .background(LinearGradient(colors: [LumenStyle.accent.opacity(0.09), .clear, LumenStyle.primary.opacity(0.055)],
@@ -352,12 +372,19 @@ private struct SettingsButton: View {
         let selected = navigation.page == page
         Button { if !selected { navigation.page = page } } label: {
             HStack(spacing: 10) {
-                Image(systemName: page.icon)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(page.tint)
-                    .frame(width: 23, height: 23)
-                    .background(page.tint.opacity(selected ? 0.21 : 0.09).gradient, in: RoundedRectangle(cornerRadius: 7))
-                    .accessibilityHidden(true)
+                Group {
+                    if page == .cloudMusic {
+                        CloudMusicGlyph(size: 17)
+                            .foregroundStyle(page.tint)
+                    } else {
+                        Image(systemName: page.icon)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(page.tint)
+                    }
+                }
+                .frame(width: 23, height: 23)
+                .background(page.tint.opacity(selected ? 0.21 : 0.09).gradient, in: RoundedRectangle(cornerRadius: 7))
+                .accessibilityHidden(true)
                 Text(page.rawValue).font(.system(size: 13.5, weight: selected ? .semibold : .medium))
                     .foregroundStyle(selected ? Color.white : Color.white.opacity(0.88))
                 Spacer()

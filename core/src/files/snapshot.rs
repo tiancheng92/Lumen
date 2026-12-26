@@ -1,6 +1,6 @@
 use super::{Entry, Exclusions, State, prefix, scan, split_path, walk};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, OpenOptions},
     io::Write,
     os::unix::{
@@ -60,7 +60,7 @@ impl Fingerprint {
     }
 }
 
-fn rules(dir: &Path) -> u64 {
+pub(super) fn rules(dir: &Path) -> u64 {
     let mut hash = Fingerprint::EMPTY;
     for file in super::IGNORE_FILES {
         hash.stamp(&dir.join(file), false);
@@ -69,7 +69,23 @@ fn rules(dir: &Path) -> u64 {
 }
 
 impl Snapshot {
-    pub(super) fn new(path: PathBuf, roots: &[PathBuf], blocked: &Exclusions) -> Self {
+    pub(super) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            scope: Fingerprint::EMPTY,
+            started: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64,
+        }
+    }
+
+    pub(super) fn set_scope(
+        &mut self,
+        roots: &[PathBuf],
+        blocked: &Exclusions,
+        parents: &BTreeMap<&Path, u64>,
+    ) {
         let mut scope = Fingerprint::EMPTY;
         scope.write(b"Lumen index v4");
         scope.write(&(roots.len() as u64).to_le_bytes());
@@ -77,7 +93,7 @@ impl Snapshot {
             scope.field(root.as_os_str().as_bytes());
             scope.stamp(root, true);
             for parent in root.ancestors().skip(1) {
-                scope.write(&rules(parent).to_le_bytes());
+                scope.write(&parents[parent].to_le_bytes());
             }
         }
         scope.write(&(blocked.paths.len() as u64).to_le_bytes());
@@ -92,16 +108,7 @@ impl Snapshot {
             scope.field(global.as_os_str().as_bytes());
             scope.stamp(&global, false);
         }
-        // Subscriptions precede traversal. Changes during the walk must also be replayed on restart.
-        let started = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
-        Self {
-            path,
-            scope,
-            started,
-        }
+        self.scope = scope;
     }
 
     fn checksum(&self, bytes: &[u8]) -> [u8; 8] {

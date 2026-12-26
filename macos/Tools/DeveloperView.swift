@@ -13,12 +13,14 @@ struct DeveloperView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Button(action: panel.back) {
-                    Image(systemName: "chevron.left").font(.system(size: 16, weight: .medium))
-                        .frame(width: 26, height: 34)
-                }.accessibilityLabel("返回").help("返回  Esc")
-                Image(systemName: tool.icon).foregroundStyle(.tint)
-                Text(tool.hit.title).font(.system(size: 18, weight: .medium))
+                LumenBackButton(action: panel.back)
+                Image(systemName: tool.icon)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 24, height: 24)
+                    .background(LumenStyle.primary.gradient, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .accessibilityHidden(true)
+                Text(tool.hit.title).font(.system(size: 17, weight: .semibold))
                 Spacer()
                 if tool == .timestamp {
                     Button("当前时间") {
@@ -27,8 +29,20 @@ struct DeveloperView: View {
                         copied = ""
                         focused = true
                     }.buttonStyle(LumenButton(.secondary))
+                } else if tool == .jwt {
+                    HStack(spacing: 8) {
+                        Button("从剪贴板粘贴") {
+                            if let value = NSPasteboard.general.string(forType: .string) {
+                                input = value
+                            }
+                        }.buttonStyle(LumenButton(.secondary)).controlSize(.small)
+                        if !input.isEmpty {
+                            Button("清空") { input = "" }
+                                .buttonStyle(LumenButton(.secondary)).controlSize(.small)
+                        }
+                    }
                 } else {
-                    LumenSegments(selection: selection, spacing: 10) { modes in
+                    LumenSegments(selection: selection, spacing: 6) { modes in
                         ForEach(options, id: \.self) { option in
                             Button { mode = option } label: {
                                 Text(option.rawValue).lumenSegment(selected: option == selection, in: modes)
@@ -37,12 +51,19 @@ struct DeveloperView: View {
                     }
                 }
             }
-            .buttonStyle(.plain).padding(.horizontal, 16).frame(height: 58).background(WindowDragArea())
+            .buttonStyle(.plain).lumenPageHeader()
             Divider()
-            if tool == .timestamp { timestamps } else { editor }
+            if tool == .timestamp { timestamps }
+            else if tool == .jwt { jwtView }
+            else if tool == .cron { cronView }
+            else { editor }
             HStack {
                 if !error.isEmpty {
-                    Text(error).foregroundStyle(.orange).lineLimit(2).help(error)
+                    Text(error).foregroundStyle(LumenStyle.coral).lineLimit(2).help(error)
+                } else if tool == .jwt {
+                    Label(result == nil ? "仅本机解码，不验证签名也不上传令牌" : "\(result!.title) · 仅本机解码",
+                          systemImage: result == nil ? "lock.shield" : "checkmark.circle")
+                        .foregroundStyle(LumenStyle.secondary)
                 } else {
                     Label(result?.title ?? tool.help, systemImage: result == nil ? "info.circle" : "checkmark.circle")
                         .foregroundStyle(LumenStyle.secondary)
@@ -52,7 +73,9 @@ struct DeveloperView: View {
                     if let result { copy(result.text) }
                 } label: {
                     HStack(spacing: 5) {
-                        Text(!copied.isEmpty && copied == result?.text ? "已复制" : "复制结果")
+                        Text(!copied.isEmpty && copied == result?.text ? "已复制"
+                            : tool == .jwt ? (result?.jwt?.isEncrypted == true ? "复制 Header" : "复制 Payload")
+                            : "复制结果")
                         Text("⌘").lumenKey()
                         Text("↵").lumenKey()
                     }
@@ -63,7 +86,7 @@ struct DeveloperView: View {
         }
         .font(.system(size: 13))
         .modifier(PageMotion(depth: 1, panel: panel))
-        .onAppear { focused = tool == .timestamp }
+        .onAppear { focused = tool == .timestamp || tool == .cron }
         .task(id: [input, mode.rawValue]) {
             result = nil
             copied = ""
@@ -82,10 +105,18 @@ struct DeveloperView: View {
     }
 
     private var options: [DeveloperTool.Mode] {
-        tool == .json ? [.pretty, .compact] : [.auto, .encode, .decode]
+        switch tool {
+        case .json: [.pretty, .compact]
+        case .cron: [.beijing, .utc]
+        default: [.auto, .encode, .decode]
+        }
     }
 
-    private var selection: DeveloperTool.Mode { tool == .json && mode == .auto ? .pretty : mode }
+    private var selection: DeveloperTool.Mode {
+        if tool == .json && mode == .auto { return .pretty }
+        if tool == .cron && mode != .beijing && mode != .utc { return .beijing }
+        return mode
+    }
 
     private var timestamps: some View {
         VStack(spacing: 12) {
@@ -100,12 +131,335 @@ struct DeveloperView: View {
                     Spacer()
                     Button { copy(row.value) } label: {
                         Image(systemName: copied == row.value ? "checkmark" : "doc.on.doc")
-                            .frame(width: 26, height: 28)
-                    }.buttonStyle(.plain).accessibilityLabel("复制" + row.label).help("复制" + row.label)
+                            .foregroundStyle(copied == row.value ? LumenStyle.mint : LumenStyle.ink)
+                            .frame(width: 28, height: 28)
+                    }
+                    .buttonStyle(LumenButton(.icon))
+                    .accessibilityLabel("复制" + row.label).help("复制" + row.label)
                 }.padding(.horizontal, 14).frame(height: 48).lumenCard()
             }
             Spacer(minLength: 0)
         }.padding(22)
+    }
+
+    private var jwtView: some View {
+        let hasClaims = result?.jwt?.claims.isEmpty == false
+        return HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("JWT 令牌").font(.system(size: 12, weight: .semibold)).foregroundStyle(LumenStyle.secondary)
+                PlainTextInput(text: $input, json: false)
+                    .overlay(alignment: .topLeading) {
+                        if input.isEmpty {
+                            Text("粘贴 JWT（支持 Bearer 前缀）")
+                                .foregroundStyle(.tertiary).padding(.leading, 5).allowsHitTesting(false)
+                        }
+                    }
+                    .frame(minHeight: 112, maxHeight: hasClaims ? 112 : .infinity)
+                    .padding(8)
+                    .lumenField(focused: !input.isEmpty)
+                if let jwt = result?.jwt {
+                    let card = VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            let statusTint = jwtStatusColor(jwt.status)
+                            Text(jwt.status.label)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(statusTint)
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(statusTint.opacity(0.14), in: Capsule())
+                                .overlay(Capsule().strokeBorder(statusTint.opacity(0.28), lineWidth: 0.6))
+                            Text(jwt.algorithm)
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(LumenStyle.ink)
+                                .padding(.horizontal, 7).padding(.vertical, 2.5)
+                                .background(Color.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            if let kid = jwt.keyID, !kid.isEmpty {
+                                Text("kid: \(kid)")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(LumenStyle.secondary)
+                                    .lineLimit(1).truncationMode(.middle)
+                            }
+                        }
+                        Text(jwt.status.detail)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(LumenStyle.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if !jwt.claims.isEmpty {
+                            Divider().opacity(0.45)
+                            ForEach(jwt.claims) { claim in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(claim.label)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(LumenStyle.secondary)
+                                    Text(verbatim: claim.value)
+                                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(LumenStyle.ink)
+                                        .textSelection(.enabled)
+                                    if let detail = claim.detail {
+                                        Text(detail)
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(jwtClaimColor(claim.tone))
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(11)
+                    .lumenCard()
+                    if hasClaims {
+                        ScrollView { card }.frame(maxHeight: .infinity)
+                    } else {
+                        card
+                    }
+                } else if !error.isEmpty {
+                    LumenStatusBanner(message: error, kind: .error)
+                }
+            }
+            .frame(width: 278)
+            .padding(14)
+            Divider()
+            ScrollView {
+                if let jwt = result?.jwt {
+                    VStack(alignment: .leading, spacing: 12) {
+                        jwtSection(title: "Header", badge: jwt.type, json: jwt.headerJSON)
+                        if let payload = jwt.payloadJSON {
+                            jwtSection(title: "Payload", badge: "JSON", json: payload)
+                        } else {
+                            LumenStatusBanner(message: "JWE 载荷已加密，无法在无密钥情况下解码。", kind: .warning)
+                        }
+                        if !jwt.isEncrypted {
+                            HStack(spacing: 8) {
+                                Image(systemName: "signature").foregroundStyle(LumenStyle.secondary)
+                                Text(jwt.signatureBytes > 0
+                                     ? "签名段：\(jwt.signatureBytes) 字节（\(jwt.algorithm)）· 未校验密钥"
+                                     : "签名段为空")
+                                    .font(.system(size: 12))
+                                    .foregroundStyle(LumenStyle.secondary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 12).padding(.vertical, 9)
+                            .lumenCard()
+                        }
+                    }
+                    .padding(14)
+                } else {
+                    LumenEmptyState(
+                        symbol: "key.fill",
+                        tint: LumenStyle.accent,
+                        title: input.isEmpty ? "粘贴 JWT 自动解码" : "等待有效 JWT",
+                        subtitle: "支持标准 3 段 JWS、5 段 JWE 及 Bearer 前缀；解析完全在本机完成。"
+                    )
+                    .frame(maxWidth: .infinity, minHeight: 310)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .background(Color.primary.opacity(0.02))
+        }
+    }
+
+    private func jwtSection(title: String, badge: String, json: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(title).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(LumenStyle.ink)
+                Text(badge)
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(LumenStyle.secondary)
+                    .padding(.horizontal, 6).padding(.vertical, 1.5)
+                    .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                Spacer()
+                Button { copy(json) } label: {
+                    Image(systemName: copied == json ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(copied == json ? LumenStyle.mint : LumenStyle.ink)
+                        .frame(width: 26, height: 26)
+                }
+                .buttonStyle(LumenButton(.icon)).controlSize(.small)
+                .accessibilityLabel("复制 \(title)").help("复制 \(title)")
+            }
+            CodeFragment(text: json, language: "JSON")
+                .font(.system(size: 12.5, design: .monospaced))
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(12)
+        .lumenCard()
+    }
+
+    private func jwtStatusColor(_ status: JWTDecoded.Status) -> Color {
+        switch status {
+        case .valid: LumenStyle.mint
+        case .expired: LumenStyle.coral
+        case .notBefore, .invalidDate, .unsecured, .encrypted: LumenStyle.amber
+        case .noExpiry: LumenStyle.accent
+        }
+    }
+
+    private func jwtClaimColor(_ tone: JWTClaim.Tone) -> Color {
+        switch tone {
+        case .good: LumenStyle.mint
+        case .danger: LumenStyle.coral
+        case .warning: LumenStyle.amber
+        case .normal: LumenStyle.secondary
+        }
+    }
+
+    private var cronView: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        TextField("输入 5 段（分 时 日 月 周）或 6 段（含秒）Cron，如 */15 9-18 * * 1-5", text: $input)
+                            .textFieldStyle(.plain)
+                            .focused($focused)
+                            .font(.system(size: 16, weight: .medium, design: .monospaced))
+                            .accessibilityLabel("Cron 表达式")
+                        if !input.isEmpty {
+                            Button { input = ""; focused = true } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 14))
+                                    .foregroundStyle(LumenStyle.secondary)
+                            }
+                            .buttonStyle(.plain).accessibilityLabel("清空")
+                        }
+                    }
+                    .padding(.horizontal, 14).padding(.vertical, 11)
+                    .lumenField(focused: focused)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(CronExpression.presets, id: \.expression) { preset in
+                                let active = input.trimmingCharacters(in: .whitespacesAndNewlines) == preset.expression
+                                Button {
+                                    input = preset.expression
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Text(preset.label).font(.system(size: 11.5, weight: .medium))
+                                        Text(preset.expression).font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(active ? LumenStyle.accent : LumenStyle.secondary)
+                                    }
+                                    .padding(.horizontal, 9).padding(.vertical, 4.5)
+                                    .background(active ? LumenStyle.selection : Color.primary.opacity(0.06), in: LumenStyle.control)
+                                    .overlay(LumenStyle.control.strokeBorder(
+                                        active ? LumenStyle.accent.opacity(0.55) : Color.primary.opacity(0.11),
+                                        lineWidth: 0.7
+                                    ))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
+                if let cron = result?.cron {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 8) {
+                            Text(cron.hasSeconds ? "6 段（含秒）" : "5 段标准")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(LumenStyle.sky)
+                                .padding(.horizontal, 8).padding(.vertical, 2.5)
+                                .background(LumenStyle.sky.opacity(0.14), in: Capsule())
+                            Text(cron.timezoneLabel)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(LumenStyle.secondary)
+                                .padding(.horizontal, 7).padding(.vertical, 2.5)
+                                .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            Spacer()
+                            Text(verbatim: cron.normalized)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(LumenStyle.secondary)
+                                .textSelection(.enabled)
+                        }
+                        Text(verbatim: cron.summary)
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(LumenStyle.ink)
+                            .textSelection(.enabled)
+                        Divider().opacity(0.4)
+                        HStack(spacing: 8) {
+                            ForEach(cron.fields) { field in
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 4) {
+                                        Text(field.name)
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(LumenStyle.secondary)
+                                        Spacer(minLength: 0)
+                                        Text(verbatim: field.token)
+                                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(LumenStyle.accent)
+                                    }
+                                    Text(verbatim: field.meaning)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(LumenStyle.ink)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 9).padding(.vertical, 7)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.primary.opacity(0.055), in: LumenStyle.control)
+                                .overlay(LumenStyle.control.strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.6))
+                            }
+                        }
+                    }
+                    .padding(14)
+                    .lumenCard()
+
+                    if let warning = cron.warning {
+                        LumenStatusBanner(message: warning, kind: .warning)
+                    } else {
+                        VStack(alignment: .leading, spacing: 0) {
+                            HStack {
+                                Text("未来 5 次触发时间（\(cron.timezoneLabel)）")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(LumenStyle.secondary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14).padding(.top, 11).padding(.bottom, 7)
+                            ForEach(cron.nextRuns) { run in
+                                Divider().opacity(0.35)
+                                HStack(spacing: 12) {
+                                    Text("#\(run.index)")
+                                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(LumenStyle.accent)
+                                        .frame(width: 22, alignment: .leading)
+                                    Text(verbatim: run.formatted)
+                                        .font(.system(size: 14, weight: .medium, design: .monospaced))
+                                        .foregroundStyle(LumenStyle.ink)
+                                        .textSelection(.enabled)
+                                    Text(run.weekday)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(LumenStyle.secondary)
+                                    Spacer()
+                                    Text(run.relative)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(LumenStyle.secondary)
+                                        .monospacedDigit()
+                                    Button { copy(run.formatted) } label: {
+                                        Image(systemName: copied == run.formatted ? "checkmark" : "doc.on.doc")
+                                            .font(.system(size: 12, weight: .medium))
+                                            .foregroundStyle(copied == run.formatted ? LumenStyle.mint : LumenStyle.ink)
+                                            .frame(width: 26, height: 26)
+                                    }
+                                    .buttonStyle(LumenButton(.icon)).controlSize(.small)
+                                    .accessibilityLabel("复制触发时间").help("复制触发时间")
+                                }
+                                .padding(.horizontal, 14).frame(height: 36)
+                            }
+                        }
+                        .lumenCard()
+                    }
+                } else if !error.isEmpty {
+                    LumenStatusBanner(message: error, kind: .error)
+                } else {
+                    LumenEmptyState(
+                        symbol: "timer",
+                        tint: LumenStyle.accent,
+                        title: "输入 Cron 表达式或选择上方示例",
+                        subtitle: "支持标准 5 段、带秒 6 段、英文月份/星期缩写（MON-FRI）及 @daily 等快捷宏。"
+                    )
+                    .frame(maxWidth: .infinity, minHeight: 220)
+                }
+            }
+            .padding(.horizontal, 20).padding(.vertical, 14)
+        }
     }
 
     private var editor: some View {
@@ -114,7 +468,9 @@ struct DeveloperView: View {
                 HStack {
                     Text("输入").foregroundStyle(LumenStyle.secondary)
                     Spacer()
-                    Button("清空") { input = "" }.buttonStyle(.plain).disabled(input.isEmpty)
+                    Button("清空") { input = "" }
+                        .buttonStyle(LumenButton(.secondary)).controlSize(.small)
+                        .disabled(input.isEmpty)
                 }.padding(.horizontal, 5)
                 PlainTextInput(text: $input, json: tool == .json)
                     .overlay(alignment: .topLeading) {
@@ -144,7 +500,7 @@ struct DeveloperView: View {
                         }
                     }
                 }.font(.system(size: 14, design: .monospaced))
-            }.frame(maxWidth: .infinity).padding(16).background(Color.primary.opacity(0.025))
+            }.frame(maxWidth: .infinity).padding(16).background(Color.primary.opacity(0.02))
         }
     }
 

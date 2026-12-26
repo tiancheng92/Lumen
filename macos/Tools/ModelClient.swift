@@ -135,13 +135,58 @@ struct ModelClient: Sendable {
         return result
     }
 
-    private final class NoRedirect: NSObject, URLSessionTaskDelegate {
+    struct ResponseTooLarge: LocalizedError {
+        let limit: Int
+        var errorDescription: String? {
+            let size = limit < 1024 * 1024 ? "\(limit / 1024) KiB" : "\(limit / 1024 / 1024) MiB"
+            return "模型服务的响应超过 \(size)，已停止接收。请缩短输入或检查服务配置。"
+        }
+    }
+
+    // Each task has one receiver. Only the session's serial delegate queue mutates data.
+    private final class Receiver: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        let limit: Int
+        let result = AsyncThrowingStream<(Data, HTTPURLResponse), Error>.makeStream()
+        private var data = Data()
+
+        init(limit: Int) { self.limit = limit }
+
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest) async -> URLRequest? { nil }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+                        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
+            if response.expectedContentLength > limit {
+                result.continuation.finish(throwing: ResponseTooLarge(limit: limit))
+                completionHandler(.cancel)
+            } else {
+                completionHandler(.allow)
+            }
+        }
+
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+            guard chunk.count <= limit - data.count else {
+                result.continuation.finish(throwing: ResponseTooLarge(limit: limit))
+                dataTask.cancel()
+                return
+            }
+            data.append(chunk)
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let error { return result.continuation.finish(throwing: error) }
+            guard let http = task.response as? HTTPURLResponse else {
+                return result.continuation.finish(throwing: LumenError("模型服务响应无效。"))
+            }
+            result.continuation.yield((data, http))
+            result.continuation.finish()
+        }
     }
 
     func complete(instruction: String, text: String, purpose: Purpose) async throws -> String {
-        let (data, status) = try await Self.send(request(instruction: instruction, text: text, purpose: purpose))
+        let request = try request(instruction: instruction, text: text, purpose: purpose)
+        let limit = purpose == .connectionTest ? 64 * 1024 : 4 * 1024 * 1024
+        let (data, status) = try await Self.send(request, session: Self.completions, limit: limit)
         return try Self.parse(data, status: status)
     }
 
@@ -149,12 +194,14 @@ struct ModelClient: Sendable {
         var failure: Error = LumenError("无法获取模型列表。")
         for (request, source) in try modelRequests(url: url, key: key) {
             do {
-                let (data, status) = try await send(request)
+                let (data, status) = try await send(request, session: catalog, limit: 8 * 1024 * 1024)
                 let ids = try parseModels(data, status: status)
                 try Task.checkCancellation()
                 return (ids, source)
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let error as ResponseTooLarge {
+                throw error
             } catch {
                 failure = error
             }
@@ -172,22 +219,32 @@ struct ModelClient: Sendable {
         config.httpCookieStorage = nil
         config.timeoutIntervalForRequest = timeout
         config.timeoutIntervalForResource = timeout * 2
-        return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+        return URLSession(configuration: config)
     }
 
-    private static func send(_ request: URLRequest) async throws -> (Data, Int) {
+    static func send(_ request: URLRequest, session: URLSession, limit: Int) async throws -> (Data, Int) {
+        let (data, response) = try await sendResponse(request, session: session, limit: limit)
+        return (data, response.statusCode)
+    }
+
+    static func sendResponse(_ request: URLRequest, session: URLSession, limit: Int) async throws -> (Data, HTTPURLResponse) {
         try Task.checkCancellation()
-        let session = request.httpMethod == "GET" ? catalog : completions
-        let data: Data, response: URLResponse
+        let receiver = Receiver(limit: limit)
+        let task = session.dataTask(with: request)
+        task.delegate = receiver
+        task.resume()
+        defer { task.cancel() }
         do {
-            (data, response) = try await session.data(for: request)
+            for try await result in receiver.result.stream {
+                try Task.checkCancellation()
+                return result
+            }
+            throw CancellationError()
         } catch {
-            if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+            if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+            if error is ResponseTooLarge || error is LumenError { throw error }
             if (error as? URLError)?.code == .timedOut { throw LumenError("模型请求超时，请稍后重试。") }
             throw LumenError("无法连接模型服务，请检查网络和 API 地址。")
         }
-        try Task.checkCancellation()
-        guard let http = response as? HTTPURLResponse else { throw LumenError("模型服务响应无效。") }
-        return (data, http.statusCode)
     }
 }

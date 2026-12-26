@@ -1,3 +1,4 @@
+import CoreImage.CIFilterBuiltins
 import SwiftUI
 
 struct PanelAppearance: Equatable {
@@ -41,6 +42,13 @@ struct PanelAppearance: Equatable {
 }
 
 enum LumenStyle {
+    static func qrCode(_ url: URL) -> CGImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(url.absoluteString.utf8)
+        guard let image = filter.outputImage else { return nil }
+        return CIContext().createCGImage(image, from: image.extent)
+    }
+
     static let openDuration = 0.20
     static let closeDuration = 0.15
     static let pageDuration = 0.20
@@ -356,7 +364,9 @@ extension NSView {
     }
 }
 
-private struct PanelGlass: NSViewRepresentable {
+struct PanelGlass: NSViewRepresentable {
+    var radius: CGFloat = LumenStyle.panelRadius
+
     func makeNSView(context: Context) -> NSVisualEffectView {
         let glass = NSVisualEffectView()
         glass.material = .hudWindow
@@ -364,13 +374,168 @@ private struct PanelGlass: NSViewRepresentable {
         glass.state = .active
         glass.appearance = NSAppearance(named: .darkAqua)
         glass.wantsLayer = true
-        glass.layer?.cornerRadius = LumenStyle.panelRadius
+        glass.layer?.cornerRadius = radius
         glass.layer?.cornerCurve = .continuous
         glass.layer?.masksToBounds = true
         return glass
     }
 
-    func updateNSView(_ view: NSVisualEffectView, context: Context) {}
+    func updateNSView(_ view: NSVisualEffectView, context: Context) {
+        if view.layer?.cornerRadius != radius { view.layer?.cornerRadius = radius }
+    }
+}
+
+struct LumenBackButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "chevron.left")
+                .font(.system(size: 15, weight: .semibold))
+                .frame(width: 30, height: 30)
+        }
+        .buttonStyle(LumenButton(.icon))
+        .accessibilityLabel("返回")
+        .help("返回  Esc")
+    }
+}
+
+enum LumenBannerKind {
+    case error, warning, info, success
+
+    var icon: String {
+        switch self {
+        case .error: "exclamationmark.circle.fill"
+        case .warning: "exclamationmark.triangle.fill"
+        case .info: "info.circle.fill"
+        case .success: "checkmark.circle.fill"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .error: LumenStyle.coral
+        case .warning: LumenStyle.amber
+        case .info: LumenStyle.accent
+        case .success: LumenStyle.mint
+        }
+    }
+}
+
+struct LumenStatusBanner: View {
+    let message: String
+    var kind: LumenBannerKind = .warning
+
+    var body: some View {
+        HStack(spacing: 7) {
+            Image(systemName: kind.icon)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(kind.tint)
+            Text(verbatim: message)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(LumenStyle.ink)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 11).padding(.vertical, 7)
+        .background(kind.tint.opacity(0.11), in: LumenStyle.control)
+        .overlay(LumenStyle.control.strokeBorder(kind.tint.opacity(0.26), lineWidth: 0.7))
+    }
+}
+
+struct LumenEmptyState<Action: View>: View {
+    let symbol: String
+    var tint: Color = LumenStyle.secondary
+    let title: String
+    var subtitle: String? = nil
+    var loading: Bool = false
+    @ViewBuilder var action: () -> Action
+
+    init(symbol: String, tint: Color = LumenStyle.secondary, title: String, subtitle: String? = nil,
+         loading: Bool = false, @ViewBuilder action: @escaping () -> Action = { EmptyView() }) {
+        self.symbol = symbol
+        self.tint = tint
+        self.title = title
+        self.subtitle = subtitle
+        self.loading = loading
+        self.action = action
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            if loading {
+                ProgressView().controlSize(.small)
+            } else {
+                ZStack {
+                    Circle()
+                        .fill(tint.opacity(0.14))
+                        .frame(width: 50, height: 50)
+                        .overlay(Circle().strokeBorder(tint.opacity(0.24), lineWidth: 0.8))
+                    Image(systemName: symbol)
+                        .font(.system(size: 21, weight: .medium))
+                        .foregroundStyle(tint)
+                }
+                .accessibilityHidden(true)
+            }
+            Text(verbatim: title)
+                .font(.system(size: 14.5, weight: .semibold))
+                .foregroundStyle(loading ? LumenStyle.secondary : LumenStyle.ink)
+                .multilineTextAlignment(.center)
+            if let subtitle, !subtitle.isEmpty {
+                Text(verbatim: subtitle)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(LumenStyle.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 320)
+            }
+            action()
+        }
+        .padding(.horizontal, 24)
+    }
+}
+
+private struct LumenRowStyle: ViewModifier {
+    let selected: Bool
+    let accentBar: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                LumenStyle.control.fill(LumenStyle.rowSelection)
+                    .opacity(selected ? 1 : hovered ? 0.36 : 0)
+                    .overlay(alignment: .leading) {
+                        if accentBar && selected {
+                            Capsule().fill(LumenStyle.spectrum).frame(width: 3, height: 20)
+                                .shadow(color: LumenStyle.accent.opacity(0.55), radius: 3)
+                                .transition(.scale(scale: 0.4).combined(with: .opacity))
+                        }
+                    }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: selected)
+                    .animation(reduceMotion ? nil : LumenStyle.feedback, value: hovered)
+            }
+            .contentShape(Rectangle())
+            .onHover { hovered = $0 }
+    }
+}
+
+private struct LumenFieldStyle: ViewModifier {
+    let focused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        content
+            .background(Color.primary.opacity(focused ? 0.08 : 0.05), in: LumenStyle.control)
+            .overlay(
+                LumenStyle.control.strokeBorder(
+                    focused ? LumenStyle.accent.opacity(0.65) : Color.primary.opacity(0.13),
+                    lineWidth: 0.85
+                )
+                .allowsHitTesting(false)
+            )
+            .animation(reduceMotion ? nil : LumenStyle.feedback, value: focused)
+    }
 }
 
 struct PageMotion: ViewModifier {
@@ -425,11 +590,24 @@ extension View {
     }
 
     func lumenKey() -> some View {
-        font(.system(size: 11, weight: .medium))
+        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+        return font(.system(size: 11, weight: .medium))
             .padding(.horizontal, 4).frame(minWidth: 18).frame(height: 18)
-            .background(.foreground.opacity(0.09), in: RoundedRectangle(cornerRadius: 5))
-            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(.foreground.opacity(0.18), lineWidth: 0.6))
+            .background(.foreground.opacity(0.09), in: shape)
+            .overlay(shape.strokeBorder(.foreground.opacity(0.18), lineWidth: 0.6))
             .opacity(0.88)
+    }
+
+    func lumenPageHeader() -> some View {
+        padding(.horizontal, 16).frame(height: 61).background(WindowDragArea())
+    }
+
+    func lumenRow(selected: Bool, accentBar: Bool = false) -> some View {
+        modifier(LumenRowStyle(selected: selected, accentBar: accentBar))
+    }
+
+    func lumenField(focused: Bool = false) -> some View {
+        modifier(LumenFieldStyle(focused: focused))
     }
 
     func lumenFooter() -> some View {

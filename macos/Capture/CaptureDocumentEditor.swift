@@ -3,6 +3,7 @@ import AppKit
 final class CaptureDocumentEditor: NSView {
     private let image: CGImage
     private let usable: CGRect
+    private let backButton = CaptureButton(frame: .zero)
     private let pin = CaptureButton(frame: .zero)
     private let rotate = CaptureButton(frame: .zero)
     private let enhance = CaptureButton(frame: .zero)
@@ -26,30 +27,44 @@ final class CaptureDocumentEditor: NSView {
         appearance = NSAppearance(named: .darkAqua)
         setAccessibilityRole(.group)
         setAccessibilityLabel("文档矫正，Tab 切换角点，方向键微调，E 切换文字增强，回车置顶识字，Esc 取消")
-        let margin: CGFloat = 28
-        func add(_ button: CaptureButton, _ title: String, _ action: Selector, _ x: CGFloat, _ width: CGFloat) {
-            button.frame = CGRect(x: x, y: 24, width: width, height: 34)
+        func add(_ button: CaptureButton, _ title: String, _ action: Selector, _ primary: Bool = false) {
             button.title = title
-            button.font = .systemFont(ofSize: 13, weight: .medium)
+            button.font = .systemFont(ofSize: 13, weight: primary ? .semibold : .medium)
+            button.primary = primary
+            button.secondary = !primary
             button.refusesFirstResponder = true
             button.target = self
             button.action = action
             addSubview(button)
             button.refresh()
         }
-        add(CaptureButton(frame: .zero), "重新框选", #selector(back), margin, 86)
-        add(enhance, "文字增强  E", #selector(toggleEnhancement), usable.maxX - margin - 354, 102)
+        add(backButton, "重新框选", #selector(back))
+        add(enhance, "文字增强  E", #selector(toggleEnhancement))
         enhance.toolTip = "增强黑白文字对比度，关闭后保留原色"
         enhance.selected = false
         enhance.isEnabled = false
-        add(rotate, "顺时针旋转  R", #selector(rotatePage), usable.maxX - margin - 240, 108)
-        add(pin, "置顶识字  ↵", #selector(finish), usable.maxX - margin - 120, 120)
+        add(rotate, "顺时针旋转  R", #selector(rotatePage))
+        add(pin, "置顶识字  ↵", #selector(finish), true)
         pin.toolTip = "置顶后覆盖清晰文字，按空格对照矫正原图"
-        pin.primary = true
         rotate.isEnabled = false
         pin.isEnabled = false
         loupe.isHidden = true
         addSubview(loupe)
+        layoutControls()
+    }
+
+    override func layout() {
+        super.layout()
+        layoutControls()
+    }
+
+    private func layoutControls() {
+        let margin: CGFloat = 28
+        let y: CGFloat = 20
+        backButton.frame = CGRect(x: margin, y: y, width: 88, height: 34)
+        pin.frame = CGRect(x: usable.maxX - margin - 122, y: y, width: 122, height: 34)
+        rotate.frame = CGRect(x: pin.frame.minX - 10 - 112, y: y, width: 112, height: 34)
+        enhance.frame = CGRect(x: rotate.frame.minX - 10 - 106, y: y, width: 106, height: 34)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -219,54 +234,153 @@ final class CaptureDocumentEditor: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
-        NSColor(LumenStyle.background).setFill()
+        CaptureChrome.background.setFill()
         bounds.fill()
+
+        // Luminous header top wash matching LumenStyle.headerLight.
+        if let wash = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                 colors: [LumenStyle.blue.withAlphaComponent(0.11).cgColor,
+                                          CaptureChrome.sky.withAlphaComponent(0.035).cgColor,
+                                          NSColor.clear.cgColor] as CFArray,
+                                 locations: [0, 0.45, 1]) {
+            context.drawLinearGradient(wash,
+                                       start: CGPoint(x: bounds.minX, y: usable.maxY),
+                                       end: CGPoint(x: bounds.maxX, y: usable.maxY - 96), options: [])
+        }
+
+        // Subtle footer hairline divider.
+        NSColor.white.withAlphaComponent(0.10).setFill()
+        CGRect(x: 0, y: 68, width: bounds.width, height: 0.7).fill()
+
         func label(_ text: String, x: CGFloat, y: CGFloat, size: CGFloat = 13, secondary: Bool = false, trailing: Bool = false) {
             let title = NSAttributedString(string: text, attributes: [
                 .font: NSFont.systemFont(ofSize: size, weight: secondary ? .regular : .semibold),
-                .foregroundColor: NSColor.white.withAlphaComponent(secondary ? 0.7 : 1)
+                .foregroundColor: NSColor.white.withAlphaComponent(secondary ? 0.72 : 0.98)
             ])
             title.draw(at: CGPoint(x: x - (trailing ? title.size().width : 0), y: y - title.size().height / 2))
         }
-        label("文档矫正", x: 28, y: usable.maxY - 39, size: 20)
-        label(hint, x: 130, y: usable.maxY - 39, secondary: true)
-        label("Esc  取消", x: usable.maxX - 28, y: usable.maxY - 39, secondary: true, trailing: true)
-        if usable.width >= 720 {
-            label("Tab 切换角点    ·    方向键微调", x: 134, y: 41, secondary: true)
+        label("文档矫正", x: 28, y: usable.maxY - 38, size: 20)
+        label(hint, x: 126, y: usable.maxY - 38, secondary: true)
+
+        let escCancelText = NSAttributedString(string: "取消", attributes: [
+            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+            .foregroundColor: NSColor.white.withAlphaComponent(0.72)
+        ])
+        let cancelWidth = ceil(escCancelText.size().width)
+        let escX = usable.maxX - 28 - cancelWidth - 36
+        _ = CaptureChrome.drawKeycapPill("Esc", at: CGPoint(x: escX, y: usable.maxY - 46.5))
+        escCancelText.draw(at: CGPoint(x: usable.maxX - 28 - cancelWidth, y: usable.maxY - 38 - escCancelText.size().height / 2))
+
+        if usable.width >= 760 {
+            var hx: CGFloat = 132
+            let hy: CGFloat = 28.5
+            hx += CaptureChrome.drawKeycapPill("Tab", at: CGPoint(x: hx, y: hy)) + 6
+            let t1 = NSAttributedString(string: "切换角点", attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                .foregroundColor: NSColor.white.withAlphaComponent(0.72)
+            ])
+            t1.draw(at: CGPoint(x: hx, y: 37 - t1.size().height / 2))
+            hx += ceil(t1.size().width) + 14
+            hx += CaptureChrome.drawKeycapPill("↑↓←→", at: CGPoint(x: hx, y: hy)) + 6
+            let t2 = NSAttributedString(string: "微调", attributes: [
+                .font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                .foregroundColor: NSColor.white.withAlphaComponent(0.72)
+            ])
+            t2.draw(at: CGPoint(x: hx, y: 37 - t2.size().height / 2))
         }
+
         for right in [false, true] {
             let rect = panel(right)
-            let card = NSBezierPath(roundedRect: rect, xRadius: 16, yRadius: 16)
-            NSColor(LumenStyle.surface).setFill()
-            card.fill()
-            NSColor.white.withAlphaComponent(0.12).setStroke()
-            card.stroke()
+            let cardPath = CaptureChrome.continuousPath(in: rect, radius: 16)
+            context.saveGState()
+            context.addPath(cardPath)
+            context.clip()
+            if let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                     colors: [CaptureChrome.surface.cgColor,
+                                              CaptureChrome.surface.withAlphaComponent(0.72).cgColor] as CFArray,
+                                     locations: [0, 1]) {
+                context.drawLinearGradient(grad,
+                                           start: CGPoint(x: rect.minX, y: rect.maxY),
+                                           end: CGPoint(x: rect.maxX, y: rect.minY), options: [])
+            }
+            context.restoreGState()
+            context.saveGState()
+            context.addPath(CaptureChrome.continuousPath(in: rect.insetBy(dx: 0.4, dy: 0.4), radius: 15.6))
+            context.setStrokeColor(NSColor.white.withAlphaComponent(0.16).cgColor)
+            context.setLineWidth(0.8)
+            context.strokePath()
+            context.restoreGState()
+
             let title = enhance.selected ? "文字增强" : "原色矫正"
             label(right ? title : "原图", x: rect.minX + 20, y: rect.maxY - 25, size: 14)
-            guard let bitmap = right ? preview : image else { continue }
+            guard let bitmap = right ? preview : image else {
+                if right {
+                    let placeholder = NSAttributedString(string: "正在生成矫正预览…", attributes: [
+                        .font: NSFont.systemFont(ofSize: 13, weight: .medium),
+                        .foregroundColor: NSColor.white.withAlphaComponent(0.55)
+                    ])
+                    let ps = placeholder.size()
+                    placeholder.draw(at: CGPoint(x: rect.midX - ps.width / 2, y: rect.midY - ps.height / 2))
+                }
+                continue
+            }
             let size = "\(bitmap.width) × \(bitmap.height) px"
             label(size, x: rect.maxX - 20, y: rect.maxY - 25, size: 12, secondary: true, trailing: true)
+            let target = fit(bitmap, in: imageArea(right))
+            context.saveGState()
+            context.setShadow(offset: CGSize(width: 0, height: -4), blur: 14,
+                              color: NSColor.black.withAlphaComponent(0.40).cgColor)
+            context.setFillColor(NSColor.black.cgColor)
+            context.fill(target)
+            context.restoreGState()
             context.interpolationQuality = .high
-            context.draw(bitmap, in: fit(bitmap, in: imageArea(right)))
+            context.draw(bitmap, in: target)
         }
+
         let points = corners.map(point)
         context.saveGState()
         context.addRect(sourceRect)
         context.addLines(between: points)
         context.closePath()
-        context.setFillColor(NSColor.black.withAlphaComponent(0.58).cgColor)
+        context.setFillColor(NSColor.black.withAlphaComponent(0.50).cgColor)
         context.fillPath(using: .evenOdd)
+
+        // Show subtle rule-of-thirds perspective guides while adjusting corners.
+        if dragging && points.count == 4 {
+            func lerp(_ a: CGPoint, _ b: CGPoint, _ t: CGFloat) -> CGPoint {
+                CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t)
+            }
+            context.setStrokeColor(NSColor.white.withAlphaComponent(0.28).cgColor)
+            context.setLineWidth(0.75)
+            for t in [CGFloat(1) / 3, CGFloat(2) / 3] {
+                context.move(to: lerp(points[0], points[1], t))
+                context.addLine(to: lerp(points[3], points[2], t))
+                context.move(to: lerp(points[0], points[3], t))
+                context.addLine(to: lerp(points[1], points[2], t))
+            }
+            context.strokePath()
+        }
+
+        // Dual-contrast quadrilateral outline.
         context.addLines(between: points)
         context.closePath()
-        context.setLineWidth(2)
+        context.setLineWidth(3.2)
+        context.setStrokeColor(NSColor.black.withAlphaComponent(0.45).cgColor)
+        context.strokePath()
+        context.addLines(between: points)
+        context.closePath()
+        context.setLineWidth(1.8)
         context.setStrokeColor(LumenStyle.blue.cgColor)
         context.strokePath()
+
         for (i, p) in points.enumerated() {
-            let dot = CGRect(x: p.x - 7, y: p.y - 7, width: 14, height: 14)
-            context.setFillColor(i == active ? LumenStyle.primaryBlue.cgColor : NSColor.white.cgColor)
-            context.fillEllipse(in: dot)
-            context.setStrokeColor(i == active ? NSColor.white.cgColor : LumenStyle.primaryBlue.cgColor)
-            context.strokeEllipse(in: dot)
+            CaptureChrome.drawHandle(
+                at: p,
+                radius: i == active ? 7.5 : 6.5,
+                ringColor: i == active ? CaptureChrome.sky : LumenStyle.blue,
+                ringWidth: i == active ? 2.2 : 1.7,
+                hollow: true
+            )
         }
         context.restoreGState()
     }

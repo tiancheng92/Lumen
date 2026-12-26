@@ -12,9 +12,9 @@ struct PasswordView: View {
         let count = fields?.count ?? rows.count
         return VStack(spacing: 0) {
             HStack(spacing: 12) {
-                icon("chevron.left", "返回", "Esc", flow.back)
+                LumenBackButton(action: flow.back)
                 if fields != nil {
-                    Text("选择要复制的字段").font(.system(size: 18, weight: .medium))
+                    Text("选择要复制的字段").font(.system(size: 17, weight: .semibold))
                     Spacer()
                 } else {
                     TextField("搜索 1Password 条目", text: $flow.query)
@@ -22,7 +22,7 @@ struct PasswordView: View {
                         .disabled(flow.actions.isPresented)
                     icon("arrow.clockwise", "刷新", "⌘R", { flow.refresh() }).disabled(flow.busy)
                 }
-            }.padding(.horizontal, 14).frame(height: 55).background(WindowDragArea())
+            }.lumenPageHeader()
             Divider()
             Group {
                 if let fields {
@@ -32,8 +32,9 @@ struct PasswordView: View {
                     HStack(spacing: 0) {
                         VStack(spacing: 0) {
                             category(count)
+                            Divider().opacity(0.5)
                             list(rows: rows, fields: nil)
-                        }.frame(width: 288).background(.black.opacity(scheme == .dark ? 0.12 : 0.025))
+                        }.frame(width: 288).background(Color.primary.opacity(0.02))
                         Divider()
                         if rows.indices.contains(flow.index) { detail(rows[flow.index]) }
                         else { empty }
@@ -72,7 +73,7 @@ struct PasswordView: View {
                     ForEach(0..<(fields?.count ?? rows.count), id: \.self) { index in
                         row(fields == nil ? rows[index] : nil, field: fields?[index], at: index).id(index)
                     }
-                }.padding(.horizontal, 8).padding(.bottom, 8)
+                }.padding(.horizontal, 8).padding(.top, 6).padding(.bottom, 8)
             }.onChange(of: flow.index, initial: true) { _, index in proxy.scrollTo(index) }
         }
     }
@@ -89,18 +90,19 @@ struct PasswordView: View {
                     .foregroundStyle(LumenStyle.secondary)
                 Button("取消读取", action: flow.cancelLoading).buttonStyle(LumenButton(.secondary))
             } else if flow.fields == nil && flow.error == nil && (!flow.query.isEmpty || flow.loginFilter != nil) {
-                Image(systemName: "magnifyingglass").font(.system(size: 28))
-                Text("没有匹配的条目").foregroundStyle(LumenStyle.secondary)
+                LumenEmptyState(symbol: "magnifyingglass", title: "没有匹配的条目", subtitle: "试试搜索站点名、用户名或保险库")
             } else {
-                Image(systemName: flow.error == nil ? "lock.shield" : "exclamationmark.circle")
-                    .font(.system(size: 32)).foregroundStyle(flow.error == nil ? LumenStyle.accent : Color.orange)
-                Text(verbatim: flow.error ?? (flow.fields == nil ? "没有可用的登录或密码条目" : "没有可复制的字段"))
-                    .multilineTextAlignment(.center)
-                HStack(spacing: 10) {
-                    if flow.fields == nil {
-                        Button(flow.error == nil ? "刷新" : "重试") { flow.refresh(useCache: flow.error != nil) }.buttonStyle(LumenButton(.primary))
-                    }
-                    Button("打开 1Password", action: flow.openApp).buttonStyle(LumenButton(.secondary))
+                LumenEmptyState(
+                    symbol: flow.error == nil ? "lock.shield" : "exclamationmark.circle",
+                    tint: flow.error == nil ? LumenStyle.accent : LumenStyle.amber,
+                    title: flow.error ?? (flow.fields == nil ? "没有可用的登录或密码条目" : "没有可复制的字段")
+                ) {
+                    HStack(spacing: 10) {
+                        if flow.fields == nil {
+                            Button(flow.error == nil ? "刷新" : "重试") { flow.refresh(useCache: flow.error != nil) }.buttonStyle(LumenButton(.primary))
+                        }
+                        Button("打开 1Password", action: flow.openApp).buttonStyle(LumenButton(.secondary))
+                    }.padding(.top, 4)
                 }
             }
         }.padding(.horizontal, 28).frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -108,20 +110,25 @@ struct PasswordView: View {
 
     private func badge(_ item: PasswordItem, size: CGFloat) -> some View {
         // Local initials keep vault domains out of network requests.
-        let palette: [Color] = [.blue, .mint, .purple, .orange, .pink, .teal, .indigo]
+        let palette: [Color] = [LumenStyle.sky, LumenStyle.mint, Color(red: 0.71, green: 0.63, blue: 1),
+                                LumenStyle.amber, LumenStyle.coral, .teal, LumenStyle.accent]
         let name = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let seed = name.utf8.reduce(0) { ($0 * 31 + Int($1)) % palette.count }
         let color = palette[seed]
+        let shape = RoundedRectangle(cornerRadius: size * 0.25, style: .continuous)
         return ZStack {
-            RoundedRectangle(cornerRadius: size * 0.23, style: .continuous)
-                .fill(color.opacity(0.34)).background(.white, in: RoundedRectangle(cornerRadius: size * 0.23, style: .continuous))
+            shape.fill(color.opacity(scheme == .dark ? 0.22 : 0.16))
+                .overlay(shape.strokeBorder(color.opacity(scheme == .dark ? 0.42 : 0.30), lineWidth: 0.8))
             if item.login && !name.isEmpty {
-                Text(verbatim: String(name.prefix(2))).font(.system(size: size * 0.41, weight: .bold, design: .rounded))
+                Text(verbatim: String(name.prefix(2))).font(.system(size: size * 0.40, weight: .bold, design: .rounded))
                     .lineLimit(1).minimumScaleFactor(0.8)
             } else {
-                Image(systemName: "key.fill").font(.system(size: size * 0.43))
+                Image(systemName: "key.fill").font(.system(size: size * 0.42, weight: .medium))
             }
-        }.frame(width: size, height: size).foregroundStyle(.black.opacity(0.78)).accessibilityHidden(true)
+        }
+        .frame(width: size, height: size)
+        .foregroundStyle(scheme == .dark ? color : color.opacity(0.95))
+        .accessibilityHidden(true)
     }
 
     private func row(_ item: PasswordItem?, field: String?, at index: Int) -> some View {
@@ -132,7 +139,7 @@ struct PasswordView: View {
                     if let item { badge(item, size: 32) }
                     else { Image(systemName: "text.alignleft").foregroundStyle(LumenStyle.accent) }
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(verbatim: field ?? item?.title ?? "").font(.system(size: 15, weight: .medium))
+                        Text(verbatim: field ?? item?.title ?? "").font(.system(size: 14.5, weight: .medium))
                         if let item {
                             Text(verbatim: [item.username, item.host].compactMap { $0 }.first { !$0.isEmpty } ?? item.vaultName)
                                 .font(.system(size: 12)).foregroundStyle(LumenStyle.secondary)
@@ -143,7 +150,7 @@ struct PasswordView: View {
             if item == nil { icon("doc.on.doc", "复制字段", "", { flow.copyField(index) }) }
         }
         .lineLimit(1).truncationMode(.middle).padding(.horizontal, 10).frame(height: item == nil ? 42 : 54)
-        .background(selected ? LumenStyle.primary.opacity(scheme == .dark ? 0.45 : 0.18) : .clear, in: LumenStyle.control)
+        .lumenRow(selected: selected, accentBar: true)
         .disabled(flow.busy)
         .overlay {
             if item != nil && !flow.busy {
@@ -226,13 +233,23 @@ struct PasswordView: View {
 
     private func footer(_ item: PasswordItem?) -> some View {
         let fields = flow.fields
-        let hint = fields == nil ? "⌥⌘C 复制密码" : "仅显示字段名称"
-        let message = flow.error ?? (flow.message.isEmpty ? hint : flow.message)
         let fill = item?.canFill == true
         return HStack(spacing: 10) {
             if flow.busy { ProgressView().controlSize(.small) }
-            Text(verbatim: message).foregroundStyle(flow.error == nil ? LumenStyle.secondary : Color.orange)
-                .help(message).lineLimit(1)
+            if let error = flow.error {
+                Text(verbatim: error).foregroundStyle(LumenStyle.coral).help(error).lineLimit(1)
+            } else if !flow.message.isEmpty {
+                Text(verbatim: flow.message).foregroundStyle(LumenStyle.secondary).help(flow.message).lineLimit(1)
+            } else if fields == nil {
+                HStack(spacing: 4) {
+                    Text("⌥").lumenKey()
+                    Text("⌘").lumenKey()
+                    Text("C").lumenKey()
+                    Text("复制密码").foregroundStyle(LumenStyle.secondary)
+                }
+            } else {
+                Text("仅显示字段名称").foregroundStyle(LumenStyle.secondary)
+            }
             Spacer(minLength: 4)
             if item != nil || fields?.indices.contains(flow.index) == true {
                 Button(action: flow.performPrimary) {

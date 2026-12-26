@@ -30,12 +30,12 @@ enum WidgetKind: String, CaseIterable, Codable, Identifiable {
 
     var tint: Color {
         switch self {
-        case .schedule, .nextEvent: .red
-        case .weather: .cyan
-        case .codex: .mint
-        case .playing: .pink
-        case .cpu: .green
-        case .memory: .purple
+        case .schedule, .nextEvent: LumenStyle.coral
+        case .weather: LumenStyle.sky
+        case .codex: LumenStyle.mint
+        case .playing: Color(red: 0.71, green: 0.63, blue: 1)
+        case .cpu: Color(red: 0.42, green: 0.85, blue: 0.62)
+        case .memory: LumenStyle.amber
         }
     }
 }
@@ -112,6 +112,8 @@ final class Widgets {
     private(set) var layout: WidgetLayout
     let codex: CodexUsage
     private var cachedWeather: WeatherReading?
+    @ObservationIgnored private(set) var startupAccess: Task<Void, Never>?
+    @ObservationIgnored private var checkedAccess = false
     var error: String?
 
     init(store: Store) throws {
@@ -129,6 +131,30 @@ final class Widgets {
         let weatherData = try store.get("weather_cache")
         if let saved = try? JSONDecoder().decode(WeatherReading.self, from: Data(weatherData.utf8)), saved.valid {
             cachedWeather = saved
+        }
+    }
+
+    func checkStartupAccess(active: Bool,
+                            calendar: @escaping @MainActor () async -> Void = { await AgendaAccess.shared.requestIfNeeded() },
+                            media: @escaping @MainActor () async -> Void = { await NowPlayingWidget.requestAccessIfNeeded() }) {
+        guard !checkedAccess else { return }
+        guard active else {
+            startupAccess?.cancel()
+            startupAccess = nil
+            return
+        }
+        guard startupAccess == nil else { return }
+        startupAccess = Task { [weak self] in
+            // Wait for the opening animation before asking the system for access.
+            do { try await Task.sleep(for: .seconds(LumenStyle.openDuration)) }
+            catch { return }
+            guard let self, !Task.isCancelled else { return }
+            if !layout.enabled.isDisjoint(with: [.schedule, .nextEvent]) { await calendar() }
+            guard !Task.isCancelled else { return }
+            if layout.enabled.contains(.playing) { await media() }
+            guard !Task.isCancelled else { return }
+            checkedAccess = true
+            startupAccess = nil
         }
     }
 

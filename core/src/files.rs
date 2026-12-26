@@ -32,7 +32,7 @@ impl Entry {
     fn new(name: &str, directory: bool) -> Option<Self> {
         // Only a single filename component is stored, never a full path.
         let name_len = u16::try_from(name.len()).ok()?;
-        let mut text = name.to_lowercase();
+        let mut text = super::folded(name);
         let mask = byte_mask(&text);
         let lowercase_chars = text.chars().count().min(u8::MAX as usize) as u8;
         // Store a differing lowercase spelling after the original in the same allocation.
@@ -276,13 +276,23 @@ impl FileIndex {
                 }
                 roots.push(path.clone());
             }
-            let cache = cache.map(|path| Snapshot::new(path, &roots, &blocked));
+            let mut cache = cache.map(Snapshot::new);
             if roots.is_empty() || Arc::strong_count(&state) == 1 {
                 if let Some(cache) = cache {
                     cache.clear(&state);
                 }
                 State::edit(&state).scanning = false;
                 return;
+            }
+            // Only stat inherited rule files. Watching their parents would subscribe to all of /.
+            let mut parents = BTreeMap::new();
+            for parent in roots.iter().flat_map(|root| root.ancestors().skip(1)) {
+                parents
+                    .entry(parent)
+                    .or_insert_with(|| snapshot::rules(parent));
+            }
+            if let Some(cache) = &mut cache {
+                cache.set_scope(&roots, &blocked, &parents);
             }
             // Subscribe first so a rename during the initial walk is not lost.
             let scopes = roots.clone();
@@ -342,33 +352,37 @@ impl FileIndex {
             }
             State::edit(&state).scanning = false;
 
-            let mut pending = false;
             let mut next_save = Instant::now();
+            let mut save_at: Option<Instant> = None;
+            let mut check_at = Instant::now();
             loop {
-                // Coalesce bursts and never rewrite a large snapshot for every file event.
-                let first = if pending {
-                    let delay = next_save
-                        .saturating_duration_since(Instant::now())
-                        .max(Duration::from_secs(2));
-                    match rx.recv_timeout(delay) {
-                        Ok(event) => event,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if let Some(cache) = &cache {
-                                cache.save(&state);
-                            }
-                            next_save = Instant::now() + Duration::from_secs(60);
-                            pending = false;
-                            continue;
+                let deadline = save_at.map_or(check_at, |save| save.min(check_at));
+                let first =
+                    match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                        Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Ok(event) => {
+                            thread::sleep(Duration::from_millis(80));
+                            Some(event)
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    };
+                let mut changed = BTreeSet::new();
+                if Instant::now() >= check_at {
+                    for (&parent, last) in &mut parents {
+                        let current = snapshot::rules(parent);
+                        if current != *last {
+                            *last = current;
+                            changed.extend(roots.iter().filter(|r| r.starts_with(parent)).cloned());
                         }
                     }
-                } else {
-                    rx.recv().ok().flatten()
-                };
-                let Some(first) = first else { return };
-                thread::sleep(Duration::from_millis(80));
-                let mut changed = BTreeSet::new();
-                for event in std::iter::once(Some(first)).chain(rx.try_iter()) {
+                    if !changed.is_empty()
+                        && let Some(cache) = &mut cache
+                    {
+                        cache.set_scope(&roots, &blocked, &parents);
+                    }
+                    check_at = Instant::now() + Duration::from_secs(1);
+                }
+                for event in first.into_iter().chain(rx.try_iter()) {
                     let Some(event) = event else { return };
                     let Ok(event) = event else {
                         State::edit(&state).errors += 1;
@@ -376,12 +390,20 @@ impl FileIndex {
                     };
                     changed.extend(event.paths);
                 }
-                if changed.is_empty() {
-                    continue;
+                if !changed.is_empty() {
+                    refresh(&state, &roots, &blocked, changed);
+                    State::edit(&state).revision += 1;
+                    // Coalesce bursts and never rewrite a large snapshot for every file event.
+                    save_at = cache
+                        .as_ref()
+                        .map(|_| next_save.max(Instant::now() + Duration::from_secs(2)));
+                } else if save_at.is_some_and(|time| time <= Instant::now()) {
+                    if let Some(cache) = &cache {
+                        cache.save(&state);
+                    }
+                    next_save = Instant::now() + Duration::from_secs(60);
+                    save_at = None;
                 }
-                refresh(&state, &roots, &blocked, changed);
-                pending = cache.is_some();
-                State::edit(&state).revision += 1;
             }
         };
         let failed = Arc::downgrade(&index.state);
@@ -463,7 +485,7 @@ impl FileIndex {
                 folded.push_str(parent);
                 folded.make_ascii_lowercase();
             } else {
-                folded = parent.to_lowercase();
+                folded = super::folded(parent);
             }
             // A path term either matches inside the parent or crosses its final slash.
             if term.find(folded.as_bytes()).is_none() {
@@ -843,6 +865,38 @@ mod tests {
     }
 
     #[test]
+    fn canonical_path_matches_return_the_original_spelling() {
+        let mut state = State::default();
+        let paths = ["/ガイド/café.txt", "/カ\u{3099}イト\u{3099}/cafe\u{301}.md"];
+        for path in paths {
+            state.insert(path, false);
+        }
+        let index = FileIndex {
+            state: Arc::new(RwLock::new(state)),
+            stop: mpsc::channel().0,
+        };
+        for term in [
+            "CAFÉ",
+            "cafe\u{301}",
+            "ガイド/café",
+            "カ\u{3099}イト\u{3099}/cafe\u{301}",
+        ] {
+            let hits = crate::search(
+                &crate::Catalog::default(),
+                Some(&index),
+                &crate::folded(term),
+                2,
+                10,
+                0,
+            );
+            assert_eq!(hits.len(), 2);
+            for path in paths {
+                assert!(hits.iter().any(|hit| hit.path == path));
+            }
+        }
+    }
+
+    #[test]
     fn folded_paths_and_recent_files_keep_original_names_and_order() {
         let mut state = State::default();
         for path in [
@@ -1083,6 +1137,41 @@ mod tests {
         assert!(configure(&[], &[]));
         assert!(!crate::lumen_status().scanning);
         assert!(crate::FILES.read().unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn inherited_ignore_changes_refresh_selected_children_only() {
+        let dir = std::env::temp_dir().join(format!("lumen-parents-{}", std::process::id()));
+        let project = dir.join("project");
+        let rule = project.join(".gitignore");
+        let a = project.join("a");
+        let b = project.join("b");
+        let other = dir.join("other");
+        for folder in [&a, &b, &other] {
+            fs::create_dir_all(folder).unwrap();
+            fs::write(folder.join("old.tmp"), []).unwrap();
+        }
+        fs::create_dir_all(project.join(".git/info")).unwrap();
+        fs::write(project.join("outside"), []).unwrap();
+        let index = FileIndex::start(
+            vec![a, b, other],
+            Exclusions::new(vec![], vec![]).unwrap(),
+            None,
+            false,
+        );
+        let visible = [("old.tmp", false); 3];
+        wait_for(&index, &visible);
+        fs::write(&rule, "*.tmp\n").unwrap();
+        wait_for(&index, &visible[..1]);
+        let replacement = project.join("new");
+        fs::write(&replacement, "/b/*.tmp\n").unwrap();
+        fs::rename(replacement, &rule).unwrap();
+        wait_for(&index, &visible[..2]);
+        fs::remove_file(&rule).unwrap();
+        wait_for(&index, &visible);
+        assert_eq!(index.status().errors, 0);
+        drop(index);
         fs::remove_dir_all(dir).unwrap();
     }
 

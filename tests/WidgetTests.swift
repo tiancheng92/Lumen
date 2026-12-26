@@ -1,6 +1,6 @@
 import SwiftUI
 
-@MainActor func testWidgets() throws {
+@MainActor func testWidgets() async throws {
     try testMediaCard()
     try testCodexUsage()
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -11,6 +11,30 @@ import SwiftUI
     try store.set("widget_layout", legacy)
     let widgets = try Widgets(store: store)
     let original = widgets.layout
+    var calls: [String] = []
+    func check(_ active: Bool) {
+        widgets.checkStartupAccess(active: active, calendar: { calls.append("calendar") }, media: { calls.append("media") })
+    }
+    check(false)
+    precondition(widgets.startupAccess == nil)
+    check(true)
+    let delayed = widgets.startupAccess
+    check(false)
+    await delayed?.value
+    precondition(calls.isEmpty)
+    widgets.checkStartupAccess(active: true, calendar: {
+        calls.append("paused")
+        check(false)
+    }, media: { preconditionFailure("Media check ran after suspension") })
+    await widgets.startupAccess?.value
+    try widgets.save { $0.items.removeAll { $0.kind == .nextEvent } }
+    check(true)
+    check(true)
+    await widgets.startupAccess?.value
+    check(false)
+    check(true)
+    precondition(widgets.startupAccess == nil && calls == ["paused", "media"])
+    try widgets.save { $0 = original }
     precondition(original.visible && original.items.map(\.kind) == [.weather, .nextEvent, .playing])
     precondition(original.enabled == [.weather, .nextEvent, .playing] && original.scrollStops.isEmpty)
     var strip = original

@@ -31,7 +31,9 @@ struct ClipboardView: View {
             toolbar.background(WindowDragArea())
             Divider()
             ZStack {
-                if history.results.isEmpty && history.searching {
+                if history.loading && history.results.isEmpty {
+                    ProgressView("正在加载剪贴板历史…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if history.results.isEmpty && history.searching {
                     ProgressView("正在搜索…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if history.browsing && history.results.isEmpty { empty }
                 else if cards { timeline }
@@ -52,11 +54,7 @@ struct ClipboardView: View {
     private var toolbar: some View {
         HStack(spacing: 12) {
             if history.browsing && panel.canGoBackToSearch {
-                Button { panel.back() } label: {
-                    Image(systemName: "chevron.left").font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(LumenStyle.secondary).frame(width: 26, height: 34)
-                        .contentShape(Rectangle())
-                }.accessibilityLabel("返回搜索").help("返回搜索  Esc")
+                LumenBackButton { panel.back() }
             }
             Image(systemName: "clipboard").font(.system(size: 18, weight: .medium))
                 .foregroundStyle(LumenStyle.spectrum).frame(width: 22).accessibilityHidden(true).allowsHitTesting(false)
@@ -80,21 +78,29 @@ struct ClipboardView: View {
                 }
             } label: { Text(history.kind?.title ?? "全部类型") }
                 .frame(width: 93).menuStyle(.borderlessButton)
-                .tint(.primary)
+                .tint(LumenStyle.ink)
+                .padding(.horizontal, 8).frame(height: 28)
+                .background(Color.primary.opacity(0.065), in: LumenStyle.control)
+                .overlay(LumenStyle.control.strokeBorder(Color.primary.opacity(0.11), lineWidth: 0.7))
             Divider().frame(height: 18)
             Button {
                 panel.updateClipboard { try history.setStyle(cards ? .list : .cards) }
                 panel.displayHistory()
             } label: {
                 Image(systemName: cards ? "list.bullet.rectangle" : "rectangle.split.3x1")
-                    .font(.system(size: 16)).frame(width: 24, height: 28)
-            }.accessibilityLabel(cards ? "切换到 Raycast 列表" : "切换到 Paste 卡片")
-                .help(cards ? "切换到 Raycast 列表" : "切换到 Paste 卡片")
-            Button { panel.launcher.showSettings(.clipboard) } label: { Image(systemName: "gearshape").font(.system(size: 15)) }
-                .help("剪贴板设置  ⌘,").accessibilityLabel("剪贴板设置")
+                    .font(.system(size: 15, weight: .medium)).frame(width: 30, height: 30)
+            }
+            .buttonStyle(LumenButton(.icon))
+            .accessibilityLabel(cards ? "切换到 Raycast 列表" : "切换到 Paste 卡片")
+            .help(cards ? "切换到 Raycast 列表" : "切换到 Paste 卡片")
+            Button { panel.launcher.showSettings(.clipboard) } label: {
+                Image(systemName: "gearshape").font(.system(size: 14, weight: .medium)).frame(width: 30, height: 30)
+            }
+            .buttonStyle(LumenButton(.icon))
+            .help("剪贴板设置  ⌘,").accessibilityLabel("剪贴板设置")
         }
         .buttonStyle(.plain).font(.system(size: 13, weight: .medium))
-        .padding(.leading, 16).padding(.trailing, 20).frame(height: cards ? 55 : 61)
+        .padding(.leading, 16).padding(.trailing, 16).frame(height: cards ? 56 : 61)
     }
 
     private var emptyTitle: String {
@@ -106,22 +112,26 @@ struct ClipboardView: View {
 
     private var empty: some View {
         let first = history.clips.isEmpty
-        return VStack(spacing: 11) {
-            Image(systemName: first ? "clipboard" : "magnifyingglass").font(.system(size: 30)).foregroundStyle(LumenStyle.secondary)
-            Text(emptyTitle).font(.system(size: 17, weight: .semibold))
+        return LumenEmptyState(
+            symbol: first ? "clipboard" : "magnifyingglass",
+            tint: first ? LumenStyle.accent : LumenStyle.secondary,
+            title: emptyTitle,
+            subtitle: first
+                ? (history.enabled ? "复制文字、图片或文件后，就可以在这里查找和复用。" : "从开启时开始记录，内容加密保存在本机。可随时暂停或清空。")
+                : nil
+        ) {
             if first {
-                Text(history.enabled ? "复制文字、图片或文件后，就可以在这里查找和复用。" : "从开启时开始记录，内容加密保存在本机。可随时暂停或清空。")
-                    .foregroundStyle(.secondary)
                 if !history.enabled {
                     Button { panel.updateClipboard { try history.setEnabled(true) } } label: {
                         Text("开启记录")
-                    }.buttonStyle(LumenButton(.primary)).controlSize(.large)
+                    }.buttonStyle(LumenButton(.primary)).controlSize(.large).padding(.top, 4)
                 }
             } else {
                 Button("查看全部历史") { history.query = ""; history.kind = nil; history.pinnedOnly = false }
-                    .buttonStyle(LumenButton(.primary))
+                    .buttonStyle(LumenButton(.primary)).padding(.top, 4)
             }
-        }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func listRow(_ item: ClipSummary) -> some View {
@@ -130,14 +140,14 @@ struct ClipboardView: View {
             if item.kind == .image || item.kind == .color {
                 ClipContent(clip: item, history: history, presentation: .icon)
                     .frame(width: 28, height: 28)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             } else {
                 Image(systemName: item.kind.symbol)
                     .foregroundStyle(.white)
                     .frame(width: 28, height: 28)
                     .background(item.kind.cardHeader)
                     .background(LumenStyle.surface)
-                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(verbatim: item.title).font(.system(size: 14, weight: .medium))
@@ -148,12 +158,7 @@ struct ClipboardView: View {
             if item.pinned { Image(systemName: "pin.fill").foregroundStyle(.tint) }
         }
         .padding(.horizontal, 9).frame(height: 48)
-        .background {
-            if selected {
-                LumenStyle.control.fill(LumenStyle.rowSelection)
-                    .overlay(alignment: .leading) { Capsule().fill(LumenStyle.spectrum).frame(width: 3, height: 22) }
-            }
-        }
+        .lumenRow(selected: selected, accentBar: true)
         .modifier(ClipActions(clip: item, panel: panel, history: history))
     }
 
@@ -178,9 +183,22 @@ struct ClipboardView: View {
             Divider()
             if let item = selection {
                 VStack(alignment: .leading, spacing: 14) {
-                    HStack {
+                    HStack(spacing: 8) {
                         Label(item.kind.title, systemImage: item.kind.symbol).foregroundStyle(LumenStyle.secondary)
                         Spacer()
+                        if item.kind == .image {
+                            Button { panel.openCutout(item) } label: {
+                                Label("一键抠图", systemImage: "wand.and.stars")
+                            }
+                            .buttonStyle(LumenButton(.secondary)).controlSize(.small)
+                            .help("使用 Vision 分离主体并去除背景")
+                        } else if !item.text.isEmpty && item.kind != .files && item.kind != .color {
+                            Button { panel.redact(item, copy: false) } label: {
+                                Label("隐私脱敏", systemImage: "eye.slash")
+                            }
+                            .buttonStyle(LumenButton(.secondary)).controlSize(.small)
+                            .help("脱敏敏感信息并预览")
+                        }
                         if item.pinned { Label("已置顶", systemImage: "pin.fill").foregroundStyle(.secondary) }
                     }.font(.system(size: 13, weight: .medium))
                     ClipContent(clip: item, history: history, presentation: .preview).id(item.id)
@@ -236,6 +254,8 @@ struct ClipboardView: View {
         HStack(spacing: 15) {
             if let error = history.error {
                 Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.orange).help(error)
+            } else if history.loading {
+                Label("正在加载历史…", systemImage: "clock").foregroundStyle(.secondary)
             } else if history.searching {
                 Label("正在搜索…", systemImage: "magnifyingglass").foregroundStyle(.secondary)
             } else {
@@ -256,10 +276,14 @@ struct ClipboardView: View {
                 let canPaste = panel.canPaste
                 Button { panel.updateClipboard { try history.pin(item) } } label: {
                     Label(item.pinned ? "取消置顶" : "置顶", systemImage: item.pinned ? "pin.slash" : "pin")
-                }.help("⌘ .")
+                }
+                .buttonStyle(LumenButton(.secondary)).controlSize(.small)
+                .help("⌘ .")
                 Button { panel.updateClipboard { try history.delete(item) } } label: {
-                    Image(systemName: "trash").frame(width: 20, height: 22)
-                }.help("删除记录  ⌘⌫").accessibilityLabel("删除记录")
+                    Image(systemName: "trash").frame(width: 26, height: 26)
+                }
+                .buttonStyle(LumenButton(.icon)).controlSize(.small)
+                .help("删除记录  ⌘⌫").accessibilityLabel("删除记录")
                 HStack(spacing: 10) {
                     Button { panel.use(item) } label: {
                         HStack(spacing: 6) {
@@ -358,6 +382,13 @@ private struct ClipActions: ViewModifier {
                 Button("复制") { panel.use(clip, copyOnly: true) }
                 if !clip.text.isEmpty {
                     Button(canPaste ? "粘贴为纯文本" : "复制为纯文本") { panel.use(clip, plain: true) }
+                    if clip.kind != .files && clip.kind != .image && clip.kind != .color {
+                        Button("脱敏后复制") { panel.redact(clip, copy: true) }
+                        Button("隐私脱敏预览…") { panel.redact(clip, copy: false) }
+                    }
+                }
+                if clip.kind == .image {
+                    Button("一键抠图去背景…") { panel.openCutout(clip) }
                 }
                 Divider()
                 Button(clip.pinned ? "取消置顶" : "置顶") { panel.updateClipboard { try history.pin(clip) } }

@@ -59,7 +59,7 @@ enum LauncherKey: UInt32, CaseIterable {
 
     func saved(in store: Store) throws -> Shortcut? {
         let raw = try store.get(setting)
-        if self == .lockScreen && raw.isEmpty { return nil }
+        if self != .search && raw.isEmpty { return nil }
         guard let shortcut = Shortcut(rawValue: raw) else {
             throw LumenError(self == .search ? "请在菜单栏重新选择唤起快捷键。" : "快捷键配置无效，请重新录制。")
         }
@@ -76,6 +76,19 @@ enum LauncherKey: UInt32, CaseIterable {
         case .ocr: Shortcut(key: kVK_ANSI_O, flags: controlKey | cmdKey)!
         case .document: Shortcut(key: kVK_ANSI_D, flags: controlKey | cmdKey)!
         case .recording: Shortcut(key: kVK_ANSI_R, flags: controlKey | cmdKey)!
+        }
+    }
+
+    var displayTitle: String {
+        switch self {
+        case .search: "搜索窗口"
+        case .clipboard: "剪贴板历史"
+        case .capture: "截图"
+        case .imageTranslation: "画框翻译"
+        case .lockScreen: "锁定屏幕"
+        case .ocr: "框选 OCR"
+        case .document: "文档矫正"
+        case .recording: "录屏"
         }
     }
 
@@ -174,10 +187,18 @@ struct Shortcut: Equatable, Sendable {
         var list: Unmanaged<CFArray>?
         guard CopySymbolicHotKeys(&list) == noErr,
               let entries = list?.takeRetainedValue() as? [[String: Any]] else { return false }
+        let fnNavKeys = Set(Self.functionKeys + [
+            kVK_LeftArrow, kVK_RightArrow, kVK_UpArrow, kVK_DownArrow,
+            kVK_Home, kVK_End, kVK_PageUp, kVK_PageDown, kVK_ForwardDelete
+        ])
+        let stripFnMask = fnNavKeys.contains(Int(keyCode))
+        let ignoreMask = UInt32(kEventKeyModifierFnMask | kEventKeyModifierNumLockMask)
         return entries.contains {
-            $0[kHISymbolicHotKeyEnabled as String] as? Bool == true &&
-            $0[kHISymbolicHotKeyCode as String] as? UInt32 == keyCode &&
-            $0[kHISymbolicHotKeyModifiers as String] as? UInt32 == modifiers
+            guard $0[kHISymbolicHotKeyEnabled as String] as? Bool == true,
+                  $0[kHISymbolicHotKeyCode as String] as? UInt32 == keyCode,
+                  let rawMods = $0[kHISymbolicHotKeyModifiers as String] as? UInt32 else { return false }
+            let effectiveMods = stripFnMask ? (rawMods & ~ignoreMask) : rawMods
+            return effectiveMods == modifiers
         }
     }
 

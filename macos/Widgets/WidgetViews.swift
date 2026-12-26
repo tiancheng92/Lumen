@@ -18,7 +18,7 @@ private struct WidgetTile: View {
     @State private var hovered = false
 
     var body: some View {
-        let accent = kind == .playing ? LumenStyle.accent : kind.tint
+        let accent = kind.tint
         content
             .font(.system(size: 12, weight: .medium))
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -51,8 +51,6 @@ private struct WidgetTile: View {
         switch kind {
         case .weather:
             WeatherWidget(widgets: widgets, preview: preview)
-                .padding(.horizontal, 10)
-                .contentShape(Rectangle())
                 .onTapGesture(perform: openWeather)
                 .accessibilityAction(named: "打开天气 App", openWeather)
         case .schedule, .nextEvent: AgendaWidget(schedule: kind == .schedule, preview: preview)
@@ -61,23 +59,34 @@ private struct WidgetTile: View {
         case .cpu, .memory:
             if let top = processes {
                 let cpu = kind == .cpu
-                VStack(spacing: 2) {
-                    if top.isEmpty { Text("暂时无法读取进程").foregroundStyle(.secondary) }
+                VStack(alignment: .leading, spacing: 2) {
+                    if top.isEmpty {
+                        HStack(spacing: 4) {
+                            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10.5))
+                            Text("暂时无法读取进程")
+                        }
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(LumenStyle.amber)
+                    }
                     ForEach(top, id: \.pid) { item in
                         HStack(spacing: 4) {
                             Image(systemName: kind.symbol).foregroundStyle(kind.tint)
-                            Text(verbatim: item.name).truncationMode(.tail)
+                            Text(verbatim: item.name).foregroundStyle(LumenStyle.ink).truncationMode(.tail)
                             Text("PID \(String(item.pid))").monospacedDigit().minimumScaleFactor(0.85)
-                                .foregroundStyle(.secondary).layoutPriority(-1)
+                                .foregroundStyle(LumenStyle.secondary).layoutPriority(-1)
                             Spacer(minLength: 0)
                             Text(cpu ? String(format: "%.1f%%", item.cpu) : "\(item.kilobytes / 1024) MiB")
+                                .foregroundStyle(LumenStyle.ink)
                                 .monospacedDigit().fixedSize().layoutPriority(1)
                                 .contentTransition(.numericText())
                         }.help("\(item.name) · PID \(item.pid)")
                     }
                 }.font(.system(size: 11)).lineLimit(1).widgetRow()
             } else {
-                Label("正在读取进程…", systemImage: kind.symbol).foregroundStyle(.secondary).padding(.horizontal, 10)
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在读取进程…").font(.system(size: 12)).foregroundStyle(LumenStyle.secondary)
+                }.widgetRow()
             }
         }
     }
@@ -189,6 +198,7 @@ struct WidgetManager: View {
     @State private var editingWeather = false
     @State private var city: String
     @State private var processes: [WidgetKind: [ProcessStat]] = [:]
+    @FocusState private var cityFocused: Bool
 
     init(panel: SearchPanel) {
         self.panel = panel
@@ -199,46 +209,53 @@ struct WidgetManager: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Button(action: panel.back) { Image(systemName: "chevron.left").frame(width: 20, height: 28) }
-                    .buttonStyle(.plain).accessibilityLabel("返回")
+            HStack(spacing: 10) {
+                LumenBackButton(action: panel.back)
+                Image(systemName: "square.grid.2x2.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(LumenStyle.accent)
+                    .frame(width: 24, height: 24)
+                    .background(LumenStyle.accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .accessibilityHidden(true)
                 Text("管理小组件").font(.system(size: 17, weight: .semibold))
                 Spacer()
-                Toggle("在所有搜索标签中显示", isOn: widgets.visibility).toggleStyle(.switch).tint(LumenStyle.primary).controlSize(.small)
-            }.padding(.horizontal, 22).frame(height: 50).background(WindowDragArea())
+                Toggle("在所有搜索标签中显示", isOn: widgets.visibility)
+                    .toggleStyle(.switch).tint(LumenStyle.primary).controlSize(.small)
+            }
+            .lumenPageHeader()
             VStack(spacing: 0) {
                 HStack(spacing: 10) {
                     Image(nsImage: LumenMark.template(size: 22))
                     Text("搜索应用、文件或文件夹").font(.system(size: 17))
                     Spacer()
-                }.foregroundStyle(.secondary).frame(height: 47).padding(.horizontal, 8)
+                }.foregroundStyle(LumenStyle.secondary).frame(height: 46).padding(.horizontal, 8)
                 if widgets.layout.items.isEmpty {
                     Label("从下方选择要显示的小组件", systemImage: "plus.circle.dashed")
-                        .foregroundStyle(.secondary).frame(height: 64)
+                        .foregroundStyle(LumenStyle.secondary).frame(height: 64)
                 } else {
                     WidgetStrip(widgets: widgets, selection: $selected)
                 }
             }
             .padding([.horizontal, .bottom], 8)
             .frame(maxWidth: 750)
-            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 20))
-            .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(Color.primary.opacity(0.12)).allowsHitTesting(false))
+            .background(LumenStyle.cardSurface.opacity(0.6), in: LumenStyle.card)
+            .overlay(LumenStyle.card.strokeBorder(LumenStyle.rim.opacity(0.65), lineWidth: 0.8).allowsHitTesting(false))
             .padding(.horizontal, 22)
-            controls.frame(height: 46).padding(.horizontal, 25)
-            Divider()
+            controls.frame(height: 48).padding(.horizontal, 22)
+            Divider().opacity(0.55)
             ScrollView {
                 if editingWeather {
                     weatherEditor.padding(22)
                 } else {
-                    gallery.padding(.horizontal, 23).padding(.vertical, 14)
+                    gallery.padding(.horizontal, 22).padding(.vertical, 16)
                 }
             }.modifier(PageMotion(depth: editingWeather ? 2 : 1, panel: panel))
             HStack {
                 if let error = widgets.error {
-                    Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                    Label(error, systemImage: "exclamationmark.triangle.fill").foregroundStyle(LumenStyle.amber)
                 } else {
                     Text(editingWeather ? "修改城市后，点按“应用城市”生效" : "点按图库卡片添加或移除，拖动上方卡片排序")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(LumenStyle.secondary)
                 }
                 Spacer()
                 Button(action: panel.back) {
@@ -256,28 +273,63 @@ struct WidgetManager: View {
     @ViewBuilder private var controls: some View {
         if let selected, let index = widgets.layout.items.firstIndex(where: { $0.kind == selected }) {
             let items = widgets.layout.items
-            HStack(spacing: 12) {
-                Label(selected.title, systemImage: selected.symbol).lineLimit(1)
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Image(systemName: selected.symbol).foregroundStyle(selected.tint)
+                    Text(selected.title).fontWeight(.medium).lineLimit(1)
+                }
                 Spacer()
                 if editingWeather {
                     Button("返回图库") { editingWeather = false }
+                        .buttonStyle(LumenButton(.secondary)).controlSize(.small)
                 } else {
-                    if selected == .weather { Button("设置…") { editingWeather = true } }
-                    Picker("大小", selection: Binding(get: { items[index].size }, set: { size in
-                        widgets.update { $0.items[index].size = size }
-                    })) {
-                        ForEach(WidgetItem.Size.allCases, id: \.self) { size in Text(size.title).tag(size) }
-                    }.pickerStyle(.segmented).frame(width: 160)
-                    Button { move(index, -1) } label: { Image(systemName: "arrow.left") }
+                    if selected == .weather {
+                        Button("设置…") { editingWeather = true }
+                            .buttonStyle(LumenButton(.secondary)).controlSize(.small)
+                    }
+                    let currentSize = items[index].size
+                    LumenSegments(selection: currentSize, spacing: 2) { group in
+                        ForEach(WidgetItem.Size.allCases, id: \.self) { size in
+                            Button {
+                                widgets.update { $0.items[index].size = size }
+                            } label: {
+                                Text(size.title)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .frame(minWidth: 32)
+                                    .lumenSegment(selected: currentSize == size, in: group)
+                            }
+                            .buttonStyle(.plain).focusable(false)
+                        }
+                    }
+                    .padding(2)
+                    .background(Color.primary.opacity(0.06), in: LumenStyle.control)
+                    .overlay(LumenStyle.control.strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.6).allowsHitTesting(false))
+                    HStack(spacing: 4) {
+                        Button { move(index, -1) } label: {
+                            Image(systemName: "arrow.left").font(.system(size: 12, weight: .medium))
+                        }
+                        .buttonStyle(LumenButton(.icon)).controlSize(.small)
                         .disabled(index == 0).help("向左移动").accessibilityLabel("向左移动")
-                    Button { move(index, 1) } label: { Image(systemName: "arrow.right") }
+                        Button { move(index, 1) } label: {
+                            Image(systemName: "arrow.right").font(.system(size: 12, weight: .medium))
+                        }
+                        .buttonStyle(LumenButton(.icon)).controlSize(.small)
                         .disabled(index + 1 == items.count).help("向右移动").accessibilityLabel("向右移动")
-                    Button { toggle(selected) } label: { Image(systemName: "minus.circle") }
+                        Button { toggle(selected) } label: {
+                            Image(systemName: "minus.circle")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(LumenStyle.coral)
+                        }
+                        .buttonStyle(LumenButton(.icon)).controlSize(.small)
                         .help("移除小组件").accessibilityLabel("移除小组件")
+                    }
                 }
-            }.controlSize(.small)
+            }
         } else {
-            Text("选择小组件调整大小和位置").foregroundStyle(.secondary)
+            HStack {
+                Text("选择小组件调整大小和位置").foregroundStyle(LumenStyle.secondary)
+                Spacer()
+            }
         }
     }
 
@@ -295,44 +347,59 @@ struct WidgetManager: View {
     }
 
     private var gallery: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 18), count: 3), spacing: 15) {
+        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 18), count: 3), spacing: 16) {
             ForEach(WidgetKind.allCases) { kind in
                 let added = widgets.layout.items.contains { $0.kind == kind }
-                Button { toggle(kind) } label: {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Image(systemName: kind.symbol).foregroundStyle(kind.tint)
-                            Text(kind.title).lineLimit(1)
-                            Spacer()
-                            Image(systemName: added ? "checkmark.circle.fill" : "plus.circle")
-                                .foregroundStyle(added ? LumenStyle.accent : .secondary)
-                        }.font(.system(size: 12, weight: .medium)).padding(.horizontal, 4)
-                        WidgetTile(widgets: widgets, kind: kind, preview: true, processes: processes[kind])
-                            .allowsHitTesting(false)
-                            .overlay(WidgetTile.shape
-                                .strokeBorder(added ? LumenStyle.accent.opacity(0.55) : .clear, lineWidth: 1.5))
-                    }.contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel((added ? "移除" : "添加") + kind.title)
+                WidgetGalleryCard(widgets: widgets, kind: kind, added: added, processes: processes[kind]) {
+                    toggle(kind)
+                }
             }
         }
     }
 
     private var weatherEditor: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(WidgetKind.weather.title).font(.headline)
-            HStack {
-                TextField("城市名称", text: $city).textFieldStyle(.roundedBorder)
-                    .onSubmit(applyCity)
-                Button("应用城市", action: applyCity).buttonStyle(LumenButton(.primary))
-                    .disabled(city.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            SettingsSection(title: "天气设置", topSpacing: 0,
+                            footer: "按城市查询 Open-Meteo 天气，不使用系统定位。") {
+                HStack(spacing: 10) {
+                    TextField("城市名称", text: $city)
+                        .textFieldStyle(.plain)
+                        .focused($cityFocused)
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .lumenField(focused: cityFocused)
+                        .onSubmit(applyCity)
+                    Button("应用城市", action: applyCity)
+                        .buttonStyle(LumenButton(.primary))
+                        .disabled(city.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .padding(.vertical, 12)
+                Divider()
+                HStack(spacing: 12) {
+                    settingsCaption("温度单位", "在天气小组件中显示摄氏度或华氏度。")
+                    Spacer(minLength: 8)
+                    let fahrenheit = widgets.layout.fahrenheit
+                    LumenSegments(selection: fahrenheit, spacing: 2) { group in
+                        Button {
+                            widgets.update { $0.fahrenheit = false }
+                        } label: {
+                            Text("摄氏度 °C").font(.system(size: 12.5, weight: .medium))
+                                .lumenSegment(selected: !fahrenheit, in: group)
+                        }.buttonStyle(.plain).focusable(false)
+                        Button {
+                            widgets.update { $0.fahrenheit = true }
+                        } label: {
+                            Text("华氏度 °F").font(.system(size: 12.5, weight: .medium))
+                                .lumenSegment(selected: fahrenheit, in: group)
+                        }.buttonStyle(.plain).focusable(false)
+                    }
+                    .padding(3)
+                    .background(Color.primary.opacity(0.06), in: LumenStyle.control)
+                    .overlay(LumenStyle.control.strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.6).allowsHitTesting(false))
+                }
+                .padding(.vertical, 10)
+                .frame(minHeight: SettingsLayout.rowHeight)
             }
-            Picker("温度单位", selection: Binding(get: { widgets.layout.fahrenheit }, set: { value in
-                widgets.update { $0.fahrenheit = value }
-            })) {
-                Text("摄氏度 °C").tag(false)
-                Text("华氏度 °F").tag(true)
-            }.pickerStyle(.segmented).frame(width: 270)
-            Text("按城市查询 Open-Meteo 天气，不使用系统定位。").foregroundStyle(.secondary)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -340,6 +407,38 @@ struct WidgetManager: View {
         let value = city.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { return }
         widgets.update { $0.city = value }
+    }
+}
+
+private struct WidgetGalleryCard: View {
+    let widgets: Widgets
+    let kind: WidgetKind
+    let added: Bool
+    let processes: [ProcessStat]?
+    let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: kind.symbol).foregroundStyle(kind.tint)
+                    Text(kind.title).foregroundStyle(LumenStyle.ink).lineLimit(1)
+                    Spacer()
+                    Image(systemName: added ? "checkmark.circle.fill" : "plus.circle")
+                        .foregroundStyle(added ? LumenStyle.accent : hovered ? LumenStyle.ink : LumenStyle.secondary)
+                }.font(.system(size: 12, weight: .medium)).padding(.horizontal, 4)
+                WidgetTile(widgets: widgets, kind: kind, preview: true, processes: processes)
+                    .allowsHitTesting(false)
+                    .overlay(WidgetTile.shape
+                        .strokeBorder(added ? LumenStyle.accent.opacity(0.65) : hovered ? LumenStyle.accent.opacity(0.35) : .clear,
+                                      lineWidth: added ? 1.5 : 1))
+            }
+            .contentShape(Rectangle())
+            .animation(reduceMotion ? nil : LumenStyle.feedback, value: hovered)
+            .onHover { hovered = $0 }
+        }.buttonStyle(.plain).accessibilityLabel((added ? "移除" : "添加") + kind.title)
     }
 }
 
@@ -355,24 +454,27 @@ struct WidgetSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("显示小组件").font(.headline)
-                    Text("所有搜索标签都显示小组件。输入文字时收起，关闭后保留布局。").foregroundStyle(.secondary)
+            SettingsSection(title: "小组件显示与管理", topSpacing: 0) {
+                HStack(spacing: 12) {
+                    settingsCaption("显示小组件", "所有搜索标签都显示小组件。输入文字时收起，关闭后保留布局。")
+                    Spacer(minLength: 8)
+                    Toggle("显示小组件", isOn: widgets.visibility).labelsHidden().toggleStyle(.switch).tint(LumenStyle.primary)
                 }
-                Spacer()
-                Toggle("显示小组件", isOn: widgets.visibility).labelsHidden().toggleStyle(.switch).tint(LumenStyle.primary)
-            }.padding(16).lumenCard()
-            HStack {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("管理小组件").font(.headline)
-                    Text("添加、排序、调整大小或更改小组件设置。").foregroundStyle(.secondary)
+                .padding(.vertical, 10)
+                .frame(minHeight: SettingsLayout.rowHeight)
+                Divider()
+                HStack(spacing: 12) {
+                    settingsCaption("管理小组件", "添加、排序、调整大小或更改小组件设置。")
+                    Spacer(minLength: 8)
+                    Button("管理…") { launcher.panel?.showWidgets() }
+                        .buttonStyle(LumenButton(.primary))
+                        .controlSize(.large)
                 }
-                Spacer()
-                Button("管理…") { launcher.panel?.showWidgets() }.buttonStyle(LumenButton(.primary)).controlSize(.large)
-            }.padding(16).lumenCard()
+                .padding(.vertical, 10)
+                .frame(minHeight: SettingsLayout.rowHeight)
+            }
             if let error = widgets.error {
-                Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                settingsNotice(error, kind: .warning)
             }
         }.font(.system(size: 13))
     }

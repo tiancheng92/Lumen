@@ -2,6 +2,7 @@ import AppKit
 
 // A display can wake while the Mac is still locked or another user is active.
 struct SessionActivity {
+    static var current: Self { Self(CGSessionCopyCurrentDictionary() as? [String: Any]) }
     static let workspaceEvents = [
         NSWorkspace.willSleepNotification: NSWorkspace.didWakeNotification,
         NSWorkspace.screensDidSleepNotification: NSWorkspace.screensDidWakeNotification,

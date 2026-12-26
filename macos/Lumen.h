@@ -18,6 +18,10 @@ char *lumen_search(const char *query, uint8_t scope, uintptr_t limit, uint64_t t
 char *lumen_uninstall_scan(const char *request);
 typedef struct ClipQuery ClipQuery;
 typedef struct { uint64_t bits[4]; } LumenClipMask;
+// UTF-8 may contain NUL. Release each nonempty result exactly once, with its original length.
+typedef struct { uint8_t *bytes; uintptr_t length; } LumenClipText;
+LumenClipText lumen_clip_text(const uint8_t *bytes, uintptr_t length, bool lowercase);
+void lumen_clip_text_free(LumenClipText text);
 LumenClipMask lumen_clip_mask(const uint8_t *bytes, uintptr_t length);
 bool lumen_clip_candidate(LumenClipMask mask, const ClipQuery *query);
 ClipQuery *lumen_clip_query(const char *text);

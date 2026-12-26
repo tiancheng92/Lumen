@@ -229,26 +229,36 @@ struct WeatherWidget: View {
                 } else if let report = widgets.weather {
                     weather(report, compact: compact, error: error)
                 } else if let error {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 6) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(error.rawValue).font(.system(size: 12, weight: .medium))
-                            Text(city).font(.system(size: 11)).foregroundStyle(.secondary)
+                            HStack(spacing: 4) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 10.5))
+                                Text(error.rawValue)
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundStyle(LumenStyle.amber)
+                            Text(city).font(.system(size: 11)).foregroundStyle(LumenStyle.secondary)
                         }.lineLimit(1)
                         Spacer(minLength: 0)
                         Button(action: retryNow) {
                             Label("重试", systemImage: "arrow.clockwise")
-                                .frame(minHeight: 36).contentShape(Rectangle())
-                        }.buttonStyle(.plain).fixedSize().controlSize(.small).focusable(false)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(LumenStyle.accent)
+                                .padding(.horizontal, 7).frame(minHeight: 26)
+                                .background(LumenStyle.accent.opacity(0.12), in: Capsule())
+                        }.buttonStyle(.plain).fixedSize().focusable(false)
                     }
                 } else {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text("正在获取天气").font(.system(size: 12)).foregroundStyle(.secondary)
+                        Text("正在获取天气…").font(.system(size: 12)).foregroundStyle(LumenStyle.secondary)
                     }
                 }
             }
             .frame(width: area.size.width, height: area.size.height, alignment: .center)
         }
+        .widgetRow()
         .searchTask(id: "\(preview)-\(retry)-\(city)") {
             guard !preview else { return }
             let requested = city
@@ -275,9 +285,10 @@ struct WeatherWidget: View {
         func degrees(_ value: Double) -> String { "\(WeatherReading.degrees(value, fahrenheit: fahrenheit))°" }
         let condition = report.condition
         let temperature = Text(degrees(report.temperature) + (fahrenheit ? "F" : "")).monospacedDigit()
+            .foregroundStyle(LumenStyle.ink)
             .contentTransition(.numericText())
             .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: report.temperature)
-        let city = Text(report.city).fontWeight(.semibold)
+        let city = Text(report.city).fontWeight(.semibold).foregroundStyle(LumenStyle.ink)
         return VStack(spacing: 4) {
             HStack(spacing: 6) {
                 ViewThatFits(in: .horizontal) {
@@ -295,15 +306,15 @@ struct WeatherWidget: View {
                     HStack(spacing: 4) {
                         Image(systemName: condition.symbol).symbolRenderingMode(.multicolor)
                             .font(.system(size: compact ? 13 : 15)).accessibilityHidden(true)
-                        Text(condition.label).font(.system(size: 12, weight: .medium))
+                        Text(condition.label).font(.system(size: 12, weight: .medium)).foregroundStyle(LumenStyle.ink)
                     }
                     Text("↑\(degrees(report.high))  ↓\(degrees(report.low))")
-                        .font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                        .font(.system(size: 11)).monospacedDigit().foregroundStyle(LumenStyle.secondary)
                 }.minimumScaleFactor(0.8).frame(maxWidth: compact ? 72 : 100, alignment: .trailing)
             }
             HStack(spacing: 4) {
                 if preview {
-                    Text("天气示例")
+                    Text("示例 · 天气")
                 } else {
                     let time = Text(report.updateLabel()).minimumScaleFactor(0.78)
                     if let error {
@@ -311,7 +322,7 @@ struct WeatherWidget: View {
                             HStack(spacing: 3) {
                                 Image(systemName: "arrow.clockwise").font(.system(size: 9))
                                 time
-                            }.foregroundStyle(.orange).contentShape(Rectangle())
+                            }.foregroundStyle(LumenStyle.amber).contentShape(Rectangle())
                         }
                         .buttonStyle(.plain).focusable(false)
                         .help("\(error.rawValue)，显示上次结果。点按重试")
@@ -323,11 +334,12 @@ struct WeatherWidget: View {
                 Spacer(minLength: 0)
                 if !preview {
                     Link("Open-Meteo", destination: URL(string: "https://open-meteo.com/")!)
+                        .foregroundStyle(LumenStyle.secondary)
                         .help("Open-Meteo 天气 · GeoNames 地名")
                 }
-            }.font(.system(size: 10)).foregroundStyle(.secondary)
+            }.font(.system(size: 10.5)).foregroundStyle(LumenStyle.secondary)
         }
         .lineLimit(1)
-        .help(preview ? "天气示例" : "\(report.location) · \(fahrenheit ? "华氏度" : "摄氏度")")
+        .help(preview ? "示例 · 天气" : "\(report.location) · \(fahrenheit ? "华氏度" : "摄氏度")")
     }
 }

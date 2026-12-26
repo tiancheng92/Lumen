@@ -157,6 +157,20 @@ struct Clip: Identifiable, Codable, Sendable {
 
     func sameContent(as other: Clip) -> Bool { content == other.content && html == other.html }
 
+    static func normalizedBytes(_ text: String, lowercase: Bool) -> Data {
+        guard !text.isEmpty else { return Data() }
+        var input = text
+        let output = input.withUTF8 { lumen_clip_text($0.baseAddress, UInt($0.count), lowercase) }
+        let length = output.length
+        guard let bytes = output.bytes, let count = Int(exactly: length), count > 0 else {
+            lumen_clip_text_free(output)
+            return Data((lowercase ? text.lowercased() : text).precomposedStringWithCanonicalMapping.utf8)
+        }
+        return Data(bytesNoCopy: bytes, count: count, deallocator: .custom { ptr, _ in
+            lumen_clip_text_free(LumenClipText(bytes: ptr.assumingMemoryBound(to: UInt8.self), length: length))
+        })
+    }
+
     var fingerprint: Data {
         var hash = SHA256()
         // Fixed-width big-endian lengths delimit fields. -1 distinguishes nil from empty.
@@ -169,13 +183,7 @@ struct Clip: Identifiable, Codable, Sendable {
             hash.update(data: value)
         }
         func string(_ value: String?) {
-            guard let value else { return number(-1) }
-            // Swift String equality treats canonically equivalent spellings as equal.
-            var normalized = value.precomposedStringWithCanonicalMapping
-            normalized.withUTF8 { buffer in
-                number(buffer.count)
-                hash.update(bufferPointer: UnsafeRawBufferPointer(buffer))
-            }
+            bytes(value.map { Self.normalizedBytes($0, lowercase: false) })
         }
         switch content {
         case let .string(value, rtf, url):
@@ -287,8 +295,8 @@ struct Clip: Identifiable, Codable, Sendable {
             || ["密码", "passwords", "钥匙串访问", "keychain access"].contains(value)
     }
 
-    @MainActor static func read(from board: NSPasteboard, source: String, bundleID: String?) -> Clip? {
-        let change = board.changeCount
+    @MainActor static func readableTypes(from board: NSPasteboard, source: String = "",
+                                        bundleID: String? = nil) -> [NSPasteboard.PasteboardType]? {
         guard !sensitive(source), !sensitive(bundleID ?? ""),
               let types = board.types, !types.contains(where: { ignoredTypes.contains($0.rawValue) }),
               let items = board.pasteboardItems, !items.isEmpty else { return nil }
@@ -297,6 +305,12 @@ struct Clip: Identifiable, Codable, Sendable {
             if item.types.contains(where: { ignoredTypes.contains($0.rawValue) }) { return nil }
             if item.types.contains(origin), sensitive(item.string(forType: origin) ?? "") { return nil }
         }
+        return types
+    }
+
+    @MainActor static func read(from board: NSPasteboard, source: String, bundleID: String?) -> Clip? {
+        let change = board.changeCount
+        guard let types = readableTypes(from: board, source: source, bundleID: bundleID) else { return nil }
 
         func make(_ kind: ClipKind, _ content: Content, html: Data? = nil) -> Clip? {
             var clip = Clip(id: UUID(), kind: kind, source: source, bundleID: bundleID, content: content)
@@ -336,7 +350,14 @@ struct Clip: Identifiable, Codable, Sendable {
         let html = types.contains(.html) ? board.data(forType: .html) : nil
         let rtf = types.contains(.rtf) ? board.data(forType: .rtf) : nil
         let url = types.contains(.URL) ? board.string(forType: .URL) : nil
-        let plain = board.string(forType: .string) ?? url
+        // Keep UTF-8 native. A bridged NSString rescans a large paste on every byte count.
+        let plain: String?
+        if types.contains(.string), let data = board.data(forType: .string) {
+            guard data.count <= byteLimit, let text = String(data: data, encoding: .utf8) else { return nil }
+            plain = text
+        } else {
+            plain = board.string(forType: .string) ?? url
+        }
         if plain == nil && html == nil && rtf == nil {
             let documentTypes: [NSPasteboard.PasteboardType] = [
                 .rtfd, .tabularText, .init("public.json"), .init("public.xml"), .init("public.comma-separated-values-text"),

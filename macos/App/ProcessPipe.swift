@@ -8,7 +8,8 @@ final class ProcessPipe: @unchecked Sendable {
     private let source: DispatchSourceRead
     private var pending = Data() // Only touched on this pipe's serial queue.
 
-    init(_ handle: FileHandle, _ mode: Mode, receive: @escaping @Sendable (Result<Data?, Error>) -> Void) throws {
+    init(_ handle: FileHandle, _ mode: Mode, progress: (@Sendable (Data) -> Void)? = nil,
+         receive: @escaping @Sendable (Result<Data?, Error>) -> Void) throws {
         let fd = handle.fileDescriptor
         let flags = fcntl(fd, F_GETFL)
         guard flags != -1, fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1 else {
@@ -62,6 +63,7 @@ final class ProcessPipe: @unchecked Sendable {
                     return
                 }
                 pending.append(bytes)
+                progress?(pending)
             case .diagnostic:
                 pending.append(bytes.prefix(4096 - pending.count))
             }

@@ -59,7 +59,44 @@ func testTranslation() throws {
     print("Translation language selection, detection, overrides and SQLite persistence OK")
 }
 
+private final class ModelResponseStub: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let url = request.url!
+        let headers = url.path == "/declared" ? ["Content-Length": "65537"] : [:]
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if url.path == "/silent" { return }
+        let block = Data(repeating: 65, count: 32768)
+        client?.urlProtocol(self, didLoad: block)
+        client?.urlProtocol(self, didLoad: block)
+        if url.path == "/overflow" { client?.urlProtocol(self, didLoad: Data([66])) }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 func testModelClient() async throws {
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [ModelResponseStub.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    @Sendable func read(_ path: String) async throws -> Data {
+        let request = URLRequest(url: URL(string: "https://stub.invalid/\(path)")!)
+        return try await ModelClient.send(request, session: session, limit: 65536).0
+    }
+    expectEqual(try await read("exact").count, 65536)
+    for path in ["declared", "overflow"] {
+        do { _ = try await read(path); preconditionFailure("Oversized model response accepted") }
+        catch let error as ModelClient.ResponseTooLarge { expectEqual(error.limit, 65536) }
+    }
+    let silent = Task { try await read("silent") }
+    try await Task.sleep(for: .milliseconds(20))
+    silent.cancel()
+    do { _ = try await silent.value; preconditionFailure("Cancelled model request completed") }
+    catch is CancellationError {}
+
     let token = UUID().uuidString
     func client(_ url: String, key: String = "", name: String = "example-chat") throws -> ModelClient {
         try ModelClient(url: url, name: name, key: key)

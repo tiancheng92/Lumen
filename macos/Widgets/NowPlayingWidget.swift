@@ -118,6 +118,7 @@ private struct Playback: Sendable {
 
 struct NowPlayingWidget: View {
     let preview: Bool
+    @Environment(CloudMusicPlayer.self) private var music: CloudMusicPlayer?
     @State private var session: NowPlayingSession?
     @State private var current = Playback()
     @State private var needPermission = false
@@ -127,20 +128,30 @@ struct NowPlayingWidget: View {
 
     static func requestAccessIfNeeded() async {
         guard await NowPlayingSession.current() == nil, !Task.isCancelled else { return }
-        let needsMediaKey = await Task.detached {
+        let check = Task.detached {
             let item = Playback.current()
             if item.access == errAEEventWouldRequireUserConsent, let source = item.source,
+               !Task.isCancelled, SessionActivity.current.active,
                source.events.permission(prompt: true) == noErr, source.player != .chrome { return false }
             return item.playing == nil
-        }.value
-        if needsMediaKey, !CGPreflightPostEventAccess() { CGRequestPostEventAccess() }
+        }
+        let needsMediaKey = await withTaskCancellationHandler { await check.value } onCancel: { check.cancel() }
+        if needsMediaKey, !Task.isCancelled, SessionActivity.current.active, !CGPreflightPostEventAccess() {
+            CGRequestPostEventAccess()
+        }
     }
 
     var body: some View {
         ZStack {
             if preview {
-                MediaCard(name: "音乐 · 示例", title: "夜间电台", playing: false,
+                MediaCard(name: "示例 · 音乐", title: "夜间电台", playing: false,
                           icon: NSWorkspace.shared.icon(forFile: "/System/Applications/Music.app"))
+            } else if let music, let song = music.current, music.playing || session?.playing != true && music.ready {
+                Button(action: music.toggle) {
+                    MediaCard(name: "网易云音乐", title: song.title, playing: music.playing, icon: NSApp.applicationIconImage)
+                }
+                .accessibilityLabel("\(music.playing ? "暂停" : "播放")，网易云音乐，\(song.title)")
+                .help(song.title)
             } else if let session {
                 let app = NSRunningApplication.runningApplications(withBundleIdentifier: session.appID).first
                 let name = app?.localizedName ?? Player(rawValue: session.appID)?.name ?? "正在播放"
@@ -153,7 +164,7 @@ struct NowPlayingWidget: View {
                     }
                 } label: {
                     MediaCard(name: name, title: issue ?? session.title, playing: session.playing,
-                              artwork: session.artwork, icon: app?.icon)
+                              artwork: session.artwork, icon: app?.icon, warning: issue != nil)
                 }
                 .disabled(busy)
                 .accessibilityLabel("\(session.playing ? "暂停" : "播放")，\(name)，\(session.title)")
@@ -184,7 +195,8 @@ struct NowPlayingWidget: View {
         let denied = item.access == errAEEventNotPermitted
         let label = needPermission ? "授权系统媒体键" : item.playing == nil ? "系统播放或暂停" : item.playing == true ? "暂停" : "播放"
         let title = denied ? "自动化设置 ↗" : authorize ? "点按授权" : item.title
-        let info = MediaInfo(name: item.source?.player.name ?? "正在播放", title: issue ?? title)
+        let tone: MediaInfo.Tone = issue != nil ? .warning : (denied || authorize) ? .actionable : .normal
+        let info = MediaInfo(name: item.source?.player.name ?? "正在播放", title: issue ?? title, tone: tone)
         HStack(spacing: 0) {
             Button { control(item) } label: {
                 MediaGlyph(playing: item.playing, locked: needPermission)
@@ -257,11 +269,12 @@ struct MediaCard: View {
     let playing: Bool
     var artwork: CGImage?
     let icon: NSImage?
+    var warning = false
 
     var body: some View {
         HStack(spacing: 0) {
             MediaGlyph(playing: playing)
-            MediaInfo(name: name, title: title)
+            MediaInfo(name: name, title: title, tone: warning ? .warning : .normal)
             MediaCover(artwork: artwork, icon: icon)
         }.contentShape(Rectangle())
     }
@@ -280,12 +293,17 @@ private struct MediaGlyph: View {
             .font(.system(size: 10, weight: .bold))
             .offset(x: playing == false ? 0.7 : 0)
             .foregroundStyle(scheme == .dark ? Color.black.opacity(0.9) : Color.white)
-            .frame(width: 21, height: 21)
+            .frame(width: 22, height: 22)
             .background(scheme == .dark ? Color.white : Color.black, in: Circle())
             .overlay(alignment: .bottomTrailing) {
                 if locked {
-                    Image(systemName: "lock.fill").font(.system(size: 8)).padding(2)
-                        .background(.regularMaterial, in: Circle()).offset(x: 4, y: 4)
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 7.5, weight: .bold))
+                        .foregroundStyle(LumenStyle.amber)
+                        .padding(2.5)
+                        .background(LumenStyle.surface, in: Circle())
+                        .overlay(Circle().strokeBorder(LumenStyle.amber.opacity(0.45), lineWidth: 0.6))
+                        .offset(x: 4, y: 4)
                 }
             }
             .frame(width: 44).frame(maxHeight: .infinity).contentShape(Rectangle())
@@ -293,17 +311,40 @@ private struct MediaGlyph: View {
 }
 
 private struct MediaInfo: View {
+    enum Tone { case normal, actionable, warning }
     let name: String
     let title: String
+    var tone: Tone = .normal
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 1) {
-            Text(verbatim: name).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.85)
-            Text(verbatim: title).foregroundStyle(LumenStyle.ink).lineLimit(2)
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 3) {
+                if tone == .warning {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 10))
+                        .foregroundStyle(LumenStyle.amber)
+                }
+                Text(verbatim: title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(titleColor)
+                    .lineLimit(2)
+            }
+            Text(verbatim: name)
+                .font(.system(size: 11))
+                .foregroundStyle(LumenStyle.secondary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
-        .font(.system(size: 11, weight: .medium))
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .contentShape(Rectangle())
+    }
+
+    private var titleColor: Color {
+        switch tone {
+        case .normal: LumenStyle.ink
+        case .actionable: LumenStyle.accent
+        case .warning: LumenStyle.amber
+        }
     }
 }
 
@@ -312,20 +353,24 @@ private struct MediaCover: View {
     let icon: NSImage?
 
     var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         ZStack {
             if let artwork {
                 Image(decorative: artwork, scale: 2).resizable().scaledToFill()
             } else {
-                LinearGradient(colors: [.indigo, .purple.opacity(0.7)], startPoint: .topLeading, endPoint: .bottomTrailing)
-                Image(systemName: "music.note").font(.system(size: 20, weight: .semibold)).foregroundStyle(.white)
+                LinearGradient(colors: [WidgetKind.playing.tint, LumenStyle.primary],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+                Image(systemName: "music.note").font(.system(size: 19, weight: .semibold)).foregroundStyle(.white)
             }
         }
         .frame(width: 44, height: 44)
-        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Color.white.opacity(0.14), lineWidth: 0.6))
         .overlay(alignment: .topTrailing) {
             if let icon {
-                Image(nsImage: icon).resizable().frame(width: 16, height: 16)
-                    .shadow(radius: 1).offset(x: 4, y: -5)
+                Image(nsImage: icon).resizable().frame(width: 15, height: 15)
+                    .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                    .offset(x: 2, y: -2)
             }
         }
         .padding(.leading, 8).padding(.trailing, 10).accessibilityHidden(true)

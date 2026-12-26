@@ -28,6 +28,7 @@ final class ScreenshotController: NSObject {
 
     func start(_ mode: CaptureMode = .screenshot, returningTo target: NSRunningApplication? = nil) {
         guard !isActive else { cancel(); return }
+        if ScreenAnnotateController.shared.isActive { ScreenAnnotateController.shared.stop() }
         guard CaptureSource.requestAccess() else { return }
         if mode == .recording { loadRecordingOptions() }
         self.mode = mode
@@ -216,6 +217,23 @@ final class ScreenshotController: NSObject {
         cancel()
     }
 
+    func pinCutout(_ image: CGImage, frame: CGRect) {
+        let pin = CapturePin(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                             backing: .buffered, defer: false)
+        pin.isCutout = true
+        pin.image = image
+        pin.level = .floating
+        pin.isOpaque = false
+        pin.backgroundColor = .clear
+        pin.hasShadow = true
+        pin.hidesOnDeactivate = false
+        pin.isReleasedWhenClosed = false
+        pin.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        pin.delegate = self
+        pins.append(pin)
+        pin.orderFrontRegardless()
+    }
+
     private static func pngData(_ image: CGImage) throws -> Data {
         guard let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
             throw LumenError("截图无法编码为 PNG。")
@@ -302,21 +320,47 @@ private final class CapturePanel: NSPanel {
 final class CapturePin: NSPanel {
     private(set) var pinText: PinText?
     fileprivate var previousApplication: NSRunningApplication?
+    private var originalBeforeCutout: CGImage?
+    private var cutoutTask: Task<Void, Never>?
+    var isCutout = false {
+        didSet { updateChromeBorder() }
+    }
     var image: CGImage! {
         didSet {
             let bitmap = NSImage(cgImage: image, size: frame.size)
             if let view = contentView as? NSImageView {
                 view.image = bitmap
+                updateChromeBorder()
                 return
             }
             let view = NSImageView(image: bitmap)
             view.imageScaling = .scaleProportionallyUpOrDown
+            view.wantsLayer = true
             view.toolTip = "拖动贴图 · 滚动缩放 · 右键操作 · 双击关闭"
             view.setAccessibilityLabel("截图贴图")
             contentView = view
+            updateChromeBorder()
         }
     }
     override var canBecomeKey: Bool { true }
+
+    private func updateChromeBorder() {
+        let showBorder = !isCutout
+        contentView?.layer?.borderWidth = showBorder ? 0.75 : 0
+        contentView?.layer?.borderColor = (isKeyWindow
+            ? LumenStyle.blue.withAlphaComponent(0.72)
+            : NSColor.white.withAlphaComponent(0.22)).cgColor
+    }
+
+    override func becomeKey() {
+        super.becomeKey()
+        updateChromeBorder()
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        updateChromeBorder()
+    }
 
     func enableText(_ mode: PinText.Mode) {
         switch mode {
@@ -336,6 +380,8 @@ final class CapturePin: NSPanel {
     override func close() {
         let restore = isKeyWindow && NSApp.isActive ? previousApplication : nil
         previousApplication = nil
+        cutoutTask?.cancel()
+        cutoutTask = nil
         pinText?.stop()
         pinText = nil
         super.close()
@@ -388,6 +434,18 @@ final class CapturePin: NSPanel {
                 menu.addItem(.separator())
             }
             let copyTitle = pinText == nil ? "复制" : "复制图片"
+            if pinText == nil {
+                if originalBeforeCutout != nil {
+                    menu.addItem(withTitle: "还原原图", action: #selector(restoreOriginalPin), keyEquivalent: "").target = self
+                    menu.addItem(.separator())
+                } else if !isCutout {
+                    let cutoutItem = menu.addItem(withTitle: cutoutTask == nil ? "一键抠图去背景" : "正在抠图…",
+                                                  action: cutoutTask == nil ? #selector(cutoutPin) : nil,
+                                                  keyEquivalent: "")
+                    cutoutItem.target = self
+                    menu.addItem(.separator())
+                }
+            }
             for (title, selector) in [(copyTitle, #selector(copyPin)), ("保存为 PNG…", #selector(savePin)), ("关闭贴图", #selector(close))] {
                 menu.addItem(withTitle: title, action: selector, keyEquivalent: "").target = self
             }
@@ -398,6 +456,34 @@ final class CapturePin: NSPanel {
             if !event.isARepeat { pinText?.toggle() }
         default: super.sendEvent(event)
         }
+    }
+
+    @objc private func cutoutPin() {
+        guard cutoutTask == nil, let current = image else { return }
+        cutoutTask = Task { [weak self] in
+            defer { self?.cutoutTask = nil }
+            do {
+                let result = try await Task.detached(priority: .userInitiated) {
+                    try SubjectCutout.removeBackground(from: current)
+                }.value
+                guard !Task.isCancelled, let self else { return }
+                self.originalBeforeCutout = current
+                self.isCutout = true
+                self.image = result.full
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                NSAlert(error: error).runModal()
+            }
+        }
+    }
+
+    @objc private func restoreOriginalPin() {
+        guard let original = originalBeforeCutout else { return }
+        originalBeforeCutout = nil
+        isCutout = false
+        image = original
     }
 
     @objc private func copyPin() { if !ScreenshotController.copy(image) { NSSound.beep() } }

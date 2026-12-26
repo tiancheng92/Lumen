@@ -10,4 +10,5 @@ enum LumenLog {
     static let window = Logger(subsystem: subsystem, category: "window")
     static let media = Logger(subsystem: subsystem, category: "media")
     static let codex = Logger(subsystem: subsystem, category: "codex")
+    static let network = Logger(subsystem: subsystem, category: "network")
 }

@@ -52,6 +52,10 @@ final class ClipboardHistory {
     private var change: Int?
     @ObservationIgnored private var sensitiveChange: Int?
     private var loaded = false
+    private(set) var loading = false
+    @ObservationIgnored private(set) var pending: Task<Void, Never>?
+    @ObservationIgnored private var queued = 0
+    @ObservationIgnored private var queuedBytes = 0
     private(set) var hasLegacyClips = false
     private var workers: [Clip.Extraction: (id: UUID, task: Task<Void, Never>)] = [:]
     @ObservationIgnored private var failed = Set<UUID>()
@@ -68,10 +72,12 @@ final class ClipboardHistory {
     private let candidateLimit = 256
     private(set) var browsing: Bool
     @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored var redactionTask: Task<Void, Never>?
     private(set) var searching = false
     private let images = ClipboardThumbnails()
     var sessionActive: Bool {
         didSet {
+            if !sessionActive { redactionTask?.cancel() }
             guard sessionActive != oldValue, enabled else { return }
             if sessionActive { change = board.changeCount }
             indexNext()
@@ -105,18 +111,59 @@ final class ClipboardHistory {
         if enabled || retentionDays > 0 || limits.active { load() }
     }
 
-    func load(migrate: Bool = false) {
-        guard !loaded || migrate else { return }
-        do {
-            clips = try store.loadHeaders(migrate: migrate)
-            hasLegacyClips = try store.hasLegacyClips()
+    // Enqueue before yielding so a second poll, pin or clear cannot overtake an earlier write.
+    private func enqueue(_ work: @escaping @MainActor () async throws -> Void) {
+        let previous = pending
+        queued += 1
+        pending = Task {
+            await previous?.value
+            do { try await work() }
+            catch { self.error = error.localizedDescription }
+            queued -= 1
+            if queued == 0 { pending = nil }
+        }
+    }
+
+    private func afterWrites(_ work: @escaping @MainActor () throws -> Void) rethrows {
+        if pending == nil { try work() }
+        else { enqueue(work) }
+    }
+
+    func finishWrites() async {
+        while let pending { await pending.value }
+    }
+
+    func load(migratingWith confirmed: (days: Int, limits: ClipboardLimits)? = nil) {
+        let migrate = confirmed != nil
+        guard !loading, !loaded || migrate else { return }
+        loading = true
+        enqueue { [self] in
+            defer { loading = false }
+            guard !migrate || sessionActive else { throw LumenError("请在解锁后重新迁移剪贴板历史。") }
+            if let confirmed, confirmed.days != retentionDays || confirmed.limits != limits {
+                throw LumenError("清理设置已更改，旧记录尚未迁移。请重新确认后再迁移。")
+            }
+            let key = try migrate && store.hasLegacyClips() ? store.legacyClipboardKey() : nil
+            let (headers, legacy) = try await store.clipWriter.perform { db in
+                let rows = try db.loadHeaders(migrate: migrate, migrationKey: key)
+                return (rows.sorted { $0.precedes($1) }, try db.hasLegacyClips())
+            }
+            try store.refreshClipboardKey()
+            clips = headers
+            hasLegacyClips = legacy
             loaded = true
             error = nil
-            sortAndFilter()
-            defer { indexNext() }
-            try removeExpired()
-            if limits.active { try remove(limits.excess(in: clips)) }
-        } catch { self.error = error.localizedDescription }
+            defer {
+                filter()
+                indexNext()
+            }
+            let expired = expiredIDs(after: retentionDays)
+            let removed = expired + limits.excess(in: clips, replacing: Set(expired))
+            if !removed.isEmpty {
+                try await store.clipWriter.perform { try $0.removeClips(removed) }
+                discard(removed)
+            }
+        }
     }
 
     func setEnabled(_ on: Bool) throws {
@@ -146,15 +193,15 @@ final class ClipboardHistory {
 
     func setRetentionDays(_ days: Int, confirming ids: [UUID] = [], now: Date = .now) throws {
         guard Self.retentionOptions.contains(days) else { throw LumenError("不支持此清理周期。") }
-        if days > 0 && !loaded {
-            load()
-            guard loaded else { throw LumenError("无法加载剪贴板历史，清理设置未更改。") }
+        if days > 0 { load() }
+        try afterWrites { [self] in
+            guard days == 0 || loaded else { throw LumenError("无法加载剪贴板历史，清理设置未更改。") }
+            guard expiredIDs(after: days, now: now) == ids else {
+                throw LumenError("剪贴板历史已变化，请重新确认保留时间。")
+            }
+            try remove(ids, retentionDays: days)
+            retentionDays = days
         }
-        guard expiredIDs(after: days, now: now) == ids else {
-            throw LumenError("剪贴板历史已变化，请重新确认保留时间。")
-        }
-        try remove(ids, retentionDays: days)
-        retentionDays = days
     }
 
     func setLimits(_ next: ClipboardLimits, confirming ids: [UUID] = []) throws {
@@ -162,11 +209,13 @@ final class ClipboardHistory {
             throw LumenError("不支持此剪贴板上限。")
         }
         load()
-        guard loaded, next.excess(in: clips) == ids else {
-            throw LumenError("剪贴板历史已变化或无法读取，请重新确认上限。")
+        try afterWrites { [self] in
+            guard loaded, next.excess(in: clips) == ids else {
+                throw LumenError("剪贴板历史已变化或无法读取，请重新确认上限。")
+            }
+            try remove(ids, limits: next)
+            limits = next
         }
-        try remove(ids, limits: next)
-        limits = next
     }
 
     private func remove(_ ids: [UUID], retentionDays: Int? = nil, limits: ClipboardLimits? = nil) throws {
@@ -184,7 +233,7 @@ final class ClipboardHistory {
 
     func removeExpired(now: Date = .now) throws {
         guard retentionDays > 0 else { return }
-        try remove(expiredIDs(after: retentionDays, now: now))
+        try afterWrites { [self] in try remove(expiredIDs(after: retentionDays, now: now)) }
     }
 
     var pollInterval: TimeInterval? {
@@ -197,7 +246,8 @@ final class ClipboardHistory {
             nextCleanup = now.addingTimeInterval(60)
             do { try removeExpired(now: now) } catch { self.error = error.localizedDescription }
         }
-        guard enabled && sessionActive else { return }
+        // Leave the version unconsumed under back pressure, so the next poll retries it.
+        guard enabled && sessionActive, queuedBytes <= Clip.byteLimit else { return }
         let version = board.changeCount
         guard change != version else { return }
         change = version
@@ -208,12 +258,31 @@ final class ClipboardHistory {
         let app = NSWorkspace.shared.frontmostApplication
         guard let item = Clip.read(from: board, source: app?.localizedName ?? "未知应用", bundleID: app?.bundleIdentifier),
               board.changeCount == version else { return }
-        do { try record(item) } catch { self.error = error.localizedDescription }
+        record(item)
     }
 
-    func record(_ item: Clip) throws {
+    func record(_ item: Clip) {
         load()
-        guard loaded else { return }
+        let bytes = item.byteCount
+        queuedBytes += bytes
+        enqueue { [self] in
+            defer { queuedBytes -= bytes }
+            guard loaded else { return }
+            let (next, header, removed) = try await store.clipWriter.perform { [clips, limits] db in
+                try Self.save(item, in: db, clips: clips, limits: limits)
+            }
+            try store.refreshClipboardKey()
+            discard(removed)
+            let index = clips.firstIndex { !$0.precedes(header) } ?? clips.endIndex
+            clips.insert(header, at: index)
+            error = nil
+            if header.extraction != nil { indexNext(fresh: next) }
+            filter()
+        }
+    }
+
+    private nonisolated static func save(_ item: Clip, in store: Store, clips: [ClipHeader],
+                                         limits: ClipboardLimits) throws -> (Clip, ClipHeader, [UUID]) {
         var next = item
         var header = ClipHeader(item)
         let duplicates = clips.filter { $0.fingerprint == header.fingerprint }
@@ -230,12 +299,7 @@ final class ClipboardHistory {
         }
         let excess = limits.excess(in: clips, keeping: header, replacing: Set(removed))
         try store.saveClip(next, header: header, removing: removed.filter { $0 != next.id } + excess)
-        discard(removed + excess)
-        let index = clips.firstIndex { !$0.precedes(header) } ?? clips.endIndex
-        clips.insert(header, at: index)
-        error = nil
-        if header.extraction != nil { indexNext(fresh: next) }
-        filter()
+        return (next, header, removed + excess)
     }
 
     private func cancelIndexing(_ ids: [UUID]) {
@@ -264,23 +328,33 @@ final class ClipboardHistory {
                     clip.extractedText = text
                     item = clip
                 }
-                await self?.finishIndexing(kind, item: item)
+                await self?.completeIndexing(kind, item: item)
             }
             workers[kind] = (header.id, task)
         }
     }
 
-    private func finishIndexing(_ kind: Clip.Extraction, item: Clip?) {
-        guard let id = workers.removeValue(forKey: kind)?.id else { return }
-        defer { indexNext() }
-        guard enabled, !Task.isCancelled, let index = clips.firstIndex(where: { $0.id == id }) else { return }
+    private func completeIndexing(_ kind: Clip.Extraction, item: Clip?) {
+        enqueue { [self] in await finishIndexing(kind, item: item) }
+    }
+
+    private func finishIndexing(_ kind: Clip.Extraction, item: Clip?) async {
+        guard let worker = workers[kind] else { return }
+        let id = worker.id
+        defer {
+            workers[kind] = nil
+            indexNext()
+        }
+        guard enabled, sessionActive, !worker.task.isCancelled, let index = clips.firstIndex(where: { $0.id == id }) else { return }
         do {
             guard var item else { throw LumenError("内容提取失败，恢复记录或重启时将重试。") }
             var header = clips[index]
             item.pinned = header.pinned
             item.date = header.date
             header.extraction = nil
-            try store.updateExtraction(item, header: header)
+            try await store.clipWriter.perform { [item, header] db in
+                try db.updateExtraction(item, header: header)
+            }
             clips[index] = header
             if let row = results.firstIndex(where: { $0.id == id }) { results[row] = ClipSummary(item) }
             // Extraction only changes text matches. Keep the current scroll window intact otherwise.
@@ -295,6 +369,10 @@ final class ClipboardHistory {
     }
 
     func pin(_ item: ClipSummary, now: Date = .now) throws {
+        try afterWrites { [self] in try togglePin(item, now: now) }
+    }
+
+    private func togglePin(_ item: ClipSummary, now: Date) throws {
         guard let index = clips.firstIndex(where: { $0.id == item.id }) else { return }
         var header = clips[index]
         header.pinned.toggle()
@@ -309,14 +387,19 @@ final class ClipboardHistory {
     }
 
     func delete(_ item: ClipSummary) throws {
-        let index = resultIDs.firstIndex(of: item.id) ?? 0
-        try remove([item.id])
-        if !resultIDs.isEmpty { select(min(index, resultIDs.count - 1)) }
+        try afterWrites { [self] in
+            let index = resultIDs.firstIndex(of: item.id) ?? 0
+            try remove([item.id])
+            if !resultIDs.isEmpty { select(min(index, resultIDs.count - 1)) }
+        }
     }
 
     func clear() throws {
-        try remove(clips.map(\.id))
-        error = nil
+        try afterWrites { [self] in
+            guard loaded else { throw LumenError("无法加载剪贴板历史，未执行清空操作。") }
+            try remove(clips.map(\.id))
+            error = nil
+        }
     }
 
     func fullClip(_ id: UUID) throws -> Clip { try store.clip(id) }
@@ -335,6 +418,30 @@ final class ClipboardHistory {
     }
 
     var pasteboardVersion: Int { board.changeCount }
+
+    func redactionInput(source: NSRunningApplication? = nil) throws -> String? {
+        guard sessionActive else { return nil }
+        let version = board.changeCount
+        guard board.types?.contains(.string) == true else { return nil }
+        guard Clip.readableTypes(from: board, source: source?.localizedName ?? "",
+                                 bundleID: source?.bundleIdentifier) != nil else {
+            throw LumenError("已跳过受保护的剪贴板内容")
+        }
+        guard let data = board.data(forType: .string), !data.isEmpty, board.changeCount == version else { return nil }
+        try PrivacyRedactor.validateSize(data.count)
+        return String(data: data, encoding: .utf8)
+    }
+
+    func copyRedacted(_ value: String) throws {
+        guard sessionActive, !value.isEmpty else { throw LumenError("无法复制脱敏结果") }
+        // A manual paste into the editor may have come from a protected clipboard.
+        if board.types?.isEmpty == false, Clip.readableTypes(from: board) == nil {
+            try copySensitive(value)
+            return
+        }
+        board.clearContents()
+        guard board.setString(value, forType: .string) else { throw LumenError("无法写入脱敏结果") }
+    }
 
     func copySensitive(_ value: String) throws {
         guard !value.isEmpty else { throw LumenError("该字段为空。") }
@@ -390,13 +497,14 @@ final class ClipboardHistory {
     private func filter(preserveSelection: Bool = false, previousQuery: String? = nil) {
         guard browsing else { return }
         let previous = preserveSelection ? selectedID : nil
-        let term = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         // A filter change rebuilds the list. Only typing can reuse a completed result.
         var candidates: [UUID]?
         if let previousQuery, error == nil {
-            let prefix = previousQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if term.utf8.elementsEqual(prefix.utf8) { return }
-            if !searching, resultCount < clips.count, resultCount <= candidateLimit, term.utf8.starts(with: prefix.utf8) {
+            let prefix = Clip.normalizedBytes(previousQuery.trimmingCharacters(in: .whitespacesAndNewlines), lowercase: true)
+            let normalized = Clip.normalizedBytes(term, lowercase: true)
+            if normalized == prefix { return }
+            if !searching, resultCount < clips.count, resultCount <= candidateLimit, normalized.starts(with: prefix) {
                 guard resultCount > 0 else { return }
                 candidates = resultIDs
             }

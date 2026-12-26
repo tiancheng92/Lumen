@@ -8,15 +8,19 @@ final class Lumen: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var settings: SettingsWindow?
     private var clipboardTimer: Timer?
-    private var session = SessionActivity(CGSessionCopyCurrentDictionary() as? [String: Any])
+    private var session = SessionActivity.current
     private var keys: [UInt32: EventHotKeyRef] = [:]
+    private var commandKeys: [UInt32: EventHotKeyRef] = [:]
     private var quittingAfterRecording = false
+    private var relaunching = false
+    private var terminating = false
     private var preparingRecording: Task<Void, Never>?
 
     static func main() {
         if CommandLine.arguments.dropFirst() == ["--prepare-ocr"] {
             exit(ClipRecognition.prepareTranslation() ? 0 : 1)
         }
+        AppRelaunch.waitForParent()
         let app = NSApplication.shared
         let delegate = Lumen()
         app.delegate = delegate
@@ -58,7 +62,14 @@ final class Lumen: NSObject, NSApplicationDelegate {
             }
             launcher.showClipboard = { [weak self] in self?.toggleClipboard() }
             launcher.lockScreen = { [weak self] in self?.lockScreen() }
+            launcher.restartApp = { [weak self] in self?.restartApp() }
+            launcher.quitApp = { [weak self] in self?.quitApp() }
             launcher.toggleRecording = { [weak self] in self?.toggleRecording() }
+            launcher.toggleScreenAnnotate = { [weak self] target in self?.toggleScreenAnnotate(returningTo: target) }
+            launcher.registerCommandHotkey = { [weak self] choice, hit, commit in
+                try self?.registerCommand(choice, for: hit, commit: commit)
+            }
+            launcher.onCommandHotkey = { [weak self] in self?.triggerCommandHotkey($0) }
             ScreenshotController.shared.startRecording = { [weak self] in self?.startRecording($0, target: $1, audio: $2, showKeys: $3) }
             launcher.takeScreenshot = { [weak launcher] mode in
                 guard !ScreenshotController.shared.isActive else { return }
@@ -76,23 +87,18 @@ final class Lumen: NSObject, NSApplicationDelegate {
             }
             launcher.showUninstall = { [weak self] in self?.panel.showUninstall($0) }
             monitorClipboard()
+            launcher.music.attachLyricsOverlay()
+            launcher.music.attachSystemMedia()
             if session.active {
                 launcher.keyDisplay.resume()
                 if !Self.launchedAtLogin { launcher.show() }
                 launcher.appSwitcher.updateTap()
+                launcher.music.restoreAccountIfNeeded()
             }
-            Task {
-                // The first calendar permission check can block the main thread during activation.
-                do { try await Task.sleep(for: .seconds(LumenStyle.openDuration)) }
-                catch { return }
-                let widgets = launcher.widgets
-                if !widgets.layout.enabled.isDisjoint(with: [.schedule, .nextEvent]) {
-                    await AgendaAccess.shared.requestIfNeeded()
-                }
-                if widgets.layout.enabled.contains(.playing) {
-                    await NowPlayingWidget.requestAccessIfNeeded()
-                }
-            }
+            launcher.widgets.checkStartupAccess(active: session.active)
+            launcher.attendance.setActive(session.active)
+            NotificationCenter.default.addObserver(self, selector: #selector(clockChanged),
+                name: .NSSystemClockDidChange, object: nil)
             var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
             let result = InstallEventHandler(GetApplicationEventTarget(), { _, event, context in
                 var id = EventHotKeyID()
@@ -125,6 +131,8 @@ final class Lumen: NSObject, NSApplicationDelegate {
                     default:
                         if let command = WindowCommand.allCases.first(where: { $0.hotKeyID == id.id }) {
                             delegate.panel.launcher.arrange(command)
+                        } else if let commandHit = CommandCatalog.hit(forHotKeyID: id.id) {
+                            delegate.triggerCommandHotkey(commandHit)
                         } else {
                             delegate.panel.launcher.appShortcuts.trigger(id: id.id)
                         }
@@ -133,7 +141,10 @@ final class Lumen: NSObject, NSApplicationDelegate {
                 return noErr
             }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
             guard result == noErr else { throw LumenError("系统未能注册全局快捷键") }
-            try launcher.restoreShortcuts(register)
+            try launcher.restoreShortcuts(
+                { try register($0, for: $1, startup: true) },
+                restoreCommands: { try self.registerCommand($0, for: $1, startup: true) }
+            )
         } catch {
             NSAlert(error: error).runModal()
             if panel == nil { NSApp.terminate(nil) }
@@ -156,18 +167,82 @@ final class Lumen: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let recording = panel?.launcher.recording else { return .terminateNow }
-        quittingAfterRecording = true
-        recording.stop()
+        guard let launcher = panel?.launcher else { return .terminateNow }
+        if terminating { return .terminateLater }
+        terminating = true
+        prepareForTermination()
+        clipboardTimer?.invalidate()
+        launcher.clipboard.sessionActive = false
+        if let recording = launcher.recording {
+            quittingAfterRecording = true
+            recording.stop()
+            return .terminateLater
+        }
+        guard launcher.clipboard.pending != nil || relaunching else { return .terminateNow }
+        Task { await finishTermination(sender: sender) }
         return .terminateLater
+    }
+
+    private func finishTermination(sender: NSApplication) async {
+        if let launcher = panel?.launcher {
+            await launcher.clipboard.finishWrites()
+        }
+        if relaunching {
+            do {
+                try await AppRelaunch.launchReplacement()
+            } catch {
+                relaunching = false
+                quittingAfterRecording = false
+                terminating = false
+                if let launcher = panel?.launcher {
+                    launcher.clipboard.sessionActive = session.active
+                    monitorClipboard()
+                }
+                sender.reply(toApplicationShouldTerminate: false)
+                NSAlert(error: error).runModal()
+                return
+            }
+        }
+        sender.reply(toApplicationShouldTerminate: true)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         clipboardTimer?.invalidate()
+        for key in keys.values { UnregisterEventHotKey(key) }
+        keys.removeAll()
+        for key in commandKeys.values { UnregisterEventHotKey(key) }
+        commandKeys.removeAll()
+        panel?.launcher.widgets.checkStartupAccess(active: false)
+        panel?.launcher.attendance.setActive(false)
         panel?.launcher.clipboard.clearSensitive()
+        panel?.launcher.music.disconnectAccount(clearSavedSession: false)
+        panel?.launcher.music.teardownSystemMedia()
         panel?.launcher.keyDisplay.suspend()
         panel?.launcher.appSwitcher.stop()
         panel?.launcher.windows.stopAnimation()
+        if ScreenAnnotateController.shared.isActive { ScreenAnnotateController.shared.stop() }
+    }
+
+    private func prepareForTermination() {
+        preparingRecording?.cancel()
+        if ScreenshotController.shared.isActive { ScreenshotController.shared.cancel() }
+        if ScreenAnnotateController.shared.isActive { ScreenAnnotateController.shared.stop() }
+        panel?.dismiss(immediately: true)
+        settings?.close()
+    }
+
+    @objc private func restartApp() {
+        guard !relaunching && !terminating else { return }
+        relaunching = true
+        prepareForTermination()
+        NSApp.terminate(nil)
+    }
+
+    @objc private func quitApp() {
+        guard !terminating else { return }
+        relaunching = false
+        prepareForTermination()
+        NSApp.terminate(nil)
     }
 
     @objc private func appActivated(_ notification: Notification) {
@@ -208,6 +283,18 @@ final class Lumen: NSObject, NSApplicationDelegate {
         catch { NSAlert(error: error).runModal() }
     }
 
+    @objc private func toggleScreenAnnotateFromMenu() {
+        toggleScreenAnnotate(returningTo: nil)
+    }
+
+    private func toggleScreenAnnotate(returningTo target: NSRunningApplication? = nil) {
+        DispatchQueue.main.async { ScreenAnnotateController.shared.toggle(returningTo: target) }
+    }
+
+    @objc private func toggleMusicLyrics() {
+        panel.launcher.music.toggleLyrics()
+    }
+
     @objc private func toggleRecording(_ item: NSMenuItem? = nil) {
         if let preparingRecording { preparingRecording.cancel(); return }
         let launcher = panel.launcher
@@ -224,12 +311,12 @@ final class Lumen: NSObject, NSApplicationDelegate {
 
     private func startRecording(_ source: CaptureSource, target: ScreenRecording.Target, audio: RecordingAudio, showKeys: Bool) {
         let launcher = panel.launcher
-        guard launcher.recording == nil, !quittingAfterRecording, preparingRecording == nil else { return }
+        guard launcher.recording == nil, !terminating, !quittingAfterRecording, preparingRecording == nil else { return }
         preparingRecording = Task { [self] in
             defer { preparingRecording = nil }
             if audio.microphone && AVCaptureDevice.authorizationStatus(for: .audio) != .authorized,
                !(await AVCaptureDevice.requestAccess(for: .audio)) {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !terminating else { return }
                 let alert = NSAlert()
                 alert.messageText = "未获麦克风权限，录屏未开始"
                 alert.informativeText = "请在系统设置中允许 Lumen 使用麦克风，或关闭录屏工具条的麦克风后重试。"
@@ -241,7 +328,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
                 }
                 return
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !terminating else { return }
             do {
                 let overlay = try launcher.keyDisplay.beginRecording(on: source.screen, target: target, showKeys: showKeys)
                 try Task.checkCancellation()
@@ -258,7 +345,9 @@ final class Lumen: NSObject, NSApplicationDelegate {
                         LumenLog.recording.error("Recording failed, code \((error as NSError).code)")
                         NSAlert(error: error).runModal()
                     }
-                    if self.quittingAfterRecording { NSApp.reply(toApplicationShouldTerminate: true) }
+                    if self.quittingAfterRecording {
+                        Task { await self.finishTermination(sender: NSApp) }
+                    }
                 }
                 updateStatusItem()
             } catch {
@@ -288,20 +377,30 @@ final class Lumen: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func clockChanged() {
+        panel.launcher.attendance.check()
+    }
+
     @objc private func sessionChanged(_ notification: Notification) {
         let active = session.update(notification.name)
+        guard !terminating else { return }
         guard active != panel.launcher.clipboard.sessionActive else { return }
         panel.launcher.clipboard.sessionActive = active
+        panel.launcher.attendance.setActive(active)
+        panel.launcher.widgets.checkStartupAccess(active: active)
         if active {
             panel.launcher.keyDisplay.resume()
             panel.launcher.appSwitcher.updateTap()
+            panel.launcher.music.restoreAccountIfNeeded()
             return
         }
         panel.launcher.keyDisplay.suspend()
+        panel.launcher.music.suspend()
         panel.launcher.appSwitcher.stop()
         clearPasswords()
         preparingRecording?.cancel()
         if ScreenshotController.shared.mode == .recording { ScreenshotController.shared.cancel() }
+        if ScreenAnnotateController.shared.isActive { ScreenAnnotateController.shared.stop() }
         panel.launcher.recording?.stop()
     }
 
@@ -341,23 +440,76 @@ final class Lumen: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func register(_ choice: Shortcut?, for action: LauncherKey = .search) throws {
-        let launcher = panel.launcher
-        let id = action.rawValue
-        guard let choice else {
-            guard action == .lockScreen else { throw LumenError("此快捷键不能清除。") }
-            try launcher.store.set(action.setting, "")
-            if let old = keys.removeValue(forKey: id) { UnregisterEventHotKey(old) }
-            launcher.hotkeys[action] = nil
+    private func triggerCommandHotkey(_ hit: Hit) {
+        guard !ScreenshotController.shared.isActive else { return }
+        if hit == .screenAnnotate { toggleScreenAnnotate(); return }
+        if hit == .keyDisplay { toggleKeyDisplay(); return }
+        if hit == .switchApps { panel.launcher.appSwitcher.show(); return }
+        if hit == .restartLumen { restartApp(); return }
+        if hit == .quitLumen { quitApp(); return }
+        if hit == .google {
+            if panel.searchVisible && panel.launcher.inlineCommand?.hit == .google {
+                panel.makeKeyAndOrderFront(nil)
+                panel.launcher.focusField()
+                return
+            }
+            panel.present(nil)
+            guard panel.searchVisible else { return }
+            let cmd = panel.launcher.primaryInlineTrigger(for: .google) ?? "gs"
+            panel.launcher.beginInline(.google, command: cmd)
             return
         }
-        guard choice != launcher.binding(for: action) else { return }
-        guard launcher.boundAction(for: choice) == nil else {
-            throw LumenError("\(choice.title) 已被 Lumen 的其他功能占用。")
+        panel.launcher.openCommand(hit)
+    }
+
+    private func registerCommand(_ choice: Shortcut?, for hit: Hit,
+                                 startup: Bool = false, commit: () throws -> Void = {}) throws {
+        guard let id = CommandCatalog.hotKeyID(for: hit) else {
+            throw LumenError("此命令不支持独立快捷键。")
+        }
+        let launcher = panel.launcher
+        guard let choice else {
+            try commit()
+            if let old = commandKeys.removeValue(forKey: id) { UnregisterEventHotKey(old) }
+            launcher.commandHotkeys[hit.path] = nil
+            return
+        }
+        if case .registered(let existing) = launcher.commandHotkeys[hit.path], existing == choice {
+            try commit()
+            return
+        }
+        if let owner = launcher.shortcutOwner(for: choice, excludingCommand: hit.path, registeredOnly: startup) {
+            throw LumenError("\(choice.title) 已被「\(owner)」占用。")
         }
         let newKey = try choice.register(id: id)
         do {
-            try launcher.store.set(action.setting, choice.rawValue)
+            try commit()
+        } catch {
+            UnregisterEventHotKey(newKey)
+            throw error
+        }
+        if let previous = commandKeys.updateValue(newKey, forKey: id) { UnregisterEventHotKey(previous) }
+        launcher.commandHotkeys[hit.path] = .registered(choice)
+    }
+
+    private func register(_ choice: Shortcut?, for action: LauncherKey = .search, startup: Bool = false) throws {
+        let launcher = panel.launcher
+        let id = action.rawValue
+        guard let choice else {
+            guard action != .search else { throw LumenError("搜索快捷键不能清除。") }
+            try launcher.store.set(action.setting, "")
+            if let old = keys.removeValue(forKey: id) { UnregisterEventHotKey(old) }
+            launcher.hotkeys[action] = nil
+            if action == .recording { updateStatusItem() }
+            return
+        }
+        guard choice != launcher.binding(for: action) else { return }
+        if let owner = launcher.shortcutOwner(for: choice, excludingAction: action, registeredOnly: startup) {
+            throw LumenError("\(choice.title) 已被「\(owner)」占用。")
+        }
+        let newKey = try choice.register(id: id)
+        do {
+            if !startup { try launcher.store.set(action.setting, choice.rawValue) }
         } catch {
             UnregisterEventHotKey(newKey)
             throw error
@@ -380,27 +532,29 @@ final class Lumen: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.addItem(withTitle: "Lumen · 流光一闪", action: nil, keyEquivalent: "")
         menu.addItem(.separator())
-        let hint = panel.launcher.binding(for: .clipboard)?.title ?? ""
-        menu.addItem(withTitle: "剪贴板历史    " + hint, action: #selector(toggleClipboard), keyEquivalent: "").target = self
-        let captureHint = panel.launcher.binding(for: .capture)?.title ?? ""
-        menu.addItem(withTitle: "截图…    " + captureHint, action: #selector(capture), keyEquivalent: "").target = self
-        let recordingHint = panel.launcher.binding(for: .recording)?.title ?? ""
-        let recordingItem = menu.addItem(withTitle: panel.launcher.recordingAction + "    " + recordingHint,
+        func menuTitle(_ title: String, _ shortcut: Shortcut?) -> String {
+            shortcut.map { title + "    " + $0.title } ?? title
+        }
+        menu.addItem(withTitle: menuTitle("剪贴板历史", panel.launcher.binding(for: .clipboard)), action: #selector(toggleClipboard), keyEquivalent: "").target = self
+        menu.addItem(withTitle: menuTitle("截图…", panel.launcher.binding(for: .capture)), action: #selector(capture), keyEquivalent: "").target = self
+        let recordingItem = menu.addItem(withTitle: menuTitle(panel.launcher.recordingAction, panel.launcher.binding(for: .recording)),
             action: panel.launcher.recording?.isStopping == true ? nil : #selector(toggleRecording), keyEquivalent: "")
         recordingItem.target = self
         recordingItem.representedObject = panel.launcher.recording
-        let keyDisplay = menu.addItem(withTitle: "桌面按键显示", action: #selector(toggleKeyDisplay), keyEquivalent: "")
+        let keyDisplay = menu.addItem(withTitle: menuTitle("桌面按键显示", panel.launcher.commandShortcut(for: .keyDisplay)), action: #selector(toggleKeyDisplay), keyEquivalent: "")
         keyDisplay.target = self
         keyDisplay.state = panel.launcher.keyDisplay.enabled ? .on : .off
-        let ocrHint = panel.launcher.binding(for: .ocr)?.title ?? ""
-        menu.addItem(withTitle: Hit.ocr.title + "…    " + ocrHint, action: #selector(recognizeImage), keyEquivalent: "").target = self
-        let documentHint = panel.launcher.binding(for: .document)?.title ?? ""
-        menu.addItem(withTitle: Hit.document.title + "…    " + documentHint, action: #selector(correctDocument), keyEquivalent: "").target = self
-        let translationHint = panel.launcher.binding(for: .imageTranslation)?.title ?? ""
-        menu.addItem(withTitle: "画框翻译…    " + translationHint, action: #selector(translateImage), keyEquivalent: "").target = self
-        let lockHint = panel.launcher.binding(for: .lockScreen)?.title ?? ""
-        menu.addItem(withTitle: "锁定屏幕    " + lockHint, action: #selector(lockScreen), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "卸载应用…", action: #selector(browseUninstall), keyEquivalent: "").target = self
+        let screenAnnotate = menu.addItem(withTitle: menuTitle("桌面画笔", panel.launcher.commandShortcut(for: .screenAnnotate)), action: #selector(toggleScreenAnnotateFromMenu), keyEquivalent: "")
+        screenAnnotate.target = self
+        screenAnnotate.state = ScreenAnnotateController.shared.isActive ? .on : .off
+        let musicLyrics = menu.addItem(withTitle: "桌面歌词字幕", action: #selector(toggleMusicLyrics), keyEquivalent: "")
+        musicLyrics.target = self
+        musicLyrics.state = panel.launcher.music.lyricsEnabled ? .on : .off
+        menu.addItem(withTitle: menuTitle(Hit.ocr.title + "…", panel.launcher.binding(for: .ocr)), action: #selector(recognizeImage), keyEquivalent: "").target = self
+        menu.addItem(withTitle: menuTitle(Hit.document.title + "…", panel.launcher.binding(for: .document)), action: #selector(correctDocument), keyEquivalent: "").target = self
+        menu.addItem(withTitle: menuTitle("画框翻译…", panel.launcher.binding(for: .imageTranslation)), action: #selector(translateImage), keyEquivalent: "").target = self
+        menu.addItem(withTitle: menuTitle("锁定屏幕", panel.launcher.binding(for: .lockScreen)), action: #selector(lockScreen), keyEquivalent: "").target = self
+        menu.addItem(withTitle: menuTitle("卸载应用…", panel.launcher.commandShortcut(for: .uninstall)), action: #selector(browseUninstall), keyEquivalent: "").target = self
         menu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",").target = self
         let presets = NSMenu()
         menu.addItem(withTitle: "搜索快捷键预设", action: nil, keyEquivalent: "").submenu = presets
@@ -411,7 +565,12 @@ final class Lumen: NSObject, NSApplicationDelegate {
             item.state = choice == panel.launcher.binding(for: .search) ? .on : .off
         }
         menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 Lumen", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q").target = NSApp
+        let restartItem = menu.addItem(withTitle: "重启 Lumen", action: #selector(restartApp), keyEquivalent: "")
+        restartItem.target = self
+        restartItem.isEnabled = !relaunching && !terminating
+        let quitItem = menu.addItem(withTitle: "退出 Lumen", action: #selector(quitApp), keyEquivalent: "q")
+        quitItem.target = self
+        quitItem.isEnabled = !quittingAfterRecording
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
     }
 }

@@ -5,10 +5,15 @@ import SwiftUI
 final class Launcher {
     let store: Store
     let clipboard: ClipboardHistory
+    let attendance: AttendanceReminder
     let widgets: Widgets
     let windows: WindowManager
     let appShortcuts: AppShortcuts
     private(set) var appSearchOptions: [String: AppSearchOptions]
+    private(set) var commandOptions: [String: CommandOption]
+    var commandHotkeys: [String: HotkeyState] = [:]
+    var registerCommandHotkey: ((Shortcut?, Hit, () throws -> Void) throws -> Void)?
+    var onCommandHotkey: ((Hit) -> Void)?
     let appSwitcher: AppSwitcher
     let keyDisplay: KeyDisplay
     let calculator: Calculator
@@ -16,6 +21,8 @@ final class Launcher {
     private(set) var passwordAccounts: [String]
     let brew = BrewFlow()
     let processes = ProcessFlow()
+    let ipLookup = IPLookupFlow()
+    let music: CloudMusicPlayer
     let actions = ActionMenu()
     private let limit: Int
     let appRoots: [String]
@@ -38,12 +45,15 @@ final class Launcher {
     var showClipboard: () -> Void = {}
     var takeScreenshot: (CaptureMode) -> Void = { _ in }
     var toggleRecording: () -> Void = {}
+    var toggleScreenAnnotate: (NSRunningApplication?) -> Void = { _ in }
     var recording: ScreenRecording?
     var recordingAction: String {
         guard let recording else { return "选择录屏范围…" }
         return recording.isStopping ? "正在保存录屏…" : "停止录屏"
     }
     var lockScreen: () -> Void = {}
+    var restartApp: () -> Void = {}
+    var quitApp: () -> Void = {}
     var showSettings: (SettingsPage?) -> Void = { _ in }
     private var lastActiveApp: NSRunningApplication?
     var windowTarget: NSRunningApplication? { panel?.previousApp ?? lastActiveApp }
@@ -66,10 +76,15 @@ final class Launcher {
 
     init(store: Store, board: NSPasteboard = .general, sessionActive: Bool = true) throws {
         self.store = store
+        attendance = AttendanceReminder(store: store)
+        music = CloudMusicPlayer(store: store)
         widgets = try Widgets(store: store)
         windows = try WindowManager(store: store)
         appShortcuts = try AppShortcuts(store: store)
         appSearchOptions = try store.appSearchOptions()
+        let loadedCommandOptions = try store.commandOptions()
+        commandOptions = loadedCommandOptions
+        Search.updateCommandOptions(loadedCommandOptions)
         appSwitcher = try AppSwitcher(store: store)
         keyDisplay = try KeyDisplay(store: store)
         let accounts = try store.get("onepassword_accounts")
@@ -166,20 +181,24 @@ final class Launcher {
 
     func show() { panel?.showLauncher() }
 
-    func restoreShortcuts(_ register: (Shortcut, LauncherKey) throws -> Void) throws {
+    func restoreShortcuts(_ register: (Shortcut, LauncherKey) throws -> Void,
+                          restoreCommands: ((Shortcut, Hit) throws -> Void)? = nil) throws {
         func restore(_ action: LauncherKey) {
             do {
                 if let choice = try action.saved(in: store) { try register(choice, action) }
             } catch { hotkeys[action] = .failed(error.localizedDescription) }
         }
-        // Keep binding priority, but delay the search error alert until every group has tried.
+        // Keep binding priority, and restore every group (including custom commands) before throwing any search conflict.
         restore(.search)
         restore(.clipboard)
-        windows.retry()
+        windows.retry { [weak self] key in self?.shortcutOwner(for: key, registeredOnly: true) != nil }
         restore(.capture)
-        appShortcuts.retry()
+        appShortcuts.retry { [weak self] key in self?.shortcutOwner(for: key, registeredOnly: true) != nil }
         for action in LauncherKey.allCases where ![.search, .clipboard, .capture].contains(action) {
             restore(action)
+        }
+        if let restoreCommands {
+            restoreCommandShortcuts(restoreCommands)
         }
         if let message = hotkeys[.search]?.error { throw LumenError(message) }
     }
@@ -193,6 +212,125 @@ final class Launcher {
         LauncherKey.allCases.first { binding(for: $0) == key }
     }
 
+    func commandOption(for hit: Hit) -> CommandOption {
+        commandOptions[hit.path] ?? .default
+    }
+
+    func primaryInlineTrigger(for hit: Hit) -> String? {
+        guard let descriptor = CommandCatalog.descriptor(for: hit),
+              let defaultTrigger = descriptor.defaultInlineTrigger else { return nil }
+        let opt = commandOption(for: hit)
+        guard opt.enabled && opt.inlineEnabled else { return nil }
+        return opt.inlineTrigger.isEmpty ? defaultTrigger : opt.inlineTrigger
+    }
+
+    func commandShortcut(for hit: Hit) -> Shortcut? {
+        if case .registered(let shortcut) = commandHotkeys[hit.path] { return shortcut }
+        if registerCommandHotkey == nil { return commandOption(for: hit).shortcut }
+        return nil
+    }
+
+    func shortcutOwner(for key: Shortcut, excludingAction: LauncherKey? = nil,
+                       excludingCommand: String? = nil, excludingWindow: WindowCommand? = nil,
+                       excludingApp: String? = nil, registeredOnly: Bool = false) -> String? {
+        for action in LauncherKey.allCases where action != excludingAction {
+            if binding(for: action) == key { return action.displayTitle }
+            if !registeredOnly, hotkeys[action]?.error != nil, (try? action.saved(in: store)) == key {
+                return action.displayTitle
+            }
+        }
+        for command in WindowCommand.allCases where command != excludingWindow {
+            if registeredOnly && !windows.isRegistered(command) { continue }
+            if windows.shortcuts[command] == key { return command.title }
+        }
+        for hit in CommandCatalog.customHotkeyCommands where hit.path != excludingCommand {
+            if case .registered(let existing) = commandHotkeys[hit.path], existing == key {
+                return hit.title
+            }
+            if !registeredOnly, commandOption(for: hit).shortcut == key {
+                return hit.title
+            }
+        }
+        for (path, binding) in appShortcuts.bindings where path != excludingApp {
+            if registeredOnly && !appShortcuts.isRegistered(path) { continue }
+            if case .key(let existing) = binding, existing == key {
+                return apps.first { $0.path == path }?.title
+                    ?? URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+            }
+        }
+        return nil
+    }
+
+    func setWindowShortcut(_ shortcut: Shortcut?, for command: WindowCommand) throws {
+        if let shortcut, let owner = shortcutOwner(for: shortcut, excludingWindow: command) {
+            throw LumenError("\(shortcut.title) 已被「\(owner)」占用。")
+        }
+        try windows.bind(command, to: shortcut)
+    }
+
+    func restoreCommandShortcuts(_ register: (Shortcut, Hit) throws -> Void) {
+        for hit in CommandCatalog.customHotkeyCommands {
+            guard let shortcut = commandOption(for: hit).shortcut else { continue }
+            do { try register(shortcut, hit) }
+            catch { commandHotkeys[hit.path] = .failed(error.localizedDescription) }
+        }
+    }
+
+    func setCommandOption(_ next: CommandOption, for hit: Hit) throws {
+        let trigger = try CommandOption.validateInlineTrigger(next.inlineTrigger)
+        let builtIn = CommandCatalog.descriptor(for: hit)?.builtInAliases ?? []
+        var aliasesCustomized = next.aliasesCustomized
+        var storedAliases = next.aliases
+        if aliasesCustomized,
+           storedAliases.map({ $0.lowercased() }) == builtIn.map({ $0.lowercased() }) {
+            aliasesCustomized = false
+            storedAliases = []
+        }
+        let normalized = CommandOption(
+            aliases: aliasesCustomized ? storedAliases : [],
+            aliasesCustomized: aliasesCustomized,
+            inlineTrigger: trigger,
+            inlineEnabled: next.inlineEnabled,
+            shortcut: next.shortcut,
+            enabled: next.enabled
+        )
+        let myTriggers = Search.activeInlineTriggers(for: hit, option: normalized)
+        if !myTriggers.isEmpty {
+            for desc in CommandCatalog.all where desc.hit.path != hit.path && desc.supportsInline {
+                let other = commandOption(for: desc.hit)
+                let otherTriggers = Search.activeInlineTriggers(for: desc.hit, option: other)
+                let conflicts = myTriggers.intersection(otherTriggers)
+                if let conflict = conflicts.sorted().first {
+                    throw LumenError("内联触发词「\(conflict)」已被「\(desc.hit.title)」占用。")
+                }
+            }
+        }
+        guard normalized != commandOption(for: hit) else { return }
+        try store.setCommandOption(hit.path, normalized)
+        commandOptions[hit.path] = normalized.isDefault ? nil : normalized
+        Search.updateCommandOptions(commandOptions)
+        if panel?.searchVisible == true { resetSearchResults() }
+    }
+
+    func setCommandShortcut(_ shortcut: Shortcut?, for hit: Hit) throws {
+        guard CommandCatalog.hotKeyID(for: hit) != nil else {
+            throw LumenError("此命令的快捷键请通过对应分组设置。")
+        }
+        if let shortcut, let owner = shortcutOwner(for: shortcut, excludingCommand: hit.path) {
+            throw LumenError("\(shortcut.title) 已被「\(owner)」占用。")
+        }
+        var next = commandOption(for: hit)
+        next.shortcut = shortcut
+        if let registerCommandHotkey {
+            try registerCommandHotkey(shortcut, hit) {
+                try setCommandOption(next, for: hit)
+            }
+        } else {
+            try setCommandOption(next, for: hit)
+            commandHotkeys[hit.path] = shortcut.map { .registered($0) }
+        }
+    }
+
     func handleScreenShortcut(_ key: Shortcut, repeating: Bool) -> Bool {
         guard let action = boundAction(for: key),
               action == .lockScreen || action == .recording || action.captureMode != nil else { return false }
@@ -203,10 +341,25 @@ final class Launcher {
         return true
     }
 
+    func handleCommandShortcut(_ key: Shortcut, repeating: Bool) -> Bool {
+        guard let path = commandHotkeys.first(where: {
+            if case .registered(let existing) = $0.value { return existing == key }
+            return false
+        })?.key, let hit = CommandCatalog.descriptor(forPath: path)?.hit else { return false }
+        guard !repeating, !ShortcutRecorder.reportConflictIfRecording() else { return true }
+        onCommandHotkey?(hit)
+        return true
+    }
+
     func hide(restoreFocus: Bool = false) { panel?.dismiss(restoreFocus: restoreFocus) }
 
     func resumeSearch(preserving: Bool) {
-        if !preserving { inlineCommand = nil }
+        if !preserving {
+            inlineCommand = nil
+            ipLookup.reset()
+        } else if let draft = inlineCommand, draft.hit == .ipLookup, ipLookup.info == nil {
+            ipLookup.updateInline(draft.input, immediate: false)
+        }
         status = lumen_status()
         refreshApps()
         search(preserving ? text : "", preserveSelection: preserving)
@@ -216,6 +369,7 @@ final class Launcher {
         previewedFile = nil
         actions.dismiss()
         calculator.update("")
+        ipLookup.cancel()
     }
 
     func suspendSearch() {
@@ -227,6 +381,7 @@ final class Launcher {
 
     func resetSuspendedSearch() {
         inlineCommand = nil
+        ipLookup.reset()
         selected = 0
         guard !text.isEmpty || scope != .all else { return }
         text = ""
@@ -382,11 +537,14 @@ final class Launcher {
         if inlineCommand != nil {
             inlineCommand?.input = value
             message = nil
+            if inlineCommand?.hit == .ipLookup {
+                ipLookup.updateInline(value, immediate: false)
+            }
         } else if scope == .all || scope == .commands, let panel, panel.searchVisible,
                   let query = DeveloperTool.query(value), let input = query.input {
             text = query.tool.rawValue
             panel.present(DeveloperView(panel: panel, tool: query.tool, input: input))
-        } else if scope != .files, let word = Search.commandWord(in: value[...]), word.endIndex < value.endIndex,
+        } else if scope == .all || scope == .commands, let word = Search.commandWord(in: value[...]), word.endIndex < value.endIndex,
                   let hit = Search.inlineHit(for: String(word)) {
             beginInline(hit, command: String(word), input: String(value[value.index(after: word.endIndex)...]))
         } else {
@@ -403,21 +561,28 @@ final class Launcher {
     }
 
     var inlineCandidate: Hit? {
-        guard scope != .files, inlineCommand == nil else { return nil }
+        guard scope == .all || scope == .commands, inlineCommand == nil else { return nil }
         if pending { return Search.inlineHit(for: text) }
         guard hits.indices.contains(selected) else { return nil }
         let hit = hits[selected]
-        return hit == .translate || hit == .google ? hit : nil
+        guard hit == .translate || hit == .google || hit == .ipLookup
+            || hit == .tlsInspect || hit == .whoisLookup else { return nil }
+        let opt = commandOption(for: hit)
+        return opt.enabled && opt.inlineEnabled ? hit : nil
     }
 
     func beginInline(_ hit: Hit, command: String, input: String = "") {
         inlineCommand = (hit, command, input)
         search("")
         focusField()
+        if hit == .ipLookup {
+            ipLookup.updateInline(input, immediate: false)
+        }
     }
 
     func cancelInline() {
         guard let draft = inlineCommand else { return }
+        if draft.hit == .ipLookup { ipLookup.reset() }
         inlineCommand = nil
         search(draft.command)
         focusField()
@@ -436,6 +601,12 @@ final class Launcher {
         guard let draft = inlineCommand else { return }
         if draft.hit == .translate {
             if let panel { panel.present(TranslationView(panel: panel, input: draft.input)) }
+        } else if draft.hit == .ipLookup {
+            ipLookup.submit(draft.input)
+        } else if draft.hit == .tlsInspect {
+            if let panel { panel.present(TLSInspectorView(panel: panel, input: draft.input)) }
+        } else if draft.hit == .whoisLookup {
+            if let panel { panel.present(WHOISView(panel: panel, input: draft.input)) }
         } else if draft.hit == .google, let url = Search.googleURL(draft.input) {
             guard NSWorkspace.shared.open(url) else {
                 message = "无法在默认浏览器中打开 Google 搜索"
@@ -529,7 +700,15 @@ final class Launcher {
             .init(title: "在访达中显示", icon: ActionMenu.finderIcon, keys: "⌘↵") { [weak self] in self?.open(hit, reveal: true) },
             .init(title: "在访达中显示简介", icon: ActionMenu.finderIcon, keys: "⌘I") { [weak self] in self?.showInfo(hit) }
         ]
-        guard hit.kind == .app else { return items }
+        guard hit.kind == .app else {
+            if hit.kind == .file && SubjectCutout.supportsFile(hit.url) {
+                items.append(.init(title: "一键抠图去背景", icon: "wand.and.stars", startsGroup: true) { [weak self] in
+                    guard let self, let panel = self.panel else { return }
+                    panel.present(SubjectCutoutView(panel: panel, initialURL: hit.url, initialLabel: hit.title))
+                })
+            }
+            return items
+        }
         items.append(.init(title: "显示包内容", icon: "folder", keys: "⌥⌘I") { [weak self] in self?.showPackage(hit) })
         let favorite = favoritePaths.contains(hit.path)
         items.append(.init(title: favorite ? "从收藏中移除" : "添加到收藏", icon: favorite ? "star.fill" : "star",
@@ -664,12 +843,31 @@ final class Launcher {
         }
     }
 
-    private func open(_ hit: Hit, reveal: Bool = false) {
+    func openCommand(_ hit: Hit) {
+        guard hit.kind == .command else { return }
+        open(hit, fromHotkey: true)
+    }
+
+    private func open(_ hit: Hit, reveal: Bool = false, fromHotkey: Bool = false) {
         if hit.kind == .command {
             if hit == .translate, let panel { panel.present(TranslationView(panel: panel, input: "")) }
             else if hit == .google { beginInline(hit, command: text) }
+            else if hit == .ipLookup, let panel { panel.present(IPLookupView(panel: panel, flow: ipLookup, input: "")) }
+            else if hit == .tlsInspect, let panel { panel.present(TLSInspectorView(panel: panel, input: "")) }
+            else if hit == .whoisLookup, let panel { panel.present(WHOISView(panel: panel, input: "")) }
+            else if hit == .screenAnnotate {
+                let target = panel?.focusReturnTarget
+                panel?.dismiss(immediately: true)
+                toggleScreenAnnotate(target)
+            }
+            else if hit == .redactClipboard, let panel { panel.present(PrivacyRedactView(panel: panel, input: "")) }
+            else if hit == .subjectCutout, let panel { panel.present(SubjectCutoutView(panel: panel)) }
+            else if hit == .cloudMusic, let panel { panel.present(CloudMusicView(panel: panel)) }
+            else if hit == .bilibili, let panel { panel.present(BilibiliView(flow: BilibiliFlow(store: store), panel: panel)) }
             else if hit == .switchApps { appSwitcher.show() }
             else if hit == .lockScreen { lockScreen() }
+            else if hit == .restartLumen { restartApp() }
+            else if hit == .quitLumen { quitApp() }
             else if hit == .recording {
                 toggleRecording()
                 panel?.dismiss(restoreFocus: recording != nil, immediately: true)
@@ -687,10 +885,12 @@ final class Launcher {
             else if hit == .uninstall { showUninstall(nil) }
             else if hit == .brew, let panel { panel.present(BrewView(flow: brew, panel: panel)) }
             else if let tool = hit.developerTool, let panel {
-                let input = hit.detectedInput ?? DeveloperTool.query(text)?.input ?? ""
+                let input = fromHotkey ? "" : (hit.detectedInput ?? DeveloperTool.query(text)?.input ?? "")
                 panel.present(DeveloperView(panel: panel, tool: tool, input: input))
             }
-            else if hit == .processes, let panel { panel.present(ProcessView(flow: processes, panel: panel)) }
+            else if hit == .processes, let panel {
+                panel.present(ProcessView(flow: processes, panel: panel, ignoreSearchText: fromHotkey))
+            }
             else if hit == .passwords, passwordAccounts.isEmpty { showSettings(.passwords) }
             else if hit == .passwords, let panel { panel.present(PasswordView(flow: PasswordFlow(panel: panel), panel: panel)) }
             else if let command = hit.windowCommand { arrange(command) }

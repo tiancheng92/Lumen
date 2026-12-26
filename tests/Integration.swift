@@ -118,17 +118,21 @@ enum Integration {
         precondition(panel.performKeyEquivalent(with: comma))
         precondition(panel.handleClipboardKeyEquivalent(comma))
         precondition(pages == [nil, .clipboard])
-        for (command, hit) in [("gs", Hit.google), ("tr", .translate)] {
+        for (command, hit) in [("gs", Hit.google), ("tr", .translate), ("ip", .ipLookup), ("tls", .tlsInspect), ("whois", .whoisLookup)] {
             launcher.editField(command)
             launcher.focusField()
             press(kVK_Tab)
             precondition(launcher.inlineCommand?.hit == hit && launcher.field?.stringValue == "")
+            if hit == .ipLookup { precondition(!host.rootView.showsWidgets) }
             press(kVK_Delete)
             precondition(launcher.inlineCommand == nil && launcher.field?.stringValue == command)
-            launcher.editField(command + " 你好")
-            precondition(launcher.inlineCommand?.hit == hit && launcher.field?.stringValue == "你好")
+            let sample = hit == .ipLookup ? "192.168.1.1" : (hit == .tlsInspect || hit == .whoisLookup) ? "apple.com" : "你好"
+            launcher.editField(command + " " + sample)
+            precondition(launcher.inlineCommand?.hit == hit && launcher.field?.stringValue == sample)
+            if hit == .ipLookup { precondition(launcher.ipLookup.info?.specialRange == .privateLAN) }
             press(kVK_Escape)
             precondition(launcher.inlineCommand == nil && launcher.field?.stringValue == command)
+            if hit == .ipLookup { precondition(launcher.ipLookup.info == nil) }
         }
         print("Deferred widgets, focus, marked text, first letter, repeated input and inline command keys OK")
         let savedAction = launcher.lockScreen
@@ -197,7 +201,7 @@ enum Integration {
         for value in ["older", "newer"] {
             board.clearContents()
             board.setString(value, forType: .string)
-            try history.record(Clip.read(from: board, source: "Test", bundleID: nil)!)
+            try await history.recordAndWait(Clip.read(from: board, source: "Test", bundleID: nil)!)
         }
         let timeout = ContinuousClock.now + .seconds(3)
         while !surface.subviews.contains(where: { $0 is NSHostingView<ClipboardView> }) && .now < timeout {
@@ -434,7 +438,7 @@ enum Integration {
         precondition(SearchPanel.editableInput(in: panel, excluding: search) === filter)
         try await testSearchInput(reopened)
         try await testReturnToSearch(reopened)
-        try await testPanelPages(reopened)
+        try await testPanelPages(reopened, board: board)
         try testNavigation(reopened)
         let devPanel = SearchPanel(reopened)
         let developer = DeveloperView(panel: devPanel, tool: .json, input: "{}")
@@ -660,7 +664,7 @@ enum Integration {
     }
 
     @MainActor static func main() async throws {
-        let suites = ["launcher", "search", "widgets", "window", "tools", "capture", "clipboard", "passwords", "pipes"]
+        let suites = ["launcher", "search", "widgets", "window", "tools", "capture", "clipboard", "passwords", "pipes", "attendance"]
         let selected = CommandLine.arguments.dropFirst()
         if selected.elementsEqual(["--list"]) { print(suites.joined(separator: " ")); return }
         for suite in selected.isEmpty ? suites : Array(selected) {
@@ -679,6 +683,10 @@ enum Integration {
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: base) }
         switch suite {
+        case "attendance":
+            let store = try Store(directory: base)
+            try testAttendance(store)
+            try await testWorkdayCalendar(store)
         case "launcher":
             try await testSearchPause()
             try await testAppearance()
@@ -716,6 +724,23 @@ enum Integration {
             if Locale.preferredLanguages.first?.hasPrefix("zh-Hans") == true {
                 for word in ["计算器", "jsq", "jisuanqi"] { try check(word, "Calculator.app") }
             }
+            // Verify strict search priority: Command > App > Folder > File
+            let priorityFolder = base.appendingPathComponent("whois-folder")
+            let priorityFile = base.appendingPathComponent("whois.txt")
+            try fm.createDirectory(at: priorityFolder, withIntermediateDirectories: true)
+            try Data().write(to: priorityFile)
+            try Search.start(scopes, in: store, rebuild: true)
+            waitForIndex()
+            let priorityApps = apps + [AppEntry(path: "/Applications/WhoisViewer.app", title: "WhoisViewer", aliases: [])]
+            try Search.update(.init(apps: priorityApps, usage: [priorityFile.path: 100], favorites: []))
+            let ordered = try Search.query("whoi", scope: .all, limit: 10, ticket: 2)
+            precondition(ordered.prefix(4).map(\.kind) == [.command, .app, .folder, .file],
+                         "Expected command > app > folder > file, got \(ordered.map { ($0.kind, $0.title) })")
+            try fm.removeItem(at: priorityFolder)
+            try fm.removeItem(at: priorityFile)
+            try Search.start(scopes, in: store, rebuild: true)
+            waitForIndex()
+            try Search.update(.init(apps: apps, usage: [:], favorites: []))
             try check("Safari", "Safari.app", .apps)
             try check("Calculator", nil, .files)
             try check("流光一闪", "流光一闪", .files)
@@ -771,7 +796,7 @@ enum Integration {
             try check("测试 md", file.lastPathComponent)
             print("Swift 6 ↔ Rust OK · \(apps.count) apps · SQLite, shortcut, scopes, exclusions, paths, history, cancellation")
         case "widgets":
-            try testWidgets()
+            try await testWidgets()
             try await testCodexPipe()
             try await testCodexCache()
             testAgendaWidget()
@@ -782,7 +807,17 @@ enum Integration {
             try testAppShortcuts(directory: base)
             try await testApplicationToggle()
         case "tools":
+            try await testBilibiliLogin()
+            try await testBilibili(in: folder)
+            try testCloudMusicCatalog()
+            try testCloudMusicLyrics()
+            try await testCloudMusicWeb(in: folder)
+            try await testCloudMusicDrive()
+            try await testCloudMusicPlayer(in: folder)
             try await testExchangeRates()
+            try await testIPLookup()
+            try testDateTLSWhoisAnnotate()
+            try testPrivacyAndCutout()
             try await testBrewServices()
             try testDeveloperTools()
             testCodeLanguage()
@@ -814,7 +849,7 @@ enum Integration {
             try await testCaptureTranslation(samplePNG)
         case "clipboard":
             let sample = try testClip()
-            try testClipboardStore(directory: base, clip: sample)
+            try await testClipboardStore(directory: base, clip: sample)
             try await testClipboardHistory(directory: base)
             try testClipMarkup()
             let samplePNG = try await Task.detached(priority: .utility) { try await testClipRecognition() }.value

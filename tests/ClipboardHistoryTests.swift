@@ -1,12 +1,26 @@
 import AppKit
 
+extension ClipboardHistory {
+    func recordAndWait(_ clip: Clip) async throws {
+        record(clip)
+        await finishWrites()
+        if let error { throw LumenError(error) }
+    }
+}
+
 @MainActor func waitForSearch(_ history: ClipboardHistory) async throws {
+    await history.finishWrites()
     let deadline = Date().addingTimeInterval(30)
     while history.searching && Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
     precondition(!history.searching && history.error == nil)
 }
 
 @MainActor func testClipboardHistory(directory: URL) async throws {
+    try await testPendingClipboardWrites(directory: directory)
+    for text in ["A\0B", "é", "e\u{301}", "ガイド", "한글", "İ ΣΟΣ", String(repeating: "接e\u{301}", count: 1024)] {
+        expectEqual(Clip.normalizedBytes(text, lowercase: false), Data(text.precomposedStringWithCanonicalMapping.utf8))
+        expectEqual(Clip.normalizedBytes(text, lowercase: true), Data(text.lowercased().precomposedStringWithCanonicalMapping.utf8))
+    }
     let root = directory.appendingPathComponent(UUID().uuidString)
     let board = NSPasteboard.withUniqueName()
     defer {
@@ -26,6 +40,7 @@ import AppKit
 
     let store = try openStore()
     let history = try ClipboardHistory(store: store, board: board)
+    await history.finishWrites()
     precondition(!history.enabled && history.style == .list)
     precondition(history.retentionDays == 30 && history.pollInterval == nil)
     _ = fixture("before enabling")
@@ -47,6 +62,28 @@ import AppKit
     history.sessionActive = session.update(NSWorkspace.sessionDidBecomeActiveNotification)
     history.poll()
     precondition(history.pollInterval == 0.3 && history.clips.isEmpty)
+    for text in ["café", "ガイド", "한글"] {
+        let nfd = text.decomposedStringWithCanonicalMapping
+        let item = fixture(nfd)
+        try await history.recordAndWait(item)
+        history.query = "missing"
+        try await waitForSearch(history)
+        history.query = text
+        try await waitForSearch(history)
+        expectEqual(history.resultIDs, [item.id])
+        history.query = nfd + " Lumen"
+        try await waitForSearch(history)
+        expectEqual(history.resultIDs, [item.id])
+        history.query = ""
+        expectEqual(try history.fullClip(item.id).text.utf8.elementsEqual(nfd.utf8), true)
+        try await history.recordAndWait(fixture(text))
+        expectEqual(history.clips.count, 1)
+        history.query = nfd
+        try await waitForSearch(history)
+        expectEqual(history.resultCount, 1)
+        history.query = ""
+        try history.clear()
+    }
     let sample = " 模拟字段\n"
     try history.copySensitive(sample)
     let firstVersion = board.changeCount
@@ -54,6 +91,11 @@ import AppKit
     precondition(board.types?.contains(.init("org.nspasteboard.ConcealedType")) == true)
     precondition(board.types?.contains(.init("org.nspasteboard.TransientType")) == true)
     precondition(Clip.read(from: board, source: "Lumen Tests", bundleID: nil) == nil)
+    do {
+        _ = try history.redactionInput()
+        preconditionFailure("Protected text reached the redaction editor")
+    } catch is LumenError {}
+    precondition(board.changeCount == firstVersion)
     history.poll()
     precondition(history.clips.isEmpty)
     do {
@@ -64,25 +106,47 @@ import AppKit
     try history.copySensitive("second")
     history.clearSensitive(ifCurrent: firstVersion)
     precondition(board.string(forType: .string) == "second")
+    try history.copyRedacted("second")
+    precondition(Clip.read(from: board, source: "Lumen Tests", bundleID: nil) == nil)
     history.clearSensitive(ifCurrent: board.changeCount)
     precondition(board.string(forType: .string) == nil)
     try history.copySensitive(sample)
     _ = fixture("ordinary")
     history.clearSensitive()
     precondition(board.string(forType: .string) == "ordinary")
+    expectEqual(try history.redactionInput(), "ordinary")
+    board.setString("com.bitwarden.desktop", forType: .init("org.nspasteboard.source"))
+    do {
+        _ = try history.redactionInput()
+        preconditionFailure("Password manager origin was ignored")
+    } catch is LumenError {}
+    let large = fixture(String(repeating: "x", count: 1_048_577))
+    let largeVersion = board.changeCount
+    do {
+        _ = try history.redactionInput()
+        preconditionFailure("Oversized clipboard loaded into redaction editor")
+    } catch is LumenError {}
+    do {
+        _ = try await PrivacyRedactor.process(large.text)
+        preconditionFailure("Oversized text redacted")
+    } catch is LumenError {}
+    precondition(board.changeCount == largeVersion)
+    let redacted = try await PrivacyRedactor.process("hello@example.org")
+    try history.copyRedacted(redacted.output)
+    expectEqual(board.string(forType: .string), "[EMAIL]")
     try history.setStyle(.cards)
     let first = fixture("流光一闪")
-    try history.record(first)
+    try await history.recordAndWait(first)
     try history.pin(ClipSummary(first))
     let earlier = fixture("保留早期记录")
-    try history.record(earlier)
+    try await history.recordAndWait(earlier)
     let duplicate = fixture(first.text, from: "Updated Source")
-    try history.record(duplicate)
+    try await history.recordAndWait(duplicate)
     precondition(history.clips.count == 2 && history.clips[0].pinned && history.clips[0].id == duplicate.id)
     let email = fixture("hello@example.org")
     let color = fixture("#FFAABB")
-    try history.record(email)
-    try history.record(color)
+    try await history.recordAndWait(email)
+    try await history.recordAndWait(color)
     let expected = [duplicate.id, color.id, email.id, earlier.id]
     precondition(history.clips.map(\.id) == expected)
 
@@ -95,6 +159,7 @@ import AppKit
 
     let restored = try ClipboardHistory(store: openStore(), board: board)
     restored.load()
+    await restored.finishWrites()
     precondition(restored.enabled && restored.style == .cards && restored.clips.map(\.id) == expected)
     restored.pinnedOnly = true
     restored.query = "Lumen"
@@ -171,18 +236,19 @@ import AppKit
     try restored.setEnabled(false)
     let reopened = try ClipboardHistory(store: openStore(), board: board)
     reopened.load()
+    await reopened.finishWrites()
     precondition(!reopened.enabled && reopened.clips.isEmpty && reopened.error == nil)
 
     precondition(ClipboardHistory.retentionOptions == [0, 1, 7, 14, 30, 31, 90, 365] && reopened.retentionDays == 30)
     timestamp = Date(timeIntervalSince1970: 1000)
     let pinned = fixture("保留置顶")
-    try reopened.record(pinned)
+    try await reopened.recordAndWait(pinned)
     try reopened.pin(ClipSummary(pinned))
     for days in ClipboardHistory.retentionOptions.dropFirst() {
         try reopened.setRetentionDays(0)
         let due = fixture("到期"), later = fixture("晚一秒到期")
-        try reopened.record(due)
-        try reopened.record(later)
+        try await reopened.recordAndWait(due)
+        try await reopened.recordAndWait(later)
         let boundary = due.date.addingTimeInterval(Double(days) * 86_400)
         try reopened.removeExpired(now: boundary.addingTimeInterval(1))
         precondition(reopened.clips.count == 3)
@@ -209,6 +275,7 @@ import AppKit
     // The app may restart while recording is paused and the panel is never opened.
     try openStore().saveClip(fixture("退出期间过期"))
     let paused = try ClipboardHistory(store: openStore(), board: board)
+    await paused.finishWrites()
     let retained = try openStore().loadClips()
     precondition(!paused.enabled && paused.retentionDays == 365 && paused.error == nil)
     precondition(paused.pollInterval == nil)
@@ -218,11 +285,12 @@ import AppKit
     let unpinned = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
     var recent = fixture("置顶之后复制")
     recent.date = unpinned.addingTimeInterval(-1)
-    try paused.record(recent)
+    try await paused.recordAndWait(recent)
     try paused.pin(ClipSummary(retained[0]), now: unpinned)
     precondition(paused.pollInterval == 60 && paused.selected?.date == unpinned)
     precondition(paused.resultIDs == [pinned.id, recent.id])
     let afterRestart = try ClipboardHistory(store: openStore(), board: board)
+    await afterRestart.finishWrites()
     let original = try afterRestart.fullClip(pinned.id)
     precondition(original.date == unpinned && !original.pinned && original.text == pinned.text)
     precondition(afterRestart.selected?.date == unpinned && afterRestart.clips.first?.date == unpinned)
@@ -235,26 +303,28 @@ import AppKit
     try paused.setRetentionDays(0)
     precondition(paused.pollInterval == nil)
     let old = fixture("永不清理")
-    try paused.record(old)
+    try await paused.recordAndWait(old)
     let unlimited = try ClipboardHistory(store: openStore(), board: board)
     unlimited.load()
+    await unlimited.finishWrites()
     unlimited.poll(now: .distantFuture)
     precondition(unlimited.retentionDays == 0 && unlimited.selected?.id == old.id)
 
     let count = 103
     let tail = "尾部唯一检索词"
-    try autoreleasepool {
+    do {
         let batch = try ClipboardHistory(store: openStore(), board: board)
         batch.load()
         let body = String(repeating: "x", count: 640 * 1024)
         for index in 0..<count {
-            try autoreleasepool { try batch.record(fixture("\(index)-\(body)\(index == 0 ? tail : "")")) }
+            try await batch.recordAndWait(autoreleasepool { fixture("\(index)-\(body)\(index == 0 ? tail : "")") })
         }
         precondition(batch.clips.count == count + 1 && batch.clips.last?.id == old.id)
         precondition(batch.clips.reduce(0) { $0 + $1.byteCount } > 64 * 1024 * 1024)
     }
     let reloaded = try ClipboardHistory(store: openStore(), board: board)
     reloaded.load()
+    await reloaded.finishWrites()
     precondition(reloaded.clips.count == count + 1 && reloaded.clips.last?.id == old.id)
     let firstPage = reloaded.results.count
     precondition((1...70).contains(firstPage) && reloaded.resultCount == count + 1)
@@ -289,15 +359,16 @@ import AppKit
     try reloaded.setLimits(limited, confirming: overflow)
     precondition(reloaded.clips.count == 101 && reloaded.clips.first?.id == pinnedID)
     let newest = fixture("newest item")
-    try reloaded.record(newest)
+    try await reloaded.recordAndWait(newest)
     expectEqual(reloaded.clips.count, 101)
     let newCopy = fixture("newest item")
-    try reloaded.record(newCopy)
+    try await reloaded.recordAndWait(newCopy)
     expectEqual(reloaded.clips.count, 101)
     try reloaded.pin(reloaded.store.summary(pinnedID))
     expectEqual(reloaded.clips.count, 100)
     precondition(reloaded.clips.contains { $0.id == pinnedID && !$0.pinned })
     let capped = try ClipboardHistory(store: openStore(), board: board, browsing: false)
+    await capped.finishWrites()
     expectEqual(capped.limits, limited)
     expectEqual(capped.clips.count, 100)
     precondition(capped.store.databaseBytes > 0)
@@ -309,12 +380,84 @@ import AppKit
     let known = try await reader.matches("newest", within: nil)
     expectEqual(known, [newCopy.id])
     let next = fixture("another newest result")
-    try capped.record(next)
+    try await capped.recordAndWait(next)
     expectEqual(try await reader.matches("newest", within: nil), [next.id, newCopy.id])
     try capped.delete(ClipSummary(newCopy))
     expectEqual(try await reader.matches("newest", within: nil), [next.id])
+    let writer = try openStore()
+    let added = fixture("distinctive external record")
+    try writer.saveClip(added)
+    expectEqual(try await reader.matches("distinctive", within: nil), [added.id])
+    try writer.set("scope", "2")
+    expectEqual(try await reader.matches("distinctive", within: nil), [added.id])
+    try writer.removeClips([added.id])
+    expectEqual(try await reader.matches("distinctive", within: nil), [])
     capped.closePanel()
     let reset = try capped.store.clipReader(search: true)
     precondition(reset !== reader)
     print("Clipboard quotas, pins, confirmation, independent readers and cache invalidation OK")
+}
+
+@MainActor private func testPendingClipboardWrites(directory: URL) async throws {
+    let root = directory.appendingPathComponent(UUID().uuidString)
+    let board = NSPasteboard.withUniqueName()
+    defer {
+        board.releaseGlobally()
+        try? FileManager.default.removeItem(at: root)
+    }
+    func copy(_ text: String) {
+        board.clearContents()
+        precondition(board.setString(text, forType: .string))
+    }
+    let store = try Store(directory: root)
+    try store.set("clipboard_enabled", "1")
+    copy("before launch")
+    let first = Clip.read(from: board, source: "Fixture", bundleID: nil)!
+    try store.saveClip(first)
+    let history = try ClipboardHistory(store: store, board: board, browsing: false)
+    precondition(history.loading)
+    history.openPanel()
+    history.query = "before"
+    copy("during startup")
+    history.poll()
+    try await waitForSearch(history)
+    expectEqual(history.resultIDs, [first.id])
+    expectEqual(history.clips.count, 2)
+    history.query = ""
+
+    // No suspension between these operations: each action must use the previous write's result.
+    let large = String(repeating: "a", count: 2 * 1024 * 1024)
+    copy(large)
+    history.poll()
+    try history.pin(ClipSummary(first))
+    copy(first.text)
+    history.poll()
+    await history.finishWrites()
+    precondition(history.error == nil && history.clips.count == 3)
+    precondition(history.clips[0].pinned && history.clips[0].id != first.id)
+    expectEqual(try history.fullClip(history.clips[0].id).text, first.text)
+    expectEqual(try history.fullClip(history.clips[1].id).text.utf8.count, large.utf8.count)
+
+    copy(large + "x")
+    history.poll()
+    copy("before clear")
+    history.poll()
+    try history.clear()
+    copy("after clear")
+    history.poll()
+    history.sessionActive = false
+    copy("locked")
+    history.poll()
+    history.sessionActive = true
+    history.poll()
+    try history.setEnabled(false)
+    copy("paused")
+    history.poll()
+    try history.setEnabled(true)
+    history.poll()
+    await history.finishWrites()
+    let persisted = try Store(directory: root).loadClips()
+    expectEqual(persisted.map(\.text), ["after clear"])
+    expectEqual(history.clips.map(\.id), persisted.map(\.id))
+    precondition(history.error == nil && !history.loading)
 }

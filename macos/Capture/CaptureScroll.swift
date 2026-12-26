@@ -44,30 +44,31 @@ final class CaptureScroll: NSPanel {
         border.contentView?.layer?.borderWidth = 2
         border.setFrame(area.insetBy(dx: -2, dy: -2), display: false)
         isMovableByWindowBackground = true
-        hasShadow = true
+        hasShadow = false
         appearance = NSAppearance(named: .darkAqua)
-        let host = contentView!
-        host.layer?.backgroundColor = NSColor(LumenStyle.surface).cgColor
-        host.layer?.cornerRadius = 16
-        host.layer?.cornerCurve = .continuous
-        host.layer?.borderWidth = 1
-        host.layer?.borderColor = NSColor.white.withAlphaComponent(0.15).cgColor
+        let host = CaptureGlassView(cornerRadius: 16, surfaceAlpha: 0.84)
+        host.frame = CGRect(origin: .zero, size: frame.size)
+        contentView = host
         let h = frame.height
         let title = NSTextField(labelWithString: "长截图")
         title.font = .systemFont(ofSize: 15, weight: .semibold)
-        title.frame = CGRect(x: 14, y: h - 34, width: 68, height: 22)
-        dimensions.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        dimensions.textColor = .secondaryLabelColor
+        title.textColor = .white
+        title.frame = CGRect(x: 14, y: h - 34, width: 64, height: 22)
+        dimensions.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        dimensions.textColor = NSColor.white.withAlphaComponent(0.72)
         dimensions.alignment = .right
-        dimensions.frame = CGRect(x: 82, y: h - 33, width: 130, height: 18)
+        dimensions.frame = CGRect(x: 78, y: h - 33, width: 132, height: 18)
         preview.frame = CGRect(x: 14, y: 100, width: 196, height: h - 144)
         preview.imageScaling = .scaleProportionallyUpOrDown
         preview.wantsLayer = true
-        preview.layer?.backgroundColor = NSColor(white: 0.04, alpha: 1).cgColor
-        preview.layer?.cornerRadius = 7
+        preview.layer?.backgroundColor = CaptureChrome.background.cgColor
+        preview.layer?.cornerRadius = 9
+        preview.layer?.cornerCurve = .continuous
+        preview.layer?.borderWidth = 0.7
+        preview.layer?.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
         preview.layer?.masksToBounds = true
         preview.setAccessibilityLabel("拼接预览")
-        hint.frame = CGRect(x: 13, y: 53, width: 198, height: 37)
+        hint.frame = CGRect(x: 14, y: 53, width: 196, height: 38)
         hint.font = .systemFont(ofSize: 12)
         for view in [title, dimensions, preview, hint] { host.addSubview(view) }
         func add(_ button: CaptureButton, _ title: String, _ action: Selector, _ key: String, _ x: Int, _ width: Int) {
@@ -76,14 +77,16 @@ final class CaptureScroll: NSPanel {
             button.action = action
             button.font = .systemFont(ofSize: 13, weight: button === done ? .semibold : .medium)
             button.primary = button === done
+            button.secondary = button !== done
             button.keyEquivalent = key
-            button.frame = NSRect(x: x, y: 13, width: width, height: 30)
+            button.frame = NSRect(x: x, y: 14, width: width, height: 30)
             host.addSubview(button)
+            button.refresh()
         }
-        add(CaptureButton(frame: .zero), "返回", #selector(back), "\u{1b}", 10, 58)
-        add(restart, "重截", #selector(begin), "", 74, 58)
+        add(CaptureButton(frame: .zero), "返回", #selector(back), "\u{1b}", 14, 56)
+        add(restart, "重截", #selector(begin), "", 76, 56)
         restart.toolTip = "清除已拼接的内容，从当前画面重新开始"
-        add(done, "完成", #selector(finish), "\r", 138, 76)
+        add(done, "完成", #selector(finish), "\r", 138, 72)
     }
 
     static func placement(for region: CGRect, in bounds: CGRect) -> CGRect {
@@ -99,7 +102,8 @@ final class CaptureScroll: NSPanel {
         stitch = CaptureStitch()
         dimensions.stringValue = ""
         preview.image = nil
-        hint.textColor = .secondaryLabelColor
+        border.contentView?.layer?.borderColor = LumenStyle.blue.cgColor
+        hint.textColor = NSColor.white.withAlphaComponent(0.72)
         hint.stringValue = "正在准备选区…"
         done.title = "完成"
         done.isEnabled = false
@@ -144,10 +148,11 @@ final class CaptureScroll: NSPanel {
         case .first, .advanced, .unchanged:
             if update.state == .unchanged && !paused { return }
             paused = false
+            border.contentView?.layer?.borderColor = LumenStyle.blue.cgColor
             if let image = update.thumbnail { preview.image = NSImage(cgImage: image, size: .zero) }
             dimensions.stringValue = "\(update.width) × \(update.height) px"
             hint.stringValue = "在蓝框内缓慢向下滚动\n按回车完成，Esc 返回选区"
-            hint.textColor = .secondaryLabelColor
+            hint.textColor = NSColor.white.withAlphaComponent(0.72)
             restart.isEnabled = true
             done.isEnabled = true
             done.title = "完成"
@@ -158,8 +163,9 @@ final class CaptureScroll: NSPanel {
 
     private func warn(_ text: String) {
         paused = true
+        border.contentView?.layer?.borderColor = CaptureChrome.amber.cgColor
         hint.stringValue = text
-        hint.textColor = .systemOrange
+        hint.textColor = CaptureChrome.amber
         done.title = "保留已有"
         done.isEnabled = true
         restart.isEnabled = true

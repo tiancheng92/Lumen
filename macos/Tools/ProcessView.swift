@@ -3,15 +3,13 @@ import SwiftUI
 struct ProcessView: View {
     @Bindable var flow: ProcessFlow
     unowned let panel: SearchPanel
+    var ignoreSearchText = false
     @FocusState private var focused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Button(action: panel.back) {
-                    Image(systemName: "chevron.left").font(.system(size: 16, weight: .medium))
-                        .frame(width: 26, height: 34)
-                }.accessibilityLabel("返回").help("返回  Esc")
+                LumenBackButton(action: panel.back)
                 TextField("搜索进程名、PID 或本地端口", text: $flow.query)
                     .font(.system(size: 19)).textFieldStyle(.plain).focused($focused)
                     .disabled(flow.actions.isPresented || flow.confirmation != nil)
@@ -22,8 +20,11 @@ struct ProcessView: View {
                         Text("⌘").lumenKey()
                         Text("R").lumenKey()
                     }
-                }.disabled(flow.task != nil || flow.confirmation != nil)
-            }.padding(.horizontal, 16).frame(height: 58).background(WindowDragArea())
+                }
+                .buttonStyle(LumenButton(.secondary))
+                .fixedSize()
+                .disabled(flow.task != nil || flow.confirmation != nil)
+            }.lumenPageHeader()
             Divider()
             Group {
                 if let request = flow.confirmation { confirmation(request) }
@@ -33,14 +34,14 @@ struct ProcessView: View {
                         Divider()
                         if let entry = flow.selected { detail(entry) }
                         else {
-                            VStack(spacing: 12) {
-                                if flow.task != nil { ProgressView().controlSize(.small) }
-                                else {
-                                    Image(systemName: "waveform.path.ecg").font(.system(size: 29))
-                                    Text(flow.error ?? "没有匹配的进程").multilineTextAlignment(.center)
-                                    Text("试试进程名、pid:123 或 :8080").font(.system(size: 12))
-                                }
-                            }.foregroundStyle(LumenStyle.secondary).frame(maxWidth: .infinity)
+                            LumenEmptyState(
+                                symbol: flow.error == nil ? "waveform.path.ecg" : "exclamationmark.triangle.fill",
+                                tint: flow.error == nil ? LumenStyle.secondary : LumenStyle.amber,
+                                title: flow.task != nil ? "正在扫描进程…" : (flow.error ?? "没有匹配的进程"),
+                                subtitle: flow.task == nil && flow.error == nil ? "试试进程名、pid:123 或 :8080" : nil,
+                                loading: flow.task != nil
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                         }
                     }
                 }
@@ -69,26 +70,27 @@ struct ProcessView: View {
                 Spacer()
                 Text("\(String(flow.rows.count)) 个进程").monospacedDigit().foregroundStyle(LumenStyle.secondary)
             }.padding(.horizontal, 14).frame(height: 47)
+            Divider().opacity(0.5)
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 2) {
                         ForEach(Array(flow.rows.enumerated()), id: \.element.pid) { index, item in
                             row(item, index: index).id(item.pid)
                         }
-                    }.padding(.horizontal, 8).padding(.bottom, 8)
+                    }.padding(.horizontal, 8).padding(.top, 6).padding(.bottom, 8)
                 }.onChange(of: flow.selected?.pid, initial: true) { _, pid in
                     if let pid { proxy.scrollTo(pid) }
                 }
             }
-        }.background(Color.primary.opacity(0.018))
+        }.background(Color.primary.opacity(0.02))
     }
 
     private func icon(_ entry: ProcessEntry, size: CGFloat) -> some View {
-        let color: Color = entry.listening ? .green : entry.hasPorts ? LumenStyle.accent : LumenStyle.secondary
+        let color: Color = entry.listening ? LumenStyle.mint : entry.hasPorts ? LumenStyle.accent : LumenStyle.secondary
         return Image(systemName: entry.listening ? "antenna.radiowaves.left.and.right" : entry.hasPorts ? "network" : "cpu")
-            .font(.system(size: size * 0.50, weight: .medium)).foregroundStyle(color)
+            .font(.system(size: size * 0.48, weight: .medium)).foregroundStyle(color)
             .frame(width: size, height: size)
-            .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: size * 0.25))
+            .background(color.opacity(0.14), in: RoundedRectangle(cornerRadius: size * 0.25, style: .continuous))
             .accessibilityHidden(true)
     }
 
@@ -119,12 +121,14 @@ struct ProcessView: View {
                 }.font(.system(size: 12)).monospacedDigit().foregroundStyle(LumenStyle.secondary)
             }
             Button { flow.index = index; flow.showActions() } label: {
-                Image(systemName: "ellipsis").frame(width: 24, height: 30)
-            }.accessibilityLabel("\(entry.name) 操作")
+                Image(systemName: "ellipsis").frame(width: 28, height: 28)
+            }
+            .buttonStyle(LumenButton(.icon))
+            .accessibilityLabel("\(entry.name) 操作")
         }
         .lineLimit(1).padding(.horizontal, 10).frame(height: 52)
-        .background(selected ? LumenStyle.selection : .clear, in: LumenStyle.control)
-        .contentShape(Rectangle()).onTapGesture { flow.index = index }
+        .lumenRow(selected: selected, accentBar: true)
+        .onTapGesture { flow.index = index }
         .overlay { SecondaryClick { flow.index = index; flow.showActions() } }
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -182,14 +186,14 @@ struct ProcessView: View {
                     LazyVStack(spacing: 4) {
                         ForEach(ports, id: \.self) { port in
                             HStack(spacing: 9) {
-                                Circle().fill(port.kind == .listening ? Color.green : LumenStyle.accent)
+                                Circle().fill(port.kind == .listening ? LumenStyle.mint : LumenStyle.accent)
                                     .frame(width: 6, height: 6)
                                 Text(String(port.number)).font(.system(size: 14, weight: .medium, design: .monospaced))
                                 Spacer()
                                 Text(port.kind.label).foregroundStyle(LumenStyle.secondary)
                             }.padding(.horizontal, 10).frame(height: 31)
                             .background(port == entry.matchedPort ? LumenStyle.selection : Color.primary.opacity(0.045),
-                                        in: RoundedRectangle(cornerRadius: 7))
+                                        in: LumenStyle.control)
                         }
                     }
                 }.id(entry.id)
@@ -203,7 +207,7 @@ struct ProcessView: View {
             let hint = flow.selected?.restriction ?? "本机有 \(flow.portCount) 个进程占用端口 · 每 5 秒刷新"
             let status = flow.error ?? (flow.message.isEmpty ? hint : flow.message)
             Text(verbatim: status).lineLimit(1).help(status)
-                .foregroundStyle(flow.error == nil ? LumenStyle.secondary : Color.orange)
+                .foregroundStyle(flow.error == nil ? LumenStyle.secondary : LumenStyle.coral)
             Spacer(minLength: 0)
             if let item = flow.selected {
                 if item.restriction == nil {
@@ -255,7 +259,7 @@ extension ProcessView: PanelPage {
 
     func show(restoring: NSView?, opening: Bool) {
         if restoring == nil {
-            let text = panel.launcher.text
+            let text = ignoreSearchText ? "" : panel.launcher.text
             let command = text.split(whereSeparator: \.isWhitespace).first?.lowercased() ?? ""
             flow.open(query: Search.processQuery(text) ?? "", portsOnly: Search.portAliases.contains(command))
         } else { flow.refresh() }

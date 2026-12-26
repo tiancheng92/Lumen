@@ -261,8 +261,9 @@ private struct RingView: View {
             }
         }
         .padding(.horizontal, 11).padding(.vertical, 7)
-        .foregroundStyle(.white).background(.black.opacity(0.72), in: RoundedRectangle(cornerRadius: 15))
-        .overlay(RoundedRectangle(cornerRadius: 15).strokeBorder(rim, lineWidth: 0.65))
+        .foregroundStyle(.white)
+        .background(LumenStyle.surface.opacity(0.88), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(rim, lineWidth: 0.7))
         .frame(maxWidth: ring.radius * 0.68).offset(y: 14)
     }
 
@@ -399,11 +400,13 @@ private struct AppPreview: View {
     let title: String
     let badge: String?
     @Environment(\.displayScale) private var scale
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var image: CGImage?
+    @State private var hovered = false
 
     var body: some View {
         let icon: NSImage = app.icon ?? NSApp.applicationIconImage
-        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let shape = LumenStyle.card
         VStack(spacing: 6) {
             ZStack {
                 if let image {
@@ -414,26 +417,31 @@ private struct AppPreview: View {
                 }
             }
             .frame(width: size.width, height: size.height)
-            .background(.black.opacity(0.16), in: RoundedRectangle(cornerRadius: 9))
-            .clipShape(RoundedRectangle(cornerRadius: 9))
+            .background(.black.opacity(0.18), in: LumenStyle.control)
+            .clipShape(LumenStyle.control)
+            .overlay(LumenStyle.control.strokeBorder(.white.opacity(0.08), lineWidth: 0.6))
             .overlay(alignment: .topTrailing) {
                 if let badge {
                     Text(verbatim: badge).font(.system(size: 11, weight: .semibold).monospacedDigit())
                         .foregroundStyle(.white).padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(.black.opacity(0.75), in: Capsule()).padding(5)
+                        .background(LumenStyle.background.opacity(0.82), in: Capsule())
+                        .overlay(Capsule().strokeBorder(.white.opacity(0.18), lineWidth: 0.6))
+                        .padding(5)
                 }
             }
             HStack(spacing: 6) {
                 if image != nil { Image(nsImage: icon).resizable().frame(width: 21, height: 21) }
                 Text(verbatim: title).lineLimit(1).truncationMode(.middle)
                     .font(.system(size: 13, weight: .medium)).foregroundStyle(LumenStyle.ink)
-                if app.isHidden { Image(systemName: "eye.slash").foregroundStyle(.secondary) }
+                if app.isHidden { Image(systemName: "eye.slash").foregroundStyle(LumenStyle.secondary) }
             }.frame(width: size.width, height: 22)
         }
         .padding(8)
-        .background(selected ? LumenStyle.selection : Color.primary.opacity(0.045), in: shape)
-        .overlay(shape.strokeBorder(selected ? LumenStyle.accent : .clear, lineWidth: 2))
+        .background(selected ? LumenStyle.selection : Color.primary.opacity(hovered ? 0.085 : 0.045), in: shape)
+        .overlay(shape.strokeBorder(selected ? LumenStyle.accent : (hovered ? Color.white.opacity(0.18) : .clear), lineWidth: selected ? 1.8 : 0.8))
         .contentShape(shape)
+        .animation(reduceMotion ? nil : LumenStyle.feedback, value: hovered)
+        .onHover { hovered = $0 }
         .task(id: window?.windowID) {
             image = nil
             guard let window, !app.isTerminated else { return }

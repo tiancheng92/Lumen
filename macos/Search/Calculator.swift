@@ -9,8 +9,10 @@ struct Calculation {
     var error: String?
     var rateTime: String?
     var isCached = false
+    var customCopyText: String? = nil
+    var detail: String? = nil
 
-    var copyText: String? { output?.replacingOccurrences(of: ",", with: "") }
+    var copyText: String? { customCopyText ?? output?.replacingOccurrences(of: ",", with: "") }
 
     static func format(_ value: Double, money: Bool = false) -> String {
         if value == 0 { return "0" }
@@ -56,8 +58,16 @@ struct Calculation {
         lookup = nil
         copied = false
         result = nil
-        guard !text.isEmpty, text.utf8.count <= 512, !text.utf8.contains(0),
-              let raw = lumen_calculate(text) else { return }
+        guard !text.isEmpty, text.utf8.count <= 512, !text.utf8.contains(0) else { return }
+        if let dateResult = DateCalculator.evaluate(text) {
+            result = dateResult
+            return
+        }
+        if let smartResult = SmartCalculator.evaluate(text) {
+            result = smartResult
+            return
+        }
+        guard let raw = lumen_calculate(text) else { return }
         defer { lumen_free(raw) }
         guard let input = try? JSONDecoder().decode(Input.self, from: Data(bytes: raw, count: strlen(raw))) else { return }
         switch input {
@@ -116,7 +126,15 @@ struct CalculationRow: View {
                     }.frame(maxWidth: .infinity)
                 }
             }
-            if let stamp = result.rateTime {
+            if let detail = result.detail, !detail.isEmpty {
+                Divider()
+                Text(verbatim: detail)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(LumenStyle.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(detail)
+            } else if let stamp = result.rateTime {
                 Divider()
                 HStack(spacing: 6) {
                     if result.isCached { Text("离线缓存").foregroundStyle(.orange) }

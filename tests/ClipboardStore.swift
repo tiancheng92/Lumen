@@ -2,7 +2,7 @@ import AppKit
 import CryptoKit
 import SQLite3
 
-@MainActor func testClipboardStore(directory: URL, clip: Clip) throws {
+@MainActor func testClipboardStore(directory: URL, clip: Clip) async throws {
     let root = directory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
     var legacy: [String: SymmetricKey] = [:]
@@ -66,8 +66,6 @@ import SQLite3
     let preservedDays = try preserved.get("clipboard_retention_days")
     let preservedClips = try preserved.loadHeaders()
     precondition(preservedDays == "0" && preservedClips.first?.id == old.id)
-    try store.saveClip(updated)
-    try store.set("clipboard_retention_days", "30")
     func localKeys() -> [String: SymmetricKey] {
         var statement: OpaquePointer?
         precondition(sqlite3_prepare_v2(db, "SELECT account, material FROM local_keys", -1, &statement, nil) == SQLITE_OK)
@@ -88,6 +86,7 @@ import SQLite3
     let fixture = localKeys()
     precondition(Set(fixture.keys) == ["clipboard", "model"] && fixture["clipboard"] != fixture["model"])
     let simulateLegacy = """
+        PRAGMA user_version=0;
         DROP TABLE clipboard_search;
         DROP TABLE clipboard_summary;
         DROP TABLE clipboard_index;
@@ -97,6 +96,7 @@ import SQLite3
         """
     precondition(sqlite3_exec(db, simulateLegacy, nil, nil, nil) == SQLITE_OK)
     store = try reopen()
+    expectEqual(try store.get("clipboard_retention_days"), "0")
     let pending = try store.loadClips()
     let legacyFound = try store.hasLegacyClips()
     let legacyModel = try store.hasLegacyModelKey()
@@ -153,12 +153,28 @@ import SQLite3
     defer { board.releaseGlobally() }
     let panel = try ClipboardHistory(store: store, board: board)
     panel.load()
+    await panel.finishWrites()
     precondition(panel.hasLegacyClips && panel.clips.map(\.id) == [other.id] && requests.isEmpty)
-    panel.load(migrate: true)
+    let unlimited = (panel.retentionDays, panel.limits)
+    panel.record(other)
+    try panel.setRetentionDays(30, now: other.date)
+    panel.load(migratingWith: unlimited)
+    await panel.finishWrites()
+    precondition(panel.retentionDays == 30 && panel.error != nil && requests.isEmpty)
+    expectEqual(try store.hasLegacyClips(), true)
+    try panel.setRetentionDays(0)
+    try panel.setLimits(ClipboardLimits(count: 100))
+    panel.load(migratingWith: unlimited)
+    await panel.finishWrites()
+    precondition(panel.error != nil && requests.isEmpty)
+    expectEqual(try store.hasLegacyClips(), true)
+    try panel.setLimits(ClipboardLimits())
+    panel.load(migratingWith: unlimited)
+    await panel.finishWrites()
     let intact = panel.clips
     let remaining = try store.hasLegacyClips()
     precondition(!remaining && !panel.hasLegacyClips && panel.error == nil && Set(intact.map(\.id)) == [clip.id, other.id])
-    precondition(intact.first(where: { $0.id == clip.id })?.pinned == updated.pinned)
+    precondition(intact.first(where: { $0.id == clip.id })?.date == old.date)
     precondition(requests == ["clipboard"] && Set(localKeys().keys) == ["clipboard"])
     let migrated = try store.modelKey(migrate: true)
     precondition(migrated == token && requests == ["clipboard", "model"] && Set(localKeys().keys) == ["clipboard", "model"])
@@ -169,6 +185,8 @@ import SQLite3
     let restoredKey = try store.modelKey(migrate: true)
     precondition(Set(restored.map(\.id)) == [clip.id, other.id] && restoredKey == token && requests.isEmpty)
     precondition(restored.allSatisfy { $0.sameContent(as: clip) })
+    expectEqual(try store.get("clipboard_retention_days"), "0")
+    try store.set("clipboard_retention_days", "30")
     try store.removeClips([other.id])
 
     var header = try store.loadHeaders()[0]

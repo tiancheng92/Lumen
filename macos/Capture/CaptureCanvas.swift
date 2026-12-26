@@ -608,12 +608,12 @@ final class CaptureCanvas: NSView {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         context.saveGState()
         if isLongImage {
-            NSColor(white: 0.095, alpha: 1).setFill()
+            CaptureChrome.background.setFill()
             bounds.fill()
             context.clip(to: viewport.insetBy(dx: -5, dy: -5))
         } else if extent != bounds || image !== source.image {
             context.draw(source.image, in: bounds)
-            NSColor(white: 0.16, alpha: 1).setFill()
+            CaptureChrome.background.setFill()
             extent.fill()
         }
         context.draw(image, in: extent)
@@ -624,6 +624,10 @@ final class CaptureCanvas: NSView {
         context.setFillColor(NSColor.black.withAlphaComponent(0.46).cgColor)
         context.fillPath(using: .evenOdd)
         context.restoreGState()
+        if selection == nil, let outline, !outline.isEmpty {
+            context.setFillColor(LumenStyle.blue.withAlphaComponent(0.06).cgColor)
+            context.fill(outline)
+        }
         if let crop {
             context.saveGState()
             context.translateBy(x: extent.minX, y: extent.minY)
@@ -631,25 +635,19 @@ final class CaptureCanvas: NSView {
             context.restoreGState()
         }
         if let r = outline, !r.isEmpty {
-            context.setStrokeColor(LumenStyle.blue.cgColor)
-            context.setLineWidth(1.5)
-            context.stroke(r.insetBy(dx: 0.75, dy: 0.75))
+            CaptureChrome.drawDualSelectionBorder(r, color: LumenStyle.blue, lineWidth: 1.5)
             if selection != nil && drag == nil && recordingApp == nil {
                 for handle in CaptureHandle.allCases {
-                    let p = handle.point(in: r)
-                    let dot = CGRect(x: p.x - 3.5, y: p.y - 3.5, width: 7, height: 7)
-                    context.setFillColor(NSColor.white.cgColor)
-                    context.fillEllipse(in: dot)
-                    context.strokeEllipse(in: dot)
+                    CaptureChrome.drawHandle(at: handle.point(in: r), radius: 4.2, ringColor: LumenStyle.blue)
                 }
             }
             let width = Int(((r.maxX - extent.minX) * scale).rounded() - ((r.minX - extent.minX) * scale).rounded())
             let height = Int(((extent.maxY - r.minY) * scale).rounded() - ((extent.maxY - r.maxY) * scale).rounded())
-            let y = r.maxY + 34 > usable.maxY ? r.maxY - 32 : r.maxY + 7
+            let y = r.maxY + 34 > usable.maxY ? r.maxY - 34 : r.maxY + 8
             if !isLongImage {
                 let app = mode == .recording ? recordingApp ?? hover.flatMap(source.application(at:)) : nil
                 badge(app.map { "应用 · \($0.applicationName)" } ?? "\(width) × \(height) px",
-                      at: CGPoint(x: r.minX, y: y))
+                      at: CGPoint(x: r.minX, y: y), monospacedDigits: app == nil)
             }
         }
         context.restoreGState()
@@ -657,53 +655,87 @@ final class CaptureCanvas: NSView {
         if isLongImage, let crop {
             let w = Int((crop.maxX * scale).rounded() - (crop.minX * scale).rounded())
             let h = Int((crop.maxY * scale).rounded() - (crop.minY * scale).rounded())
-            let detail = extent.height > viewport.height ? "    ·    滚动查看" : ""
-            badge(message ?? "长截图    \(w) × \(h) px\(detail)    ·    ↵ 复制", at: CGPoint(x: usable.midX, y: usable.maxY - 46), centered: true)
+            if let message {
+                noticeBadge(message, atY: usable.maxY - 46)
+            } else {
+                var items: [(key: String?, text: String)] = [(nil, "长截图 \(w) × \(h) px")]
+                if extent.height > viewport.height { items.append((nil, "滚动查看")) }
+                items.append(("↵", "复制"))
+                _ = CaptureChrome.drawShortcutHint(items, centeredAtX: usable.midX, y: usable.maxY - 46, maxWidth: usable.width - 24)
+            }
             if extent.height > viewport.height {
                 let fraction = (extent.maxY - viewport.maxY) / (extent.height - viewport.height)
-                let length = max(22, viewport.height * viewport.height / extent.height)
-                let bar = CGRect(x: bounds.maxX - 7, y: viewport.maxY - length - fraction * (viewport.height - length),
-                                 width: 4, height: length)
-                NSColor.white.withAlphaComponent(0.6).setFill()
-                NSBezierPath(roundedRect: bar, xRadius: 2, yRadius: 2).fill()
+                let length = max(24, viewport.height * viewport.height / extent.height)
+                let track = CGRect(x: bounds.maxX - 8, y: viewport.minY + 4, width: 5, height: viewport.height - 8)
+                NSColor.black.withAlphaComponent(0.32).setFill()
+                NSBezierPath(roundedRect: track, xRadius: 2.5, yRadius: 2.5).fill()
+                let bar = CGRect(x: bounds.maxX - 8, y: viewport.maxY - length - fraction * (viewport.height - length),
+                                 width: 5, height: length)
+                NSColor.white.withAlphaComponent(0.68).setFill()
+                NSBezierPath(roundedRect: bar, xRadius: 2.5, yRadius: 2.5).fill()
             }
         } else if mode == .recording {
-            let hint: String
-            switch recordingTarget {
-            case .application: hint = "仅录制 \(recordingApp?.applicationName ?? "所选应用") 在此屏幕上的窗口    ·    ↵ 开始    ·    右键重选"
-            case .display: hint = "录制整个屏幕    ·    ↵ 开始    ·    右键重选    ·    Esc 取消"
-            case .region: hint = "拖动选区移动，拖动边框调整大小    ·    ↵ 开始    ·    右键重选"
-            case nil: hint = "录屏    ·    点按窗口选应用    ·    拖动框选区域    ·    F 全屏    ·    Esc 取消"
-            }
             if drag == nil, session.editor == nil || session.editor === self {
-                badge(message ?? hint, at: CGPoint(x: usable.midX, y: usable.maxY - 64), centered: true)
+                if let message {
+                    noticeBadge(message, atY: usable.maxY - 64)
+                } else {
+                    let items: [(key: String?, text: String)] = switch recordingTarget {
+                    case .application:
+                        [(nil, "仅录制 \(recordingApp?.applicationName ?? "所选应用")"), ("↵", "开始"), (nil, "右键重选")]
+                    case .display:
+                        [(nil, "录制整个屏幕"), ("↵", "开始"), (nil, "右键重选"), ("Esc", "取消")]
+                    case .region:
+                        [(nil, "拖动选区或边框微调"), ("↵", "开始"), (nil, "右键重选")]
+                    case nil:
+                        [(nil, "录屏 · 点按窗口或拖动框选"), ("F", "全屏"), ("Esc", "取消")]
+                    }
+                    _ = CaptureChrome.drawShortcutHint(items, centeredAtX: usable.midX, y: usable.maxY - 64, maxWidth: usable.width - 24)
+                }
             }
         } else if mode != .screenshot && session.editor == nil {
-            let hint = switch mode {
-            case .document: "文档矫正    ·    拖动框选整页，四角留出少许边距    ·    Esc 取消"
-            case .ocr: "OCR 文字识别    ·    拖动框选    ·    松开后原位贴图，可选取文字    ·    Esc 取消"
-            case .translation: "画框翻译    ·    拖动选择文字    ·    松开翻译并置顶    ·    Esc 取消"
-            case .screenshot, .recording: ""
+            if let message {
+                noticeBadge(message, atY: usable.maxY - 64)
+            } else {
+                let items: [(key: String?, text: String)] = switch mode {
+                case .document: [(nil, "文档矫正 · 拖动框选整页并留出少许边距"), ("Esc", "取消")]
+                case .ocr: [(nil, "OCR 文字识别 · 框选后原位贴图并选字"), ("Esc", "取消")]
+                case .translation: [(nil, "画框翻译 · 框选文字后自动翻译置顶"), ("Esc", "取消")]
+                case .screenshot, .recording: []
+                }
+                if !items.isEmpty {
+                    _ = CaptureChrome.drawShortcutHint(items, centeredAtX: usable.midX, y: usable.maxY - 64, maxWidth: usable.width - 24)
+                }
             }
-            badge(message ?? hint, at: CGPoint(x: usable.midX, y: usable.maxY - 64), centered: true)
-        } else if let text = message ?? (session.editor == nil ? "拖动框选    ·    点按窗口    ·    右键取色    ·    F 全屏    ·    Esc 取消" : nil) {
-            badge(text, at: CGPoint(x: usable.midX, y: usable.maxY - 64), centered: true)
+        } else if let message {
+            noticeBadge(message, atY: usable.maxY - 64)
+        } else if session.editor == nil {
+            let items: [(key: String?, text: String)] = [
+                (nil, "拖动框选"), (nil, "点按窗口"), (nil, "右键取色"), ("F", "全屏"), ("Esc", "取消")
+            ]
+            _ = CaptureChrome.drawShortcutHint(items, centeredAtX: usable.midX, y: usable.maxY - 64, maxWidth: usable.width - 24)
         }
     }
 
-    private func badge(_ text: String, at p: CGPoint, centered: Bool = false) {
-        let font = NSFont.monospacedDigitSystemFont(ofSize: centered ? 13 : 12, weight: .medium)
-        let label = NSAttributedString(string: text, attributes: [.font: font, .foregroundColor: NSColor.white])
-        let size = label.size()
-        let w = ceil(size.width) + (centered ? 30 : 18), h: CGFloat = centered ? 34 : 24
-        let x = min(max(usable.minX + 6, p.x - (centered ? w / 2 : 0)), usable.maxX - w - 6)
-        var rect = CGRect(x: x, y: min(max(usable.minY + 6, p.y), usable.maxY - h - 6), width: w, height: h)
-        if !centered, hasToolbar, !toolbar.isHidden, toolbar.frame.intersects(rect), let selection {
-            rect.origin.y = max(usable.minY + 4, selection.maxY - h - 8)
+    private func noticeBadge(_ text: String, atY y: CGFloat) {
+        let isWarning = text.contains("无法") || text.contains("太小") || text.contains("请先") || text.contains("没有") || text.contains("未更改")
+        let kind: CaptureChrome.BadgeKind = isWarning ? .warning : .accent
+        _ = CaptureChrome.drawBadge(text, at: CGPoint(x: 0, y: y), maxWidth: usable.width - 24,
+                                    kind: kind, centeredAtX: usable.midX)
+    }
+
+    private func badge(_ text: String, at p: CGPoint, monospacedDigits: Bool = false) {
+        let font = monospacedDigits
+            ? NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            : NSFont.systemFont(ofSize: 12, weight: .medium)
+        let w = ceil((text as NSString).size(withAttributes: [.font: font]).width) + 22
+        let h: CGFloat = 26
+        let x = min(max(usable.minX + 6, p.x), usable.maxX - w - 6)
+        var y = min(max(usable.minY + 6, p.y), usable.maxY - h - 6)
+        let rect = CGRect(x: x, y: y, width: w, height: h)
+        if hasToolbar, !toolbar.isHidden, toolbar.frame.intersects(rect), let selection {
+            y = max(usable.minY + 6, selection.maxY - h - 8)
         }
-        NSColor(white: 0.08, alpha: 0.92).setFill()
-        let radius: CGFloat = centered ? 12 : 7
-        NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
-        label.draw(at: CGPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2))
+        _ = CaptureChrome.drawBadge(text, at: CGPoint(x: x, y: y), maxWidth: usable.width - 12,
+                                    monospacedDigits: monospacedDigits)
     }
 }

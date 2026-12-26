@@ -8,7 +8,7 @@ import Carbon.HIToolbox
         precondition(scope.next(backwards: false).next(backwards: true) == scope)
     }
     let commands = try Search.query("", scope: .commands, limit: 1, ticket: 0)
-    precondition(commands.count == 17 + WindowCommand.allCases.count && commands.allSatisfy { $0.kind == .command })
+    precondition(commands.count == 29 + WindowCommand.allCases.count && commands.allSatisfy { $0.kind == .command })
     let savedKeyDisplay = try launcher.store.get("desktop_show_keys")
     precondition(savedKeyDisplay == "0" && !launcher.keyDisplay.enabled)
     precondition(Set(commands.map(\.path)).count == commands.count && !commands.contains(.calculation))
@@ -24,6 +24,98 @@ import Carbon.HIToolbox
     for term in ["huakuangfanyi", "image translation"] {
         let results = try Search.query(term, scope: .all, limit: 1, ticket: 0)
         precondition(results == [.imageTranslation])
+    }
+    for term in ["网易云", "yy", "YY", "wyy", "WYYY", "wangyiyun", "NetEase", "NetEase Cloud Music"] {
+        for scope in [Scope.commands, .all] {
+            let results = try Search.query(term, scope: scope, limit: 1, ticket: 0)
+            precondition(results == [.cloudMusic], term)
+        }
+    }
+    for term in ["B站", "b 站视频", "bz", "bzhan", "bl", "BL", "Bili", "BILI BILI", "哔哩哔哩"] {
+        for scope in [Scope.commands, .all] {
+            let results = try Search.query(term, scope: scope, limit: 1, ticket: 0)
+            precondition(results == [.bilibili], term)
+        }
+    }
+    for term in ["ip", "IP", "IP 地域查询", "ip查询", "ip地域", "ip归属", "本机ip", "公网ip", "出口ip", "内网ip", "myip", "iplookup"] {
+        for scope in [Scope.commands, .all] {
+            let results = try Search.query(term, scope: scope, limit: 1, ticket: 0)
+            precondition(results == [.ipLookup], "\(scope) · \(term)")
+        }
+    }
+    for term in ["tls", "TLS", "ssl", "SSL", "证书", "证书查询", "cert", "HTTPS 证书速查", "ssl证书", "zhengshu"] {
+        for scope in [Scope.commands, .all] {
+            let results = try Search.query(term, scope: scope, limit: 1, ticket: 0)
+            precondition(results == [.tlsInspect], "\(scope) · \(term)")
+        }
+    }
+    for term in ["whois", "WHOIS", "WHOIS 查询", "域名查询", "域名信息", "域名注册", "yuming"] {
+        for scope in [Scope.commands, .all] {
+            let results = try Search.query(term, scope: scope, limit: 1, ticket: 0)
+            precondition(results == [.whoisLookup], "\(scope) · \(term)")
+        }
+    }
+    for term in ["domain", "DOMAIN", "dm", "dom", "doma", "dmn"] {
+        for scope in [Scope.commands, .all] {
+            let results = try Search.query(term, scope: scope, limit: 10, ticket: 0)
+            precondition(Array(results.prefix(2)) == [.tlsInspect, .whoisLookup], "\(scope) · \(term)")
+        }
+    }
+    // Single-letter commands immediately appear in both `.all` and `.commands`
+    for (letter, expected) in [("w", Hit.whoisLookup), ("d", .tlsInspect), ("d", .whoisLookup), ("t", .tlsInspect), ("i", .ipLookup), ("q", .quitLumen)] {
+        for scope in [Scope.commands, .all] {
+            let results = try Search.query(letter, scope: scope, limit: 10, ticket: 0)
+            precondition(results.contains(expected), "Single-letter mismatch \(scope) · \(letter): \(results.map(\.title))")
+        }
+    }
+    // Letter-level subsequence, single CJK character, and prefix matching work in both `.all` and `.commands`
+    for (term, expected) in [
+        ("ws", Hit.whoisLookup), ("who", .whoisLookup), ("whoi", .whoisLookup), ("whs", .whoisLookup),
+        ("cer", .tlsInspect), ("crt", .tlsInspect), ("证", .tlsInspect), ("证查", .tlsInspect),
+        ("域", .whoisLookup),
+        ("rd", .redactClipboard), ("red", .redactClipboard), ("rdc", .redactClipboard), ("脱", .redactClipboard), ("隐敏", .redactClipboard),
+        ("ct", .subjectCutout), ("cut", .subjectCutout), ("rmb", .subjectCutout), ("抠", .subjectCutout),
+        ("dra", .screenAnnotate), ("ann", .screenAnnotate), ("las", .screenAnnotate), ("画", .screenAnnotate), ("桌画", .screenAnnotate),
+        ("res", .restartLumen), ("qt", .quitLumen), ("qui", .quitLumen), ("bil", .bilibili), ("wang", .cloudMusic),
+        ("clm", .cloudMusic), ("网乐", .cloudMusic),
+        ("proc", .processes), ("jw", DeveloperTool.jwt.hit), ("cro", DeveloperTool.cron.hit),
+        ("jso", DeveloperTool.json.hit), ("bas", DeveloperTool.base64.hit),
+        ("scr", .screenshot)
+    ] {
+        for scope in [Scope.commands, .all] {
+            let results = try Search.query(term, scope: scope, limit: 10, ticket: 0)
+            precondition(results.first == expected, "Fuzzy mismatch \(scope) · \(term): \(results.map(\.title))")
+        }
+    }
+    for term in ["桌面画笔", "屏幕画笔", "动态画笔", "激光笔", "画笔", "annotate", "draw", "whiteboard", "laser", "huabi"] {
+        for scope in [Scope.commands, .all] {
+            let results = try Search.query(term, scope: scope, limit: 1, ticket: 0)
+            precondition(results == [.screenAnnotate], "\(scope) · \(term)")
+        }
+    }
+    for term in ["脱敏", "隐私脱敏", "剪贴板隐私脱敏", "redact", "sanitize", "tuomin"] {
+        for scope in [Scope.commands, .all] {
+            let results = try Search.query(term, scope: scope, limit: 1, ticket: 0)
+            precondition(results == [.redactClipboard], "\(scope) · \(term)")
+        }
+    }
+    for term in ["抠图", "一键抠图", "去背景", "cutout", "removebg", "rmbg", "koutu"] {
+        for scope in [Scope.commands, .all] {
+            let results = try Search.query(term, scope: scope, limit: 1, ticket: 0)
+            precondition(results == [.subjectCutout], "\(scope) · \(term)")
+        }
+    }
+    for term in ["重启 Lumen", "重启", "重新启动", "chongqi", "restart", "Restart Lumen", "relaunch"] {
+        for scope in [Scope.commands, .all] {
+            let results = try Search.query(term, scope: scope, limit: 1, ticket: 0)
+            precondition(results == [.restartLumen], "\(scope) · \(term)")
+        }
+    }
+    for term in ["退出 Lumen", "退出", "关闭 Lumen", "tuichu", "quit", "Quit Lumen", "exit"] {
+        for scope in [Scope.commands, .all] {
+            let results = try Search.query(term, scope: scope, limit: 1, ticket: 0)
+            precondition(results == [.quitLumen], "\(scope) · \(term)")
+        }
     }
     for scope in Scope.allCases {
         let results = try Search.query("\0ignored", scope: scope, limit: 10, ticket: 0)
@@ -56,9 +148,10 @@ import Carbon.HIToolbox
                               ("按键显示", .keyDisplay), ("显示按键", .keyDisplay), ("键盘显示", .keyDisplay),
                               ("KeyCast", .keyDisplay), ("anjianxianshi", .keyDisplay),
                               ("OCR", .ocr), ("框选 OCR", .ocr), ("文字识别", .ocr),
-                              ("tr", .translate), ("gs", .google), ("卸载", .uninstall), ("切换", .switchApps),
+                              ("tr", .translate), ("gs", .google), ("ip", .ipLookup), ("tls", .tlsInspect), ("whois", .whoisLookup), ("画笔", .screenAnnotate), ("jwt", DeveloperTool.jwt.hit), ("cron", DeveloperTool.cron.hit), ("卸载", .uninstall), ("切换", .switchApps),
                               ("1p", .passwords), ("密码", .passwords), ("1Password", .passwords),
                               ("锁屏", .lockScreen), ("Lock Screen", .lockScreen), ("suoping", .lockScreen),
+                              ("重启", .restartLumen), ("restart", .restartLumen), ("退出", .quitLumen), ("quit", .quitLumen),
                               ("Brew Services", .brew), ("left half", WindowCommand.left.hit)] {
         let results = try Search.query(query, scope: .commands, limit: 1, ticket: 0)
         precondition(results == [expected], query)
@@ -81,7 +174,240 @@ import Carbon.HIToolbox
     precondition(launcher.inlineCommand?.hit == .translate && launcher.inlineCommand?.input == "你好")
     launcher.cancelInline()
     launcher.selectScope(.all)
-    print("Command scope, aliases, tab order and persisted identifiers OK")
+    let savedRestart = launcher.restartApp
+    let savedQuit = launcher.quitApp
+    defer {
+        launcher.restartApp = savedRestart
+        launcher.quitApp = savedQuit
+    }
+    var lifecycleEvents: [String] = []
+    launcher.restartApp = { lifecycleEvents.append("restart") }
+    launcher.quitApp = { lifecycleEvents.append("quit") }
+    launcher.suspendSearch()
+    launcher.hits = [.restartLumen, .quitLumen]
+    launcher.openResult(.restartLumen, at: 0)
+    launcher.openResult(.quitLumen, at: 1)
+    precondition(lifecycleEvents == ["restart", "quit"])
+    precondition(AppRelaunch.parentPID(in: ["Lumen"]) == nil)
+    precondition(AppRelaunch.parentPID(in: ["Lumen", AppRelaunch.flag]) == nil)
+    precondition(AppRelaunch.parentPID(in: ["Lumen", AppRelaunch.flag, "0"]) == nil)
+    precondition(AppRelaunch.parentPID(in: ["Lumen", AppRelaunch.flag, "-1"]) == nil)
+    precondition(AppRelaunch.parentPID(in: ["Lumen", AppRelaunch.flag, String(getpid())]) == nil)
+    precondition(AppRelaunch.parentPID(in: ["Lumen", AppRelaunch.flag, "abc"]) == nil)
+    let sleeper = Process()
+    sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+    sleeper.arguments = ["0.1"]
+    try sleeper.run()
+    let childPID = sleeper.processIdentifier
+    precondition(AppRelaunch.parentPID(in: ["Lumen", AppRelaunch.flag, String(childPID)]) == childPID)
+    let start = ContinuousClock.now
+    AppRelaunch.waitForParent(arguments: ["Lumen", AppRelaunch.flag, String(childPID)], timeout: 2)
+    let waited = ContinuousClock.now - start
+    sleeper.waitUntilExit()
+    precondition(waited >= .milliseconds(50) && waited < .seconds(2))
+    let reapedStart = ContinuousClock.now
+    AppRelaunch.waitForParent(arguments: ["Lumen", AppRelaunch.flag, String(childPID)], timeout: 2)
+    precondition(ContinuousClock.now - reapedStart < .milliseconds(250))
+    // Main-view row metadata exposes shortcuts & aliases in `.all` scope too (not only `.commands`)
+    launcher.selectScope(.all)
+    let tlsMeta = launcher.rowMetadata(for: .tlsInspect)
+    precondition(tlsMeta.shortcutKey == "tls" && tlsMeta.aliasHint == "ssl · domain")
+    let whoisMeta = launcher.rowMetadata(for: .whoisLookup)
+    precondition(whoisMeta.shortcutKey == "whois" && whoisMeta.aliasHint == "domain")
+    let drawMeta = launcher.rowMetadata(for: .screenAnnotate)
+    precondition(drawMeta.aliasHint == "draw · laser")
+    let windowMeta = launcher.rowMetadata(for: WindowCommand.left.hit)
+    precondition(windowMeta.aliasHint == "Left Half" && windowMeta.shortcutKey != nil)
+    let fakeApp = Hit(title: "Sample", path: "/Applications/Sample.app", kind: .app)
+    try launcher.setAppSearchOptions(fakeApp.path, AppSearchOptions(aliases: "终端, term"))
+    let appMeta = launcher.rowMetadata(for: fakeApp)
+    precondition(appMeta.aliasHint == "终端 · term")
+    try launcher.setAppSearchOptions(fakeApp.path, AppSearchOptions())
+
+    // Every built-in command must be managed in CommandCatalog with unique non-colliding hotkey IDs
+    precondition(Set(CommandCatalog.all.map(\.hit.path)) == Set(commands.map(\.path)))
+    precondition(CommandCatalog.all.count == commands.count)
+    let launcherIDs = Set(LauncherKey.allCases.map(\.rawValue))
+    let windowIDs = Set(WindowCommand.allCases.map(\.hotKeyID))
+    let customIDs = CommandCatalog.customHotkeyCommands.compactMap { CommandCatalog.hotKeyID(for: $0) }
+    precondition(customIDs.count == CommandCatalog.customHotkeyCommands.count && Set(customIDs).count == customIDs.count)
+    precondition(Set(customIDs).isDisjoint(with: launcherIDs) && Set(customIDs).isDisjoint(with: windowIDs))
+
+    // Custom command aliases, inline triggers, disable toggles, shortcuts, conflicts & SQLite persistence
+    defer {
+        for hit in [Hit.tlsInspect, .whoisLookup, .google, .bilibili, .cloudMusic, .screenAnnotate, .switchApps,
+                    DeveloperTool.jwt.hit, DeveloperTool.cron.hit, DeveloperTool.timestamp.hit] {
+            try? launcher.setCommandOption(.default, for: hit)
+        }
+        launcher.commandHotkeys.removeAll()
+        launcher.onCommandHotkey = nil
+        Search.updateCommandOptions([:])
+    }
+    let tlsBuiltIn = CommandCatalog.descriptor(for: .tlsInspect)!.builtInAliases
+    precondition(launcher.commandOption(for: .tlsInspect).effectiveAliases(builtIn: tlsBuiltIn) == tlsBuiltIn)
+    // Editing based on built-in aliases: remove "domain" and add "查证书", plus custom inline trigger "sc"
+    let editedTLS = tlsBuiltIn.filter { $0 != "domain" } + ["查证书"]
+    try launcher.setCommandOption(CommandOption(aliases: editedTLS, inlineTrigger: "sc", inlineEnabled: true, shortcut: nil, enabled: true), for: .tlsInspect)
+    precondition(Search.inlineHit(for: "sc") == .tlsInspect)
+    // Custom inline trigger replaces old built-in inline triggers ("tls", "ssl")
+    precondition(Search.inlineHit(for: "tls") == nil && Search.inlineHit(for: "ssl") == nil)
+    precondition(launcher.primaryInlineTrigger(for: .tlsInspect) == "sc")
+    let customAliasHits = try Search.query("查证", scope: .all, limit: 5, ticket: 0)
+    precondition(customAliasHits.first == .tlsInspect)
+    // Removed built-in alias "domain" no longer matches .tlsInspect, while .whoisLookup still matches it
+    let domainAfterRemoval = try Search.query("domain", scope: .commands, limit: 5, ticket: 0)
+    precondition(domainAfterRemoval == [.whoisLookup])
+    let customTLSMeta = launcher.rowMetadata(for: .tlsInspect)
+    precondition(customTLSMeta.shortcutKey == "sc" && customTLSMeta.aliasHint?.hasPrefix("查证书") == true)
+    // Duplicate inline trigger must be rejected
+    do {
+        try launcher.setCommandOption(CommandOption(inlineTrigger: "sc"), for: .whoisLookup)
+        preconditionFailure("Expected duplicate inline trigger conflict")
+    } catch is LumenError {}
+    // Disabling inline turns off inline trigger without disabling the command
+    try launcher.setCommandOption(CommandOption(inlineEnabled: false), for: .whoisLookup)
+    precondition(Search.inlineHit(for: "whois") == nil && launcher.primaryInlineTrigger(for: .whoisLookup) == nil)
+    // Disabling a command hides it from both `.all` and `.commands`
+    try launcher.setCommandOption(CommandOption(enabled: false), for: .bilibili)
+    let commandsWithoutBili = try Search.query("", scope: .commands, limit: 100, ticket: 0)
+    precondition(!commandsWithoutBili.contains(.bilibili))
+    let allWithoutBili = try Search.query("bilibili", scope: .all, limit: 10, ticket: 0)
+    precondition(allWithoutBili.allSatisfy { $0 != .bilibili })
+    // Custom command shortcut persists in SQLite, detects cross-group conflicts, and forwards foreground events
+    let drawKey = Shortcut(key: kVK_ANSI_P, flags: controlKey | optionKey)!
+    try launcher.setCommandShortcut(drawKey, for: .screenAnnotate)
+    precondition(launcher.rowMetadata(for: .screenAnnotate).shortcutKey == drawKey.title)
+    precondition(launcher.shortcutOwner(for: drawKey) == Hit.screenAnnotate.title)
+    precondition(!launcher.commandOption(for: .screenAnnotate).hasBehaviorCustomization)
+    var triggeredCommand: Hit?
+    launcher.onCommandHotkey = { triggeredCommand = $0 }
+    precondition(launcher.handleCommandShortcut(drawKey, repeating: true) && triggeredCommand == nil)
+    precondition(launcher.handleCommandShortcut(drawKey, repeating: false) && triggeredCommand == .screenAnnotate)
+    launcher.onCommandHotkey = nil
+    do {
+        try launcher.setCommandShortcut(drawKey, for: DeveloperTool.jwt.hit)
+        preconditionFailure("Expected shortcut conflict")
+    } catch is LumenError {}
+    do {
+        try launcher.setWindowShortcut(drawKey, for: .maximize)
+        preconditionFailure("Expected cross-group window shortcut conflict")
+    } catch is LumenError {}
+    // App shortcut owner check excludes the app by path (safe for localized display titles)
+    let appTestPath = "/System/Applications/Calculator.app"
+    let appTestKey = Shortcut(key: kVK_ANSI_Y, flags: controlKey | optionKey)!
+    try launcher.appShortcuts.bind(appTestPath, to: .key(appTestKey))
+    defer { try? launcher.appShortcuts.bind(appTestPath, to: nil) }
+    precondition(launcher.shortcutOwner(for: appTestKey, excludingApp: appTestPath) == nil)
+    precondition(launcher.shortcutOwner(for: appTestKey) != nil)
+    // Custom shortcut on .switchApps takes precedence in rowMetadata
+    let switchKey = Shortcut(key: kVK_ANSI_B, flags: controlKey | optionKey)!
+    try launcher.setCommandShortcut(switchKey, for: .switchApps)
+    precondition(launcher.rowMetadata(for: .switchApps).shortcutKey == switchKey.title)
+    try launcher.setCommandShortcut(nil, for: .switchApps)
+    let reloadedOptions = try Store(directory: URL(fileURLWithPath: launcher.store.directory)).commandOptions()
+    precondition(reloadedOptions[Hit.tlsInspect.path]?.inlineTrigger == "sc")
+    precondition(reloadedOptions[Hit.tlsInspect.path]?.aliases == editedTLS)
+    precondition(reloadedOptions[Hit.tlsInspect.path]?.aliasesCustomized == true)
+    precondition(reloadedOptions[Hit.screenAnnotate.path]?.shortcut == drawKey)
+    precondition(reloadedOptions[Hit.bilibili.path]?.enabled == false)
+    // Removing a built-in alias from a developer tool stops matching that alias while keeping remaining ones
+    try launcher.setCommandOption(CommandOption(aliases: ["cron"], aliasesCustomized: true), for: DeveloperTool.cron.hit)
+    precondition(DeveloperTool.query("crontab") == nil && DeveloperTool.query("cron")?.tool == .cron)
+    // Custom inline trigger on a developer tool replaces old default inline trigger
+    try launcher.setCommandOption(CommandOption(inlineTrigger: "dt"), for: DeveloperTool.timestamp.hit)
+    precondition(DeveloperTool.query("ts now") == nil && DeveloperTool.query("dt now")?.tool == .timestamp)
+    // Saving back the exact built-in aliases resets aliasesCustomized to false and restores matching
+    try launcher.setCommandOption(CommandOption(aliases: tlsBuiltIn.map { $0.uppercased() }), for: .tlsInspect)
+    precondition(launcher.commandOption(for: .tlsInspect).aliasesCustomized == false)
+    let domainRestored = try Search.query("domain", scope: .commands, limit: 5, ticket: 0)
+    precondition(domainRestored.contains(.tlsInspect) && domainRestored.contains(.whoisLookup))
+    // Secondary built-in inline alias conflict is detected (TLS owns "ssl" at default)
+    do {
+        try launcher.setCommandOption(CommandOption(inlineTrigger: "ssl"), for: .google)
+        preconditionFailure("Expected secondary inline trigger conflict on ssl")
+    } catch is LumenError {}
+    // Removing "ssl" from TLS aliases stops both inlineHit("ssl") and command search for "ssl"
+    try launcher.setCommandOption(CommandOption(aliases: tlsBuiltIn.filter { $0 != "ssl" }, aliasesCustomized: true), for: .tlsInspect)
+    precondition(Search.inlineHit(for: "ssl") == nil)
+    let sslAfterRemoval = try Search.query("ssl", scope: .commands, limit: 10, ticket: 0)
+    precondition(!sslAfterRemoval.contains(.tlsInspect))
+    // Re-enabling WHOIS inline while TLS claims "whois" must be rejected
+    try launcher.setCommandOption(CommandOption(inlineTrigger: "whois"), for: .tlsInspect)
+    do {
+        try launcher.setCommandOption(.default, for: .whoisLookup)
+        preconditionFailure("Expected re-enable inline trigger conflict on whois")
+    } catch is LumenError {}
+    // Explicitly clearing all aliases hides hidden built-in aliases too (matches title only)
+    try launcher.setCommandOption(CommandOption(aliases: [], aliasesCustomized: true), for: .cloudMusic)
+    let hiddenCloudMusic = try Search.query("cloudmusic", scope: .commands, limit: 10, ticket: 0)
+    precondition(!hiddenCloudMusic.contains(.cloudMusic))
+    let titleCloudMusic = try Search.query("网易云音乐", scope: .commands, limit: 10, ticket: 0)
+    precondition(titleCloudMusic.first == .cloudMusic)
+    // Explicitly clearing all aliases persists aliasesCustomized == true with empty effectiveAliases
+    try launcher.setCommandOption(CommandOption(aliases: [], aliasesCustomized: true), for: .tlsInspect)
+    let clearedReloaded = try Store(directory: URL(fileURLWithPath: launcher.store.directory)).commandOptions()
+    precondition(clearedReloaded[Hit.tlsInspect.path]?.aliasesCustomized == true)
+    precondition(clearedReloaded[Hit.tlsInspect.path]?.hasBehaviorCustomization == true)
+    precondition(clearedReloaded[Hit.tlsInspect.path]?.effectiveAliases(builtIn: tlsBuiltIn).isEmpty == true)
+    // Ranking, acronyms, Base64 non-hijacking ("Kill"), .apps non-hijacking, WYSIWYG custom aliases, and port custom trigger
+    let killHits = try Search.query("Kill", scope: .all, limit: 5, ticket: 0)
+    precondition(killHits.first == .processes)
+    let wordHits = try Search.query("word", scope: .commands, limit: 5, ticket: 0)
+    precondition(wordHits.first == .passwords)
+    let actHits = try Search.query("act", scope: .commands, limit: 5, ticket: 0)
+    precondition(actHits.first == .redactClipboard)
+    let ssHits = try Search.query("ss", scope: .commands, limit: 5, ticket: 0)
+    precondition(ssHits.contains(.screenshot))
+    let scHits = try Search.query("sc", scope: .commands, limit: 5, ticket: 0)
+    precondition(scHits.contains(.subjectCutout))
+    launcher.selectScope(.apps)
+    launcher.editField("ip 1.1.1.1")
+    precondition(launcher.inlineCommand == nil && launcher.text == "ip 1.1.1.1")
+    launcher.editField("")
+    launcher.selectScope(.all)
+    // Customizing .translate aliases to ["t"] removes hidden "fanyi" from search and inline triggers
+    try launcher.setCommandOption(CommandOption(aliases: ["t"], aliasesCustomized: true), for: .translate)
+    precondition(Search.inlineHit(for: "fanyi") == nil)
+    let fanyiHits = try Search.query("fanyi", scope: .commands, limit: 5, ticket: 0)
+    precondition(!fanyiHits.contains(.translate))
+    // Custom .processes inline trigger "port" preserves port-prefix semantics
+    try launcher.setCommandOption(CommandOption(inlineTrigger: "port"), for: .processes)
+    precondition(Search.processQuery("port 8080") == ":8080")
+    // Startup restoreShortcuts still restores custom command hotkeys even if .search fails
+    let startupCmdKey = Shortcut(key: kVK_ANSI_M, flags: controlKey | optionKey)!
+    try launcher.setCommandShortcut(startupCmdKey, for: .cloudMusic)
+    launcher.commandHotkeys.removeAll()
+    var restoredCommands: [Hit] = []
+    do {
+        try launcher.restoreShortcuts(
+            { _, action in if action == .search { throw LumenError("simulated conflict") } },
+            restoreCommands: { _, hit in restoredCommands.append(hit) }
+        )
+        preconditionFailure("Expected search shortcut conflict to propagate")
+    } catch is LumenError {}
+    precondition(restoredCommands.contains(.cloudMusic))
+    launcher.hotkeys[.search] = nil
+    try launcher.setCommandOption(.default, for: .translate)
+    try launcher.setCommandOption(.default, for: .processes)
+    try launcher.setCommandShortcut(nil, for: .cloudMusic)
+    // Clearing non-search LauncherKey is allowed
+    let savedOCR = try launcher.store.get(LauncherKey.ocr.setting)
+    try launcher.store.set(LauncherKey.ocr.setting, "")
+    let clearedOCR = try LauncherKey.ocr.saved(in: launcher.store)
+    precondition(clearedOCR == nil)
+    try launcher.store.set(LauncherKey.ocr.setting, savedOCR)
+    // Resetting removes row from SQLite
+    try launcher.setCommandOption(.default, for: .tlsInspect)
+    try launcher.setCommandOption(.default, for: .whoisLookup)
+    try launcher.setCommandOption(.default, for: .bilibili)
+    try launcher.setCommandOption(.default, for: .cloudMusic)
+    try launcher.setCommandOption(.default, for: DeveloperTool.cron.hit)
+    try launcher.setCommandOption(.default, for: DeveloperTool.timestamp.hit)
+    try launcher.setCommandShortcut(nil, for: .screenAnnotate)
+    try launcher.appShortcuts.bind(appTestPath, to: nil)
+    let remainingOptions = try launcher.store.commandOptions()
+    precondition(remainingOptions.isEmpty)
+    print("Command scope, aliases, tab order, app lifecycle and persisted identifiers OK")
 
     precondition(launcher.resetDelay == 90 && launcher.appSwitcher.enabled && !launcher.appSwitcher.active)
     precondition(launcher.appSwitcher.style == .ring)

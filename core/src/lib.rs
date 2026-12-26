@@ -9,12 +9,14 @@ mod watermark;
 use files::FileIndex;
 use memchr::memmem::Finder;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char};
 use std::path::{Component, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, PoisonError, RwLock};
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 
 // These two locks only swap complete immutable handles. A failed swap leaves a valid handle.
 static FILES: RwLock<Option<Arc<FileIndex>>> = RwLock::new(None);
@@ -134,7 +136,7 @@ unsafe extern "C" fn lumen_catalog(json: *const c_char) -> bool {
     for app in &mut catalog.apps {
         app.aliases.push(app.title.clone());
         for name in &mut app.aliases {
-            *name = name.to_lowercase();
+            *name = folded(name);
         }
     }
     *CATALOG.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(catalog);
@@ -153,6 +155,26 @@ extern "C" fn lumen_status() -> Status {
 #[unsafe(no_mangle)]
 extern "C" fn lumen_request(ticket: u64) {
     TICKET.store(ticket, Ordering::Relaxed);
+}
+
+fn folded(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    // Swift's existing search records lowercase by scalar, including word-final Greek sigma.
+    normalize(text.chars().flat_map(char::to_lowercase).collect())
+}
+
+fn is_canonical(text: &str) -> bool {
+    text.is_ascii() || is_nfc_quick(text.chars()) == IsNormalized::Yes
+}
+
+fn normalize(text: String) -> String {
+    if is_canonical(&text) {
+        text
+    } else {
+        text.nfc().collect()
+    }
 }
 
 fn app_score(name: &str, query: &str) -> Option<i32> {
@@ -182,6 +204,46 @@ fn file_matcher(query: &str) -> impl Fn(&str) -> bool + '_ {
     }
 }
 
+fn fuzzy_file_score(name: &str, query: &str) -> Option<i32> {
+    let q_count = query.chars().count();
+    if q_count < 2 {
+        return None;
+    }
+    let q_chars: Vec<char> = query.chars().collect();
+    let first_q = q_chars[0];
+    let is_sep = |c: char| matches!(c, ' ' | '-' | '_' | '.' | '/' | '(' | '[');
+    let max_gaps = (q_count * 2).max(4) as i32;
+
+    let mut prev_char: Option<char> = None;
+    let mut best: Option<i32> = None;
+    for (byte_idx, ch) in name.char_indices() {
+        let boundary = prev_char.is_none_or(is_sep);
+        prev_char = Some(ch);
+        if !(boundary && ch == first_q) {
+            continue;
+        }
+        let mut chars = name[byte_idx + ch.len_utf8()..].chars();
+        let mut gaps = 0_i32;
+        let mut ok = true;
+        for &q in &q_chars[1..] {
+            let Some(pos) = chars.position(|c| c == q) else {
+                ok = false;
+                break;
+            };
+            gaps += pos as i32;
+            if gaps > max_gaps {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let score = 280 - 10 * gaps;
+            best = Some(best.map_or(score, |b| b.max(score)));
+        }
+    }
+    best
+}
+
 fn search(
     catalog: &Catalog,
     files: Option<&FileIndex>,
@@ -191,6 +253,10 @@ fn search(
     ticket: u64,
 ) -> Vec<Hit> {
     const MAX_USAGE: i32 = 100;
+    // Strict kind priority when searching: Commands (Swift) > Apps > Folders > Files.
+    const APP_TIER: i32 = 20_000;
+    const FOLDER_TIER: i32 = 10_000;
+    const FILE_TIER: i32 = 0;
     let usage = |path: &str| {
         catalog
             .usage
@@ -236,7 +302,7 @@ fn search(
                 .filter_map(|name| app_score(name, query))
                 .max()
             {
-                insert(&mut hits, score, &app.title, &app.path, "app");
+                insert(&mut hits, APP_TIER + score, &app.title, &app.path, "app");
             }
         }
     }
@@ -261,18 +327,32 @@ fn search(
         }
         if !query.is_empty() || (scope == 2 && recent < limit) {
             let matches = file_matcher(query);
+            let allow_fuzzy_file =
+                !query.is_empty() && !query.contains(char::is_whitespace) && !query.contains('/');
             let mut recent_paths = catalog.usage.keys().map(String::as_str).peekable();
             let mut path = String::new();
             files.visit(query, ticket, |parent, title, name, directory, chars| {
                 let mut check_terms = false;
-                let score = if query.is_empty() {
+                let tier = if query.is_empty() {
+                    0
+                } else if directory {
+                    FOLDER_TIER
+                } else {
+                    FILE_TIER
+                };
+                let penalty = if query.is_empty() {
+                    0
+                } else {
+                    chars.min(90) as i32 + ((parent.len() + title.len()) / 5).min(80) as i32
+                };
+                let mut score = if query.is_empty() {
                     if !directory {
                         return;
                     }
                     -((memchr::memchr_iter(b'/', parent.as_bytes()).count() * 100 + name.len())
                         as i32)
                 } else {
-                    let score = match name.strip_prefix(query) {
+                    let base = match name.strip_prefix(query) {
                         Some("") => 900,
                         Some(rest) if rest.starts_with('.') => 760,
                         Some(_) => 625,
@@ -281,7 +361,7 @@ fn search(
                             420
                         }
                     };
-                    score - chars.min(90) as i32 - ((parent.len() + title.len()) / 5).min(80) as i32
+                    tier + base - penalty
                 };
                 if hits.len() == limit
                     && let Some(worst) = hits.peek()
@@ -309,9 +389,13 @@ fn search(
                         }
                     }
                 }
-                // Only scan for substrings when a match could still enter the result list.
+                // Only scan for substrings/subsequence when a match could still enter the result list.
                 if check_terms && !matches(name) {
-                    return;
+                    if allow_fuzzy_file && let Some(fuzzy) = fuzzy_file_score(name, query) {
+                        score = tier + fuzzy - penalty;
+                    } else {
+                        return;
+                    }
                 }
                 path.clear();
                 path.push_str(parent);
@@ -374,14 +458,66 @@ struct ClipQuery {
     required: ClipMask,
 }
 
+// Existing encrypted records contain lowercase UTF-8 in either canonical form.
+fn clip_text(bytes: &[u8]) -> Option<Cow<'_, str>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some(if is_canonical(text) {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.nfc().collect())
+    })
+}
+
+#[repr(C)]
+struct ClipText {
+    bytes: *mut u8,
+    length: usize,
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn lumen_clip_text(bytes: *const u8, length: usize, lowercase: bool) -> ClipText {
+    let empty = ClipText {
+        bytes: std::ptr::null_mut(),
+        length: 0,
+    };
+    if bytes.is_null() || length == 0 || length > isize::MAX as usize {
+        return empty;
+    }
+    let data = unsafe { std::slice::from_raw_parts(bytes, length) };
+    let Ok(text) = std::str::from_utf8(data) else {
+        return empty;
+    };
+    let result = if lowercase {
+        folded(text)
+    } else {
+        normalize(text.to_owned())
+    };
+    let bytes = result.into_bytes().into_boxed_slice();
+    ClipText {
+        length: bytes.len(),
+        bytes: Box::into_raw(bytes).cast(),
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn lumen_clip_text_free(text: ClipText) {
+    if !text.bytes.is_null() && text.length <= isize::MAX as usize {
+        let slice = std::ptr::slice_from_raw_parts_mut(text.bytes, text.length);
+        drop(unsafe { Box::from_raw(slice) });
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn lumen_clip_mask(bytes: *const u8, length: usize) -> ClipMask {
     // Long records saturate the filter. Skip hashing them and always do the full check.
     if bytes.is_null() || length > 4096 {
         return ClipMask([u64::MAX; 4]);
     }
+    let Some(text) = clip_text(unsafe { std::slice::from_raw_parts(bytes, length) }) else {
+        return ClipMask([u64::MAX; 4]);
+    };
     let mut mask = ClipMask::default();
-    mask.add(unsafe { std::slice::from_raw_parts(bytes, length) });
+    mask.add(text.as_bytes());
     mask
 }
 
@@ -403,6 +539,7 @@ unsafe extern "C" fn lumen_clip_query(raw: *const c_char) -> *mut ClipQuery {
     };
     // Swift lends the input only for this call. Keep one copy of each word for the entire scan.
     let mut seen = HashSet::new();
+    let query = folded(query);
     let mut terms: Vec<Box<str>> = query
         .split_whitespace()
         .filter(|word| seen.insert(*word))
@@ -434,7 +571,7 @@ unsafe extern "C" fn lumen_clip_matches(
     }
     // The caller lends one lowercased UTF-8 search record for this call.
     let data = unsafe { std::slice::from_raw_parts(bytes, length) };
-    let Ok(text) = std::str::from_utf8(data) else {
+    let Some(text) = clip_text(data) else {
         return false;
     };
     let ClipQuery { terms, .. } = unsafe { &*query };
@@ -450,7 +587,7 @@ unsafe extern "C" fn lumen_calculate(raw: *const c_char) -> *mut c_char {
         return std::ptr::null_mut();
     };
     let input = input.trim();
-    if input.len() > 512 || !input.contains(char::is_numeric) {
+    if input.is_empty() || input.len() > 512 {
         return std::ptr::null_mut();
     }
     let result = if let Some(answer) = arithmetic::evaluate(input) {
@@ -490,7 +627,7 @@ unsafe extern "C" fn lumen_search(
     let Some(raw) = (unsafe { input(raw) }) else {
         return std::ptr::null_mut();
     };
-    let query = raw.trim().to_lowercase();
+    let query = folded(raw.trim());
     let catalog = Arc::clone(&CATALOG.read().unwrap_or_else(PoisonError::into_inner));
     let files = FILES.read().unwrap_or_else(PoisonError::into_inner).clone();
     let results = search(
@@ -559,6 +696,50 @@ mod tests {
             assert!(!lumen_clip_matches(text.as_ptr(), text.len(), absent));
             lumen_clip_query_free(absent);
             assert!(lumen_clip_query(c"\xff".as_ptr()).is_null());
+        }
+    }
+
+    #[test]
+    fn normalized_clip_bytes_are_length_delimited_and_owned() {
+        unsafe {
+            for input in ["A\0e\u{301}", "A\0é"] {
+                for (lower, expected) in [(true, "a\0é"), (false, "A\0é")] {
+                    let result = lumen_clip_text(input.as_ptr(), input.len(), lower);
+                    assert_eq!(
+                        std::slice::from_raw_parts(result.bytes, result.length),
+                        expected.as_bytes()
+                    );
+                    lumen_clip_text_free(result);
+                }
+            }
+            for bad in [
+                lumen_clip_text(std::ptr::null(), 3, false),
+                lumen_clip_text([255].as_ptr(), 1, true),
+                lumen_clip_text([1].as_ptr(), usize::MAX, false),
+            ] {
+                assert!(bad.bytes.is_null() && bad.length == 0);
+                lumen_clip_text_free(bad);
+            }
+        }
+    }
+
+    #[test]
+    fn canonical_clipboard_candidates_match_in_either_direction() {
+        for (nfc, nfd) in [
+            ("café", "cafe\u{301}"),
+            ("ガイド", "カ\u{3099}イト\u{3099}"),
+            ("한글", "한글"),
+        ] {
+            for (name, term) in [(nfc, nfd), (nfd, nfc)] {
+                let query = CString::new(term).unwrap();
+                unsafe {
+                    let query = lumen_clip_query(query.as_ptr());
+                    let mask = lumen_clip_mask(name.as_ptr(), name.len());
+                    assert!(lumen_clip_candidate(mask, query));
+                    assert!(lumen_clip_matches(name.as_ptr(), name.len(), query));
+                    lumen_clip_query_free(query);
+                }
+            }
         }
     }
 
@@ -684,5 +865,64 @@ mod tests {
             ["ab", "abcd"]
         );
         assert!(search(&catalog, None, "a", 2, 2, 0).is_empty());
+    }
+
+    #[test]
+    fn search_priority_orders_apps_folders_then_files_and_supports_fuzzy_files() {
+        let tmp = std::env::temp_dir().join(format!("lumen-priority-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let folder = tmp.join("alpha-project");
+        std::fs::create_dir_all(&folder).unwrap();
+        let exact_file = tmp.join("alpha.txt");
+        let fuzzy_file = tmp.join("screen_annotate_notes.md");
+        std::fs::write(&exact_file, b"").unwrap();
+        std::fs::write(&fuzzy_file, b"").unwrap();
+
+        let blocked = files::Exclusions::new(vec![], vec![]).unwrap();
+        let index = FileIndex::start(vec![tmp.clone()], blocked, None, true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while index.status().scanning && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!index.status().scanning);
+
+        // Even when the file has an exact stem match + max usage, and the app only substring-matches,
+        // strict priority puts App > Folder > File.
+        let catalog = Catalog {
+            apps: vec![App {
+                title: "MyAlphaApp".into(),
+                path: "/Applications/MyAlphaApp.app".into(),
+                aliases: vec!["myalphaapp".into()],
+            }],
+            usage: BTreeMap::from([(exact_file.to_string_lossy().into_owned(), 100)]),
+            favorites: vec![],
+        };
+        let ticket = TICKET.load(Ordering::Relaxed);
+        let hits = search(&catalog, Some(&index), "alpha", 0, 10, ticket);
+        let kinds: Vec<&str> = hits.iter().map(|h| h.kind).collect();
+        assert_eq!(kinds, ["app", "folder", "file"]);
+
+        // Single-word fuzzy subsequence matching on file names works from 2 letters,
+        // trying every separator-bounded occurrence of the first query character.
+        assert!(fuzzy_file_score("screen_annotate_notes.md", "scra").is_some());
+        assert!(fuzzy_file_score("sys_log_screen_annotate.md", "scra").is_some());
+        assert!(fuzzy_file_score("my_report_readme.md", "rdm").is_some());
+        assert!(fuzzy_file_score("readme.md", "rm").is_some());
+        assert!(fuzzy_file_score("readme.md", "rdm").is_some());
+        let fuzzy_hits = search(&catalog, Some(&index), "scra", 2, 10, ticket);
+        assert_eq!(
+            fuzzy_hits.first().map(|h| h.title.as_str()),
+            Some("screen_annotate_notes.md")
+        );
+
+        // lumen_calculate FFI accepts full-width, Greek Π, and keyword-op constant expressions.
+        for expr in ["Π%", "pi mod e", "ｌｎ（ｅ）", "e!"] {
+            let c = CString::new(expr).unwrap();
+            let ptr = unsafe { lumen_calculate(c.as_ptr()) };
+            assert!(!ptr.is_null(), "lumen_calculate rejected {expr}");
+            unsafe { lumen_free(ptr) };
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

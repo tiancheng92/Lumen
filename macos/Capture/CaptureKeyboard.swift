@@ -206,9 +206,13 @@ final class KeycapView: NSView {
         let opacity = CABasicAnimation(keyPath: "opacity")
         opacity.fromValue = showing ? 0 : 1
         opacity.toValue = showing ? 1 : 0
-        let scale = CABasicAnimation(keyPath: "transform.scale")
-        scale.fromValue = showing ? 0.96 : 1
-        scale.toValue = showing ? 1 : 0.96
+        let factor: CGFloat = 0.96
+        let dx = bounds.width * (0.5 - layer.anchorPoint.x) * (1 - factor)
+        let dy = bounds.height * (0.5 - layer.anchorPoint.y) * (1 - factor)
+        let small = CATransform3DScale(CATransform3DMakeTranslation(dx, dy, 0), factor, factor, 1)
+        let scale = CABasicAnimation(keyPath: "transform")
+        scale.fromValue = showing ? small : CATransform3DIdentity
+        scale.toValue = showing ? CATransform3DIdentity : small
         let transition = CAAnimationGroup()
         transition.animations = [opacity, scale]
         transition.beginTime = layer.convertTime(showing ? entry.appeared : fadeStart, from: nil)
@@ -222,41 +226,80 @@ final class KeycapView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.clear.setFill()
         dirtyRect.intersection(bounds).fill(using: .copy)
-        let graphite = NSGradient(starting: NSColor(white: 0.09, alpha: 0.98), ending: NSColor(white: 0.205, alpha: 0.99))
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let cs = CGColorSpaceCreateDeviceRGB()
         var x: CGFloat = 3
         for key in caps {
-            let r = CGRect(x: x, y: 5, width: key.width, height: 40)
-            let base = NSBezierPath(roundedRect: r.insetBy(dx: -1, dy: -2).offsetBy(dx: 0, dy: -1), xRadius: 8, yRadius: 8)
-            NSColor(white: 0.03, alpha: 0.98).setFill()
-            base.fill()
-            NSColor.white.withAlphaComponent(0.26).setStroke()
-            base.stroke()
-            let face = NSBezierPath(roundedRect: r, xRadius: 7, yRadius: 7)
-            graphite?.draw(in: face, angle: 90)
-            NSColor.white.withAlphaComponent(0.22).setStroke()
-            face.stroke()
+            let r = CGRect(x: x, y: 6, width: key.width, height: 39)
+            let isModifier = !key.symbol.isEmpty && key.symbol != "␣" && key.name.count > 1
+            let baseRect = r.insetBy(dx: -1, dy: -2).offsetBy(dx: 0, dy: -1)
+            let basePath = CaptureChrome.continuousPath(in: baseRect, radius: 9)
+            ctx.saveGState()
+            ctx.setShadow(offset: CGSize(width: 0, height: -2), blur: 4,
+                          color: NSColor.black.withAlphaComponent(0.42).cgColor)
+            ctx.addPath(basePath)
+            ctx.setFillColor(CaptureChrome.background.withAlphaComponent(0.98).cgColor)
+            ctx.fillPath()
+            ctx.restoreGState()
+
+            let facePath = CaptureChrome.continuousPath(in: r, radius: 8)
+            ctx.saveGState()
+            ctx.addPath(facePath)
+            ctx.clip()
+            let topColor = isModifier
+                ? NSColor(srgbRed: 0.12, green: 0.16, blue: 0.25, alpha: 0.99).cgColor
+                : NSColor(srgbRed: 0.135, green: 0.16, blue: 0.23, alpha: 0.99).cgColor
+            let bottomColor = CaptureChrome.surface.withAlphaComponent(0.99).cgColor
+            if let grad = CGGradient(colorsSpace: cs, colors: [topColor, bottomColor] as CFArray, locations: [0, 1]) {
+                ctx.drawLinearGradient(grad,
+                                       start: CGPoint(x: r.minX, y: r.maxY),
+                                       end: CGPoint(x: r.minX, y: r.minY), options: [])
+            }
+            // Subtle top catchlight simulating a sculpted keycap top edge.
+            ctx.setFillColor(NSColor.white.withAlphaComponent(0.16).cgColor)
+            ctx.fill(CGRect(x: r.minX, y: r.maxY - 1, width: r.width, height: 1))
+            ctx.restoreGState()
+
+            ctx.saveGState()
+            ctx.addPath(CaptureChrome.continuousPath(in: r.insetBy(dx: 0.4, dy: 0.4), radius: 7.6))
+            ctx.setStrokeColor((isModifier ? LumenStyle.blue : NSColor.white)
+                .withAlphaComponent(isModifier ? 0.30 : 0.18).cgColor)
+            ctx.setLineWidth(0.8)
+            ctx.strokePath()
+            ctx.restoreGState()
+
             if key.symbol.isEmpty {
-                label(key.name, size: key.name.count > 3 ? 11 : 21, at: r.midX, r.midY)
+                label(key.name, size: key.name.count > 3 ? 11 : 20, alpha: 0.96, at: r.midX, r.midY)
             } else {
                 let centered = key.name.count == 1 || key.symbol == "␣"
                 let symbolX = centered ? r.midX : r.maxX - 16
-                label(key.symbol, size: 18, at: symbolX, r.midY + 8)
-                label(key.name, size: 11, at: r.midX, r.midY - 9)
+                label(key.symbol, size: 17.5, alpha: 0.98, at: symbolX, r.midY + 7.5)
+                label(key.name, size: 10.5, alpha: 0.72, at: r.midX, r.midY - 9)
             }
             x += key.width + 4
         }
         if let multiplier {
             let size = multiplier.size()
-            let badge = CGRect(x: x + 2, y: 10, width: ceil(size.width) + 15, height: 28)
-            NSColor(white: 0.08, alpha: 0.94).setFill()
-            NSBezierPath(roundedRect: badge, xRadius: 10, yRadius: 10).fill()
+            let badge = CGRect(x: x + 2, y: 11, width: ceil(size.width) + 16, height: 28)
+            let path = CaptureChrome.continuousPath(in: badge, radius: 10)
+            ctx.saveGState()
+            ctx.addPath(path)
+            ctx.setFillColor(LumenStyle.primaryBlue.withAlphaComponent(0.92).cgColor)
+            ctx.fillPath()
+            ctx.addPath(CaptureChrome.continuousPath(in: badge.insetBy(dx: 0.4, dy: 0.4), radius: 9.6))
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.28).cgColor)
+            ctx.setLineWidth(0.8)
+            ctx.strokePath()
+            ctx.restoreGState()
             multiplier.draw(at: CGPoint(x: badge.midX - size.width / 2, y: badge.midY - size.height / 2))
         }
     }
 
-    private func label(_ text: String, size: CGFloat, at x: CGFloat, _ y: CGFloat) {
-        let label = NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: size, weight: .medium),
-                                                                 .foregroundColor: NSColor.white])
+    private func label(_ text: String, size: CGFloat, alpha: CGFloat = 1, at x: CGFloat, _ y: CGFloat) {
+        let label = NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: size, weight: .medium),
+            .foregroundColor: NSColor.white.withAlphaComponent(alpha)
+        ])
         let s = label.size()
         label.draw(at: CGPoint(x: x - s.width / 2, y: y - s.height / 2))
     }

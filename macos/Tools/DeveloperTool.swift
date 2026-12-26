@@ -8,13 +8,15 @@ extension Hit {
 }
 
 enum DeveloperTool: String, CaseIterable, Sendable {
-    case timestamp = "ts", json, base64 = "b64"
+    case timestamp = "ts", json, base64 = "b64", jwt, cron
 
     var hit: Hit {
         let title = switch self {
         case .timestamp: "时间戳转换"
         case .json: "JSON 格式化"
         case .base64: "Base64 编解码"
+        case .jwt: "JWT 解码"
+        case .cron: "Cron 表达式解析"
         }
         return Hit(title: title, path: "lumen:" + rawValue, kind: .command)
     }
@@ -24,6 +26,8 @@ enum DeveloperTool: String, CaseIterable, Sendable {
         case .timestamp: [rawValue, "timestamp", "时间戳"]
         case .json: [rawValue]
         case .base64: [rawValue, "base64"]
+        case .jwt: [rawValue, "jwt解码", "jwt解析"]
+        case .cron: [rawValue, "crontab", "cron表达式", "定时任务"]
         }
     }
 
@@ -32,6 +36,8 @@ enum DeveloperTool: String, CaseIterable, Sendable {
         case .timestamp: "clock"
         case .json: "curlybraces"
         case .base64: "chevron.left.forwardslash.chevron.right"
+        case .jwt: "key.fill"
+        case .cron: "timer"
         }
     }
 
@@ -40,15 +46,34 @@ enum DeveloperTool: String, CaseIterable, Sendable {
         case .timestamp: "转换秒、毫秒、北京时间和 UTC"
         case .json: "校验、格式化、折叠或压缩 JSON"
         case .base64: "在 UTF-8 文本和 Base64 之间转换"
+        case .jwt: "本地解码 JWT Header、Payload 与过期状态"
+        case .cron: "解析 5/6 段 Cron 表达式并预测未来 5 次触发时间"
         }
     }
 
     static func query(_ text: String) -> (tool: Self, input: String?)? {
         guard let word = Search.commandWord(in: text[...]) else { return nil }
         let command = word.lowercased()
-        guard let tool = allCases.first(where: { $0.aliases.contains(command) || $0.hit.title.lowercased() == command })
-        else { return nil }
-        return (tool, word.endIndex == text.endIndex ? nil : String(text[text.index(after: word.endIndex)...]))
+        let options = Search.commandOptionsSnapshot()
+        let hasInput = word.endIndex != text.endIndex
+        if hasInput {
+            guard let tool = allCases.first(where: { tool in
+                let opt = options[tool.hit.path] ?? .default
+                return Search.activeInlineTriggers(for: tool.hit, option: opt).contains(command)
+            }) else { return nil }
+            return (tool, String(text[text.index(after: word.endIndex)...]))
+        }
+        guard let tool = allCases.first(where: { tool in
+            let opt = options[tool.hit.path] ?? .default
+            guard opt.enabled else { return false }
+            if tool.hit.title.lowercased() == command { return true }
+            if opt.inlineEnabled && !opt.inlineTrigger.isEmpty && opt.inlineTrigger == command { return true }
+            if opt.aliasesCustomized {
+                return opt.aliases.contains { $0.lowercased() == command }
+            }
+            return tool.aliases.contains(command)
+        }) else { return nil }
+        return (tool, nil)
     }
 
     static func detect(_ text: String) -> Hit? {
@@ -61,6 +86,10 @@ enum DeveloperTool: String, CaseIterable, Sendable {
         } else if value.utf8.count == 10 || value.utf8.count == 13,
                   value.first != "0", value.utf8.allSatisfy({ (48...57).contains($0) }) {
             result = Self.timestamp.hit
+        } else if JWTDecoded.looksLikeJWT(value) {
+            result = Self.jwt.hit
+        } else if CronExpression.looksLikeCron(value) {
+            result = Self.cron.hit
         } else {
             guard value.utf8.count >= 4, value.utf8.count.isMultiple(of: 4),
                   value.utf8.contains(where: { (65...90).contains($0) || $0 == 61 || $0 == 43 || $0 == 47 }),
@@ -70,6 +99,7 @@ enum DeveloperTool: String, CaseIterable, Sendable {
                   }) else { return nil }
             result = Self.base64.hit
         }
+        guard Search.commandOption(for: result).enabled else { return nil }
         result.detectedInput = value
         return result
     }
@@ -81,7 +111,8 @@ enum DeveloperTool: String, CaseIterable, Sendable {
     }
 
     enum Mode: String, Sendable {
-        case pretty = "格式化", compact = "压缩", auto = "自动", encode = "编码", decode = "解码"
+        case pretty = "格式化", compact = "压缩", auto = "自动", encode = "编码", decode = "解码",
+             beijing = "北京时间", utc = "UTC"
     }
 
     struct Output: Sendable {
@@ -90,6 +121,8 @@ enum DeveloperTool: String, CaseIterable, Sendable {
         var times: [(label: String, value: String)] = []
         var json: JSONLines?
         var language: String?
+        var jwt: JWTDecoded?
+        var cron: CronResult?
     }
 
     func convert(_ text: String, mode: Mode, now: Date = Date()) throws -> Output {
@@ -120,6 +153,14 @@ enum DeveloperTool: String, CaseIterable, Sendable {
                 }
             }
             return Output(title: "已编码为 Base64", text: Data(text.utf8).base64EncodedString())
+        case .jwt:
+            let decoded = try JWTDecoded.decode(text, now: now)
+            return Output(title: "\(decoded.algorithm) · \(decoded.status.label)",
+                          text: decoded.copyText, jwt: decoded)
+        case .cron:
+            let expression = try CronExpression.parse(text)
+            let evaluated = expression.evaluate(now: now, useUTC: mode == .utc)
+            return Output(title: evaluated.summary, text: evaluated.copyText, cron: evaluated)
         }
     }
 

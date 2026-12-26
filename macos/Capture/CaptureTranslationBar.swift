@@ -159,14 +159,37 @@ final class PinText: ImageAnalysisOverlayViewDelegate {
 
     func hover(_ inside: Bool) {
         hiding?.cancel()
-        bar.alphaValue = 1
+        setBarAlpha(1)
         guard ready, !inside else { return }
         hiding = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(700)) } catch { return }
             guard let self, let pin, !pin.frame.contains(NSEvent.mouseLocation),
                   !bar.frame.contains(NSEvent.mouseLocation) else { return }
-            bar.alphaValue = 0
+            self.setBarAlpha(0)
         }
+    }
+
+    private func setBarAlpha(_ target: CGFloat) {
+        guard abs(bar.alphaValue - target) > 0.01 else { return }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            bar.alphaValue = target
+        } else {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.15
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                bar.animator().alphaValue = target
+            }
+        }
+    }
+
+    fileprivate func updateBarSize(_ measured: CGSize) {
+        guard measured.width.isFinite, measured.height.isFinite, measured.width > 1, measured.height > 1 else { return }
+        let width = min(460, max(280, ceil(measured.width)))
+        let height = min(72, max(42, ceil(measured.height)))
+        let next = CGSize(width: width, height: height)
+        guard abs(bar.frame.width - next.width) > 1 || abs(bar.frame.height - next.height) > 1 else { return }
+        bar.setContentSize(next)
+        place()
     }
 
     @objc func toggle() {
@@ -217,16 +240,17 @@ private struct PinTextBar: View {
     @State private var reading = false
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             if let error = model.error {
-                Image(systemName: "exclamationmark.circle.fill").foregroundStyle(.orange)
-                Text(error).lineLimit(2).help(error)
-                Spacer(minLength: 0)
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(LumenStyle.amber)
+                Text(error).font(.system(size: 12.5)).lineLimit(2).fixedSize(horizontal: false, vertical: true).help(error)
+                Spacer(minLength: 4)
                 if !model.isOCR && !model.isDocument { icon("gearshape", "翻译设置", ScreenshotController.shared.translationSettings) }
                 icon("arrow.clockwise", "重试", model.start)
             } else if model.ready && model.isDocument {
+                Image(systemName: "doc.viewfinder").foregroundStyle(LumenStyle.accent)
                 Text(model.showingOriginal ? "原图" : model.hasSelection ? "⌘C 复制所选" : "拖选文字").lineLimit(1)
-                Spacer(minLength: 0)
+                Spacer(minLength: 4)
                 Button(model.toggleTitle, action: model.toggle)
                     .buttonStyle(LumenButton(.secondary)).controlSize(.small).help("切换原图和清晰文字  空格")
                 Button(model.copied ? "已复制" : model.hasSelection ? "复制所选" : "复制全部", action: model.copyText)
@@ -234,36 +258,49 @@ private struct PinTextBar: View {
             } else if model.ready && model.isOCR {
                 Image(systemName: "text.viewfinder").foregroundStyle(LumenStyle.accent)
                 Text(model.hasSelection ? "⌘C 复制所选文字" : "拖选文字 · ⌥ 拖动贴图").lineLimit(1)
-                Spacer(minLength: 0)
+                Spacer(minLength: 4)
                 Button(model.copied ? "已复制" : model.hasSelection ? "复制所选" : "复制全部", action: model.copyText)
                     .buttonStyle(LumenButton(.primary)).controlSize(.small)
             } else if model.ready {
                 Image(systemName: "character.bubble.fill").foregroundStyle(LumenStyle.accent)
                 Text(model.showingOriginal ? "原图" : model.hasSelection ? "⌘C 复制所选" : model.status)
                     .fontWeight(.medium).lineLimit(1)
-                Spacer(minLength: 0)
+                Spacer(minLength: 4)
                 Button(model.toggleTitle, action: model.toggle)
-                    .buttonStyle(LumenButton(.primary)).controlSize(.small).help("切换原图和译图  空格")
+                    .buttonStyle(LumenButton(.secondary)).controlSize(.small).help("切换原图和译图  空格")
+                Button(model.copied ? "已复制" : model.hasSelection ? "复制所选" : "复制译文", action: model.copyText)
+                    .buttonStyle(LumenButton(.primary)).controlSize(.small)
                 icon("text.alignleft", "查看完整译文") { reading.toggle() }
                     .popover(isPresented: $reading) {
                         ScrollView {
-                            Text(verbatim: model.text).font(.system(size: 15)).lineSpacing(4)
+                            Text(verbatim: model.text).font(.system(size: 14.5)).lineSpacing(4)
                                 .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading).padding()
-                        }.frame(width: 360, height: 220)
+                        }
+                        .frame(width: 360, height: 220)
+                        .background(LumenStyle.background)
                     }
-                icon(model.copied ? "checkmark" : "doc.on.doc",
-                     model.copied ? "已复制" : model.hasSelection ? "复制所选译文" : "复制译文", model.copyText)
             } else {
                 ProgressView().controlSize(.small)
-                Text(model.status)
-                Spacer(minLength: 0)
+                Text(model.status).foregroundStyle(LumenStyle.secondary)
+                Spacer(minLength: 4)
             }
-            Divider().frame(height: 16)
+            Divider().frame(height: 16).opacity(0.6)
             icon("xmark", "关闭贴图", model.close)
         }
         .font(.system(size: 13)).foregroundStyle(.white).buttonStyle(.plain)
-        .padding(.leading, 15).padding(.trailing, 9).frame(maxWidth: .infinity, maxHeight: .infinity)
-        .lumenCard()
+        .padding(.leading, 14).padding(.trailing, 8).padding(.vertical, 6)
+        .frame(minHeight: 42)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            Task { @MainActor in model.updateBarSize(size) }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            PanelGlass(radius: 16)
+            LinearGradient(colors: [LumenStyle.surface.opacity(0.76), LumenStyle.background.opacity(0.84)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+                .clipShape(LumenStyle.card)
+        }
+        .overlay(LumenStyle.card.strokeBorder(LumenStyle.rim.opacity(0.72), lineWidth: 0.8).allowsHitTesting(false))
         .environment(\.colorScheme, .dark)
         .onHover { model.hover($0 || reading) }
         .onChange(of: reading) { _, open in model.hover(open) }
@@ -271,7 +308,10 @@ private struct PinTextBar: View {
 
     private func icon(_ symbol: String, _ label: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).frame(width: 24, height: 28).contentShape(Rectangle())
-        }.accessibilityLabel(label).help(label)
+            Image(systemName: symbol).font(.system(size: 12.5, weight: .medium)).frame(width: 26, height: 26)
+        }
+        .buttonStyle(LumenButton(.icon))
+        .controlSize(.small)
+        .accessibilityLabel(label).help(label)
     }
 }

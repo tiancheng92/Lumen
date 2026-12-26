@@ -1,7 +1,7 @@
 import Foundation
 import Security
 
-// OCR loads bundled models. Media checks its script separately and 1Password only loads code.
+// OCR and the music CLI depend on signed resources. Media checks its script separately.
 struct LumenSignature {
     private let app: SecStaticCode
     private let certificate: SecCertificate
@@ -24,8 +24,19 @@ struct LumenSignature {
         return (code, leaf)
     }
 
-    func verifies(_ url: URL, identifier: String) -> Bool {
-        guard let (_, leaf) = Self.validate(url, identifier) else { return false }
+    static func developerSigned(_ url: URL, identifier: String, team: String) -> Bool {
+        let rule = "anchor apple generic and identifier \"\(identifier)\" and certificate leaf[subject.OU] = \"\(team)\""
+        var requirement: SecRequirement?
+        var code: SecStaticCode?
+        let flags = SecCSFlags()
+        guard SecRequirementCreateWithString(rule as CFString, flags, &requirement) == errSecSuccess, let requirement,
+              SecStaticCodeCreateWithPath(url as CFURL, flags, &code) == errSecSuccess, let code else { return false }
+        return SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate), requirement) == errSecSuccess
+    }
+
+    func verifies(_ url: URL, identifier: String, nested: Bool = false) -> Bool {
+        let flags = nested ? SecCSFlags(rawValue: kSecCSCheckNestedCode | kSecCSStrictValidate) : []
+        guard let (_, leaf) = Self.validate(url, identifier, flags: flags) else { return false }
         return CFEqual(certificate, leaf)
     }
 
@@ -53,19 +64,31 @@ extension Process {
         }
     }
 
-    func capturedOutput(timeout: Duration, limit: Int = 8 * 1024 * 1024) async throws
+    func capturedOutput(timeout: Duration, limit: Int = 8 * 1024 * 1024, input: Data? = nil,
+                        progress: (@Sendable (Data) -> Void)? = nil) async throws
         -> (status: Int32, output: Data, diagnostic: Data) {
         enum Event: Sendable {
             case output(Data), diagnostic(Data), exit(Int32)
         }
         let stdout = Pipe(), stderr = Pipe()
-        standardInput = FileHandle.nullDevice
+        if let input {
+            // Prefill only a small secret. Never block on a child that hasn't started reading.
+            let pipe = Pipe()
+            let writer = pipe.fileHandleForWriting
+            defer { try? writer.close() }
+            guard input.count <= 8192, fcntl(writer.fileDescriptor, F_SETFL, O_NONBLOCK) != -1,
+                  input.withUnsafeBytes({ Darwin.write(writer.fileDescriptor, $0.baseAddress, $0.count) }) == input.count
+            else { throw POSIXError(.EIO) }
+            standardInput = pipe
+        } else {
+            standardInput = FileHandle.nullDevice
+        }
         standardOutput = stdout
         standardError = stderr
         let (events, feed) = AsyncThrowingStream<Event, Error>.makeStream()
         terminationHandler = { feed.yield(.exit($0.terminationStatus)) }
         try Task.checkCancellation()
-        let out = try ProcessPipe(stdout.fileHandleForReading, .collect(limit)) { result in
+        let out = try ProcessPipe(stdout.fileHandleForReading, .collect(limit), progress: progress) { result in
             do { feed.yield(.output(try result.get() ?? Data())) } catch { feed.finish(throwing: error) }
         }
         let err = try ProcessPipe(stderr.fileHandleForReading, .diagnostic) { result in

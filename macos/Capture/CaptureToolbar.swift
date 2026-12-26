@@ -29,15 +29,16 @@ final class CaptureButton: NSButton {
     var swatch: NSColor?
     var strokeWidth: CGFloat?
     var primary = false { didSet { refresh() } }
+    var secondary = false { didSet { refresh() } }
+    var recordingAccent = false { didSet { refresh() } }
     private var hovered = false
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         isBordered = false
         wantsLayer = true
-        layer?.cornerRadius = 8
+        layer?.cornerRadius = 9
         layer?.cornerCurve = .continuous
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
     }
 
     required init?(coder: NSCoder) { nil }
@@ -58,9 +59,30 @@ final class CaptureButton: NSButton {
     override func mouseExited(with event: NSEvent) { hovered = false; refresh(animated: true) }
 
     func refresh(animated: Bool = false) {
-        let active = primary || (selected && swatch == nil)
-        let fill = active ? LumenStyle.primaryBlue : NSColor.white.withAlphaComponent(image == nil && !title.isEmpty ? 0.075 : 0)
-        let background = hovered && isEnabled ? fill.blended(withFraction: active ? 0.08 : 0.12, of: .white) ?? fill : fill
+        let isPaletteSample = swatch != nil || strokeWidth != nil
+        let active = primary || (selected && !isPaletteSample)
+        let baseFill: NSColor
+        if primary {
+            baseFill = LumenStyle.primaryBlue
+        } else if active {
+            baseFill = LumenStyle.primaryBlue.withAlphaComponent(0.92)
+        } else if strokeWidth != nil && selected {
+            baseFill = LumenStyle.blue.withAlphaComponent(0.22)
+        } else if secondary || (image == nil && !title.isEmpty && !isPaletteSample) {
+            baseFill = NSColor.white.withAlphaComponent(0.075)
+        } else {
+            baseFill = .clear
+        }
+        let background: NSColor
+        if hovered && isEnabled {
+            if baseFill == .clear {
+                background = NSColor.white.withAlphaComponent(0.11)
+            } else {
+                background = baseFill.blended(withFraction: active ? 0.10 : 0.12, of: .white) ?? baseFill
+            }
+        } else {
+            background = baseFill
+        }
         if animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, let layer {
             let fade = CABasicAnimation(keyPath: "backgroundColor")
             fade.fromValue = layer.presentation()?.backgroundColor ?? layer.backgroundColor
@@ -69,37 +91,123 @@ final class CaptureButton: NSButton {
             layer.add(fade, forKey: "hover")
         } else { layer?.removeAnimation(forKey: "hover") }
         layer?.backgroundColor = background.cgColor
-        layer?.borderWidth = active ? 0.8 : 0
+        if primary || active {
+            layer?.borderWidth = 0.9
+            layer?.borderColor = NSColor.white.withAlphaComponent(0.26).cgColor
+        } else if strokeWidth != nil && selected {
+            layer?.borderWidth = 1.0
+            layer?.borderColor = LumenStyle.blue.withAlphaComponent(0.85).cgColor
+        } else if secondary || (image == nil && !title.isEmpty && !isPaletteSample) {
+            layer?.borderWidth = 0.7
+            layer?.borderColor = NSColor.white.withAlphaComponent(hovered && isEnabled ? 0.22 : 0.13).cgColor
+        } else {
+            layer?.borderWidth = 0
+        }
         contentTintColor = .white
-        alphaValue = isEnabled ? 1 : 0.52
+        alphaValue = isEnabled ? 1 : 0.48
         needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        if primary {
-            let tint = NSGradient(starting: NSColor(LumenStyle.mint).withAlphaComponent(0.22),
-                                  ending: NSColor.systemPurple.withAlphaComponent(0.34))
-            tint?.draw(in: NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8), angle: 45)
+        if primary, let ctx = NSGraphicsContext.current?.cgContext {
+            let clip = CaptureChrome.continuousPath(in: bounds, radius: 9)
+            ctx.saveGState()
+            ctx.addPath(clip)
+            ctx.clip()
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let colors: [CGColor] = recordingAccent
+                ? [NSColor(srgbRed: 0.94, green: 0.26, blue: 0.33, alpha: 1).cgColor,
+                   NSColor(srgbRed: 0.78, green: 0.13, blue: 0.22, alpha: 1).cgColor]
+                : [CaptureChrome.mint.cgColor,
+                   LumenStyle.blue.cgColor,
+                   NSColor(srgbRed: 0.71, green: 0.63, blue: 1, alpha: 1).cgColor]
+            let locations: [CGFloat] = recordingAccent ? [0, 1] : [0, 0.5, 1]
+            if let gradient = CGGradient(colorsSpace: cs, colors: colors as CFArray, locations: locations) {
+                ctx.drawLinearGradient(gradient,
+                                       start: CGPoint(x: bounds.minX, y: bounds.maxY),
+                                       end: CGPoint(x: bounds.maxX, y: bounds.minY), options: [])
+            }
+            if !recordingAccent {
+                ctx.setFillColor(NSColor(srgbRed: 0, green: 0.07, blue: 0.58, alpha: 0.51).cgColor)
+                ctx.fill(bounds)
+            }
+            if hovered && isEnabled {
+                ctx.setFillColor(NSColor.white.withAlphaComponent(0.08).cgColor)
+                ctx.fill(bounds)
+            }
+            ctx.restoreGState()
         }
         if let width = strokeWidth {
-            let sample = CGRect(x: 5, y: bounds.midY - width / 2, width: bounds.width - 10, height: width)
-            NSColor.white.setFill()
-            NSBezierPath(roundedRect: sample, xRadius: width / 2, yRadius: width / 2).fill()
+            let diameter = switch width {
+            case ..<2: CGFloat(4)
+            case ..<5: CGFloat(6.5)
+            case ..<8: CGFloat(9.5)
+            default: CGFloat(13)
+            }
+            let dot = CGRect(x: bounds.midX - diameter / 2, y: bounds.midY - diameter / 2,
+                             width: diameter, height: diameter)
+            NSColor.white.withAlphaComponent(selected ? 1 : 0.85).setFill()
+            NSBezierPath(ovalIn: dot).fill()
             return
         }
-        guard let swatch else { super.draw(dirtyRect); return }
-        let radius = min(8, bounds.width / 2 - 5)
+        guard let swatch else {
+            super.draw(dirtyRect)
+            if isHighlighted, isEnabled, let ctx = NSGraphicsContext.current?.cgContext {
+                ctx.saveGState()
+                ctx.addPath(CaptureChrome.continuousPath(in: bounds, radius: 9))
+                ctx.setFillColor(NSColor.black.withAlphaComponent(0.16).cgColor)
+                ctx.fillPath()
+                ctx.restoreGState()
+            }
+            return
+        }
+        let radius = min(7.5, bounds.width / 2 - 5.5)
         let rect = CGRect(x: bounds.midX - radius, y: bounds.midY - radius, width: 2 * radius, height: 2 * radius)
         let dot = NSBezierPath(ovalIn: rect)
         swatch.setFill()
         dot.fill()
-        NSColor.white.withAlphaComponent(0.32).setStroke()
+        NSColor.white.withAlphaComponent(swatch == .black ? 0.50 : 0.30).setStroke()
+        dot.lineWidth = 0.9
         dot.stroke()
         if selected {
-            let ring = NSBezierPath(ovalIn: rect.insetBy(dx: -3, dy: -3))
-            ring.lineWidth = 2
+            let ring = NSBezierPath(ovalIn: rect.insetBy(dx: -2.8, dy: -2.8))
+            ring.lineWidth = 1.8
             NSColor.white.setStroke()
             ring.stroke()
+        }
+    }
+}
+
+private final class CaptureGripView: NSView {
+    private var hovered = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        toolTip = "拖动工具条"
+        setAccessibilityLabel("拖动工具条")
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.activeAlways, .mouseEnteredAndExited, .cursorUpdate],
+                                       owner: self, userInfo: nil))
+    }
+
+    override func cursorUpdate(with event: NSEvent) { NSCursor.openHand.set() }
+    override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.white.withAlphaComponent(hovered ? 0.72 : 0.34).setFill()
+        let cols: [CGFloat] = [bounds.midX - 2.6, bounds.midX + 2.6]
+        let rows: [CGFloat] = [bounds.midY - 5, bounds.midY, bounds.midY + 5]
+        for x in cols {
+            for y in rows {
+                NSBezierPath(ovalIn: CGRect(x: x - 1.15, y: y - 1.15, width: 2.3, height: 2.3)).fill()
+            }
         }
     }
 }
@@ -113,7 +221,8 @@ final class CaptureToolbar: NSView {
                                     .systemBlue, .systemPurple, .white, .black]
     static let widths = [1, 3, 6, 10]
 
-    private let bar = NSView(), palette = NSView()
+    private let bar = CaptureGlassView(cornerRadius: 16, surfaceAlpha: 0.80)
+    private let palette = CaptureGlassView(cornerRadius: 14, surfaceAlpha: 0.80)
     private var buttons: [Item: CaptureButton] = [:]
     private var actions: [Item] = []
     private var offset: CGPoint?
@@ -125,44 +234,27 @@ final class CaptureToolbar: NSView {
         self.canvas = canvas
         super.init(frame: .zero)
         appearance = NSAppearance(named: .darkAqua)
-        for strip in canvas.mode == .recording ? [bar] : [bar, palette] {
-            addSubview(strip)
-            strip.wantsLayer = true
-            strip.layer?.backgroundColor = NSColor(LumenStyle.surface).cgColor
-            strip.layer?.cornerRadius = 15
-            strip.layer?.cornerCurve = .continuous
-            strip.layer?.borderWidth = 0.8
-            strip.layer?.borderColor = NSColor.white.withAlphaComponent(0.21).cgColor
-            strip.shadow = NSShadow()
-            strip.layer?.shadowColor = NSColor.black.cgColor
-            strip.layer?.shadowOpacity = 0.32
-            strip.layer?.shadowRadius = 9
-            strip.layer?.shadowOffset = CGSize(width: 0, height: -3)
-            if canvas.mode == .screenshot {
-                let sheen = CAGradientLayer()
-                sheen.colors = [NSColor.clear.cgColor, LumenStyle.blue.withAlphaComponent(0.095).cgColor]
-                sheen.cornerRadius = 15
-                sheen.cornerCurve = .continuous
-                sheen.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-                strip.layer?.addSublayer(sheen)
-            }
+        addSubview(bar)
+        if canvas.mode != .recording {
+            addSubview(palette)
         }
     }
 
     private func layoutButtons(width: CGFloat, recording: Bool) {
         available = width
-        for strip in subviews { strip.subviews.forEach { $0.removeFromSuperview() } }
+        bar.clearContent()
+        palette.clearContent()
         buttons.removeAll()
         actions.removeAll()
         // Keep at least 28 pt per icon before wrapping the action group.
         let compact = !recording && width < 15 * 28 + 232
         let unit = min(34, floor(compact ? (width - 48) / 10 : (width - 232) / 15))
         let shortLabels = compact && unit < 28
-        let scrollWidth: CGFloat = shortLabels ? unit : 76
-        let copyWidth: CGFloat = shortLabels ? 48 : 74
+        let scrollWidth: CGFloat = shortLabels ? unit : 77
+        let copyWidth: CGFloat = shortLabels ? 48 : 75
         var x: CGFloat = 7
         var y: CGFloat = recording ? 6 : compact ? 43 : 7
-        func button(_ strip: NSView, _ item: Item, _ title: String, _ symbol: String?, _ shortcut: String = "",
+        func button(_ container: NSView, _ item: Item, _ title: String, _ symbol: String?, _ shortcut: String = "",
                     width: CGFloat? = nil) -> CaptureButton {
             let width = width ?? unit
             let b = CaptureButton(frame: CGRect(x: x, y: y, width: width, height: recording ? 30 : 32))
@@ -181,41 +273,59 @@ final class CaptureToolbar: NSView {
             buttons[item] = b
             b.target = self
             b.action = #selector(clicked)
-            strip.addSubview(b)
+            container.addSubview(b)
             x += width
             return b
         }
-        func separator(_ strip: NSView) {
-            let line = NSView(frame: CGRect(x: x + (recording ? 5 : 7), y: y + (recording ? 6 : 7), width: 1, height: 18))
+        func separator(_ container: NSView) {
+            let line = NSView(frame: CGRect(x: x + (recording ? 5 : 7), y: y + (recording ? 6 : 7), width: 0.8, height: 18))
             line.wantsLayer = true
-            line.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.20).cgColor
-            strip.addSubview(line)
+            line.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+            container.addSubview(line)
             x += recording ? 11 : 14
         }
-        let grip = NSImageView(frame: CGRect(x: x, y: y + (recording ? 4 : 5), width: 14, height: 22))
-        grip.image = NSImage(systemSymbolName: "circle.grid.3x3.fill", accessibilityDescription: "拖动工具条")
-        grip.contentTintColor = NSColor(white: 0.65, alpha: 1)
-        grip.toolTip = "拖动工具条"
+        let grip = CaptureGripView(frame: CGRect(x: x, y: y + (recording ? 4 : 5), width: 14, height: 22))
         bar.addSubview(grip)
-        x += 20
+        x += 18
         if recording {
-            let compact = width < 660
+            let compact = width < 670
             let unit: CGFloat = width < 510 ? 42 : 52
+            let groupStartX = x
             let labels: [(Item, String, String, CGFloat)] = [
-                (.application, "应用 ▾", "", unit + 12), (.region, "区域", "", unit), (.display, "全屏", "F", unit),
+                (.application, "应用", "", unit + 14), (.region, "区域", "", unit), (.display, "全屏", "F", unit),
                 (.systemAudio, "系统声音", "", compact ? 32 : 96), (.microphone, "麦克风", "", compact ? 32 : 82),
                 (.showKeys, "按键", "", compact ? 32 : 70),
-                (.cancel, "取消", "Esc", unit), (.record, "开始录制", "↵", 96)
+                (.cancel, "取消", "Esc", unit), (.record, "开始录制", "↵", compact ? 100 : 108)
             ]
+            // Recessed track behind the target mode segmented group.
+            let targetTrack = NSView(frame: CGRect(x: groupStartX - 2, y: y - 2, width: unit * 3 + 26, height: 34))
+            targetTrack.wantsLayer = true
+            targetTrack.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.24).cgColor
+            targetTrack.layer?.cornerRadius = 11
+            targetTrack.layer?.cornerCurve = .continuous
+            targetTrack.layer?.borderWidth = 0.6
+            targetTrack.layer?.borderColor = NSColor.white.withAlphaComponent(0.08).cgColor
+            bar.addSubview(targetTrack)
+
             for (item, title, shortcut, width) in labels {
                 if item == .systemAudio || item == .cancel { separator(bar) }
                 let b = button(bar, item, title, nil, shortcut, width: width)
                 b.primary = item == .record
+                b.recordingAccent = item == .record
+                b.secondary = item == .systemAudio || item == .microphone || item == .showKeys || item == .cancel
                 if b.primary { b.isEnabled = false }
                 b.attributedTitle = NSAttributedString(string: b.primary ? "\(title) ↵" : title,
                     attributes: [.font: NSFont.systemFont(ofSize: 13, weight: b.primary ? .semibold : .medium),
                                  .foregroundColor: NSColor.white])
-                if item == .systemAudio || item == .microphone || item == .showKeys {
+                if item == .application {
+                    b.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nil)?
+                        .withSymbolConfiguration(.init(pointSize: 9.5, weight: .semibold))
+                    b.imagePosition = .imageTrailing
+                } else if item == .record {
+                    b.image = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: nil)?
+                        .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold))
+                    b.imagePosition = .imageLeading
+                } else if item == .systemAudio || item == .microphone || item == .showKeys {
                     b.imagePosition = compact ? .imageOnly : .imageLeading
                 }
                 if !b.primary { x += 4 }
@@ -239,9 +349,11 @@ final class CaptureToolbar: NSView {
         _ = button(bar, .redo, "重做", "arrow.uturn.forward", "⇧⌘Z")
         separator(bar)
         let scroll = button(bar, .scroll, "长截图", "arrow.up.and.down.square", "S", width: scrollWidth)
+        scroll.image = NSImage(systemSymbolName: "arrow.up.and.down.square", accessibilityDescription: "长截图")?
+            .withSymbolConfiguration(.init(pointSize: 13.5, weight: .medium))
         scroll.imagePosition = shortLabels ? .imageOnly : .imageLeading
-        scroll.title = "长截图"
-        scroll.font = .systemFont(ofSize: 12, weight: .medium)
+        scroll.attributedTitle = NSAttributedString(string: "长截图",
+            attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .medium), .foregroundColor: NSColor.white])
         _ = button(bar, .pin, "贴到桌面", "pin", "P")
         _ = button(bar, .save, "保存 PNG 到「下载」", "square.and.arrow.down", "⌘S")
         _ = button(bar, .cancel, "取消", "xmark", "Esc")
@@ -251,6 +363,7 @@ final class CaptureToolbar: NSView {
         copy.attributedTitle = NSAttributedString(string: shortLabels ? "复制" : "复制  ↵",
             attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .semibold), .foregroundColor: NSColor.white])
         bar.setFrameSize(CGSize(width: compact ? toolsWidth : x + 7, height: compact ? 82 : 46))
+
         x = 6
         y = 4
         let sampleWidth = min(29, floor((bar.frame.width - 26) / 12))
@@ -290,7 +403,8 @@ final class CaptureToolbar: NSView {
             let label = button.title + (enabled ? "已开启" : "已关闭")
             guard button.toolTip != label else { return }
             button.selected = enabled
-            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)?
+                .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
             button.toolTip = label
             button.setAccessibilityLabel(label)
         }

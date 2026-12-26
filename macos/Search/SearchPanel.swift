@@ -415,18 +415,24 @@ final class SearchPanel: NSPanel {
             return page.handle(event, equivalent: true) || handleEditing(event) || super.performKeyEquivalent(with: event)
         }
         if launcher.inlineCommand != nil && !launcher.actions.isPresented {
-            if event.modifierFlags.contains(.command), event.keyCode == 36 || event.keyCode == 76 { return true }
+            if event.modifierFlags.contains(.command), event.keyCode == 36 || event.keyCode == 76 {
+                if !event.isARepeat, launcher.inlineCommand?.hit == .ipLookup {
+                    launcher.ipLookup.copySummary()
+                }
+                return true
+            }
             return handleEditing(event) || super.performKeyEquivalent(with: event)
         }
         if launcher.handleActionKey(event) { return true }
-        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+        let commandFlags = event.modifierFlags.intersection([.command, .shift, .control, .option])
+        if commandFlags == .command,
            event.charactersIgnoringModifiers?.lowercased() == "k" {
             if !event.isARepeat, launcher.hits.indices.contains(launcher.selected) {
                 launcher.showActions(for: launcher.hits[launcher.selected])
             }
             return true
         }
-        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+        if commandFlags == .command,
            event.charactersIgnoringModifiers == "," {
             launcher.showSettings(nil)
             return true
@@ -450,6 +456,7 @@ final class SearchPanel: NSPanel {
         if event.type == .keyDown, (firstResponder as? NSTextView)?.hasMarkedText() != true {
             if let shortcut = Shortcut(event: event) {
                 if launcher.handleScreenShortcut(shortcut, repeating: event.isARepeat) { return }
+                if launcher.handleCommandShortcut(shortcut, repeating: event.isARepeat) { return }
                 if shortcut == launcher.binding(for: .clipboard) {
                     if !event.isARepeat { toggleClipboard() }
                     return

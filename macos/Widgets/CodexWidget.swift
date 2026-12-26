@@ -170,10 +170,24 @@ struct CodexWidget: View {
                     CodexCard(windows: [CodexWindow(remaining: 78, minutes: 10080, reset: nil)], preview: true)
                 } else if !windows.isEmpty {
                     CodexCard(windows: windows, warning: usage.error != nil)
-                } else {
+                } else if let error = usage.error {
                     VStack(alignment: .leading, spacing: 4) {
-                        Label("Codex 用量", systemImage: WidgetKind.codex.symbol)
-                        Text(usage.error ?? "正在读取…").foregroundStyle(.secondary)
+                        HStack(spacing: 5) {
+                            Image(systemName: WidgetKind.codex.symbol).foregroundStyle(WidgetKind.codex.tint)
+                            Text("Codex 用量").font(.system(size: 12, weight: .semibold)).foregroundStyle(LumenStyle.ink)
+                        }
+                        HStack(spacing: 4) {
+                            Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 10))
+                            Text(verbatim: error)
+                        }.font(.system(size: 11)).foregroundStyle(LumenStyle.amber)
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Codex 用量").font(.system(size: 12, weight: .semibold)).foregroundStyle(LumenStyle.ink)
+                            Text("正在读取…").font(.system(size: 11)).foregroundStyle(LumenStyle.secondary)
+                        }
                     }
                 }
             }
@@ -201,23 +215,25 @@ struct CodexCard: View {
         if windows.count == 1, let window = windows.first {
             let reset = window.reset == nil ? "未提供重置时间" : "\(window.resetTime) 重置"
             let detail = preview ? "示例 · 添加后自动刷新" : reset
+            let tint = window.remaining <= 10 ? LumenStyle.amber : LumenStyle.mint
             HStack(spacing: 8) {
                 ZStack {
                     Circle().stroke(Color.primary.opacity(0.12), lineWidth: 4)
                     Circle().trim(from: 0, to: CGFloat(window.remaining) / 100)
-                        .stroke(window.remaining <= 10 ? Color.orange : .mint, style: StrokeStyle(lineWidth: 4, lineCap: .round))
+                        .stroke(tint, style: StrokeStyle(lineWidth: 4, lineCap: .round))
                         .rotationEffect(.degrees(-90))
                     Text("\(window.remaining)%").font(.system(size: 12, weight: .bold, design: .rounded))
+                        .foregroundStyle(LumenStyle.ink)
                         .contentTransition(.numericText())
                 }
                 .frame(width: 40, height: 40).padding(2).accessibilityHidden(true)
                 .animation(reduceMotion ? nil : .smooth(duration: 0.3), value: window.remaining)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Codex · \(window.period)剩余").font(.system(size: 12, weight: .semibold))
+                    Text("Codex · \(window.period)剩余").font(.system(size: 12, weight: .semibold)).foregroundStyle(LumenStyle.ink)
                     HStack(spacing: 3) {
-                        if warning { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
+                        if warning { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(LumenStyle.amber) }
                         Text(detail)
-                    }.font(.system(size: 11)).monospacedDigit().foregroundStyle(.secondary)
+                    }.font(.system(size: 11)).monospacedDigit().foregroundStyle(LumenStyle.secondary)
                 }
             }
             .accessibilityElement(children: .ignore)
@@ -226,25 +242,25 @@ struct CodexCard: View {
         } else {
             VStack(spacing: 2) {
                 HStack {
-                    Text("Codex 剩余").fontWeight(.semibold)
-                    if warning { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange) }
+                    Text("Codex 剩余").fontWeight(.semibold).foregroundStyle(LumenStyle.ink)
+                    if warning { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(LumenStyle.amber) }
                     Spacer()
-                    Text("重置时间").foregroundStyle(.secondary)
+                    Text("重置时间").foregroundStyle(LumenStyle.secondary)
                 }
                 Grid(alignment: .trailing, horizontalSpacing: 4, verticalSpacing: 2) {
                     ForEach(windows.indices, id: \.self) { i in
                         let window = windows[i]
-                        let color = window.remaining <= 10 ? Color.orange : LumenStyle.accent
+                        let color = window.remaining <= 10 ? LumenStyle.amber : LumenStyle.mint
                         GridRow {
-                            Text(window.period).gridColumnAlignment(.leading)
+                            Text(window.period).foregroundStyle(LumenStyle.ink).gridColumnAlignment(.leading)
                             Text("\(window.remaining)%").bold().foregroundStyle(color).contentTransition(.numericText())
                             GeometryReader { bar in
                                 if bar.size.width >= 20 {
-                                    Capsule().fill(Color.primary.opacity(0.1))
+                                    Capsule().fill(Color.primary.opacity(0.12))
                                     Capsule().fill(color.gradient).frame(width: bar.size.width * CGFloat(window.remaining) / 100)
                                 }
-                            }.frame(height: 3).layoutPriority(-1).accessibilityHidden(true)
-                            Text(window.resetTime).foregroundStyle(.secondary)
+                            }.frame(height: 3.5).layoutPriority(-1).accessibilityHidden(true)
+                            Text(window.resetTime).foregroundStyle(LumenStyle.secondary)
                         }
                     }
                 }

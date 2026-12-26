@@ -71,6 +71,22 @@ enum WindowCommand: String, CaseIterable {
     fileprivate static let byPath = Dictionary(uniqueKeysWithValues: allCases.map { ($0.hit.path, $0) })
     private static let names = allCases.map { ($0, $0.rawValue.lowercased().replacingOccurrences(of: " ", with: "")) }
 
+    var searchAliases: [String] {
+        switch self {
+        case .left: ["左半屏", "left half", "lefthalf", "zuobanping"]
+        case .right: ["右半屏", "right half", "righthalf", "youbanping"]
+        case .top: ["上半屏", "top half", "tophalf", "shangbanping"]
+        case .bottom: ["下半屏", "bottom half", "bottomhalf", "xiabanping"]
+        case .topLeft: ["左上角", "top left quarter", "topleft", "zuoshangjiao"]
+        case .topRight: ["右上角", "top right quarter", "topright", "youshangjiao"]
+        case .bottomLeft: ["左下角", "bottom left quarter", "bottomleft", "zuoxiajiao"]
+        case .bottomRight: ["右下角", "bottom right quarter", "bottomright", "youxiajiao"]
+        case .maximize: ["最大化", "maximize", "zuidahua"]
+        }
+    }
+
+    static let groupAliases = ["窗口", "窗口管理", "window", "window management", "windowmanagement", "chuangkou"]
+
     static func matching(_ term: String) -> [WindowCommand] {
         if ["窗口", "窗口管理", "window", "windowmanagement"].contains(term) { return allCases }
         return names.compactMap { command, name in
@@ -156,8 +172,16 @@ final class WindowManager {
         cycle = value
     }
 
-    func retry() {
+    func isRegistered(_ command: WindowCommand) -> Bool {
+        keys[command] != nil
+    }
+
+    func retry(isTaken: ((Shortcut) -> Bool)? = nil) {
         for (command, shortcut) in shortcuts where keys[command] == nil {
+            if let isTaken, isTaken(shortcut) {
+                conflicts.insert(command)
+                continue
+            }
             do { try bind(command, to: shortcut) }
             catch { conflicts.insert(command) }
         }

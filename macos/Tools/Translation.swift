@@ -76,34 +76,43 @@ struct TranslationView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Button(action: panel.back) {
-                    Image(systemName: "chevron.left").font(.system(size: 16, weight: .medium))
-                        .frame(width: 26, height: 34)
-                }.accessibilityLabel("返回").help("返回  Esc")
-                Text("翻译").font(.system(size: 18, weight: .medium))
+            HStack(spacing: 10) {
+                LumenBackButton(action: panel.back)
+                Image(systemName: "character.bubble")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 24, height: 24)
+                    .background(Color(red: 0.04, green: 0.45, blue: 0.46).gradient,
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .accessibilityHidden(true)
+                Text("翻译").font(.system(size: 17, weight: .semibold))
                 Spacer()
                 if !source.isEmpty || !target.isEmpty {
                     Button("恢复自动") { source = ""; target = "" }
+                        .buttonStyle(LumenButton(.secondary)).controlSize(.small)
                 }
                 Button { panel.launcher.showSettings(.translation) } label: {
-                    Image(systemName: "gearshape").font(.system(size: 16)).frame(width: 28, height: 32)
-                }.keyboardShortcut(",").accessibilityLabel("翻译设置").help("翻译设置  ⌘,")
+                    Image(systemName: "gearshape").font(.system(size: 14, weight: .medium)).frame(width: 30, height: 30)
+                }
+                .buttonStyle(LumenButton(.icon))
+                .keyboardShortcut(",").accessibilityLabel("翻译设置").help("翻译设置  ⌘,")
             }
-            .buttonStyle(.plain).padding(.horizontal, 16).frame(height: 58).background(WindowDragArea())
+            .buttonStyle(.plain).lumenPageHeader()
             Divider()
             if let languages, !model.isEmpty {
                 editor(languages)
             } else {
-                VStack(spacing: 14) {
-                    Image(systemName: "character.bubble").font(.system(size: 36)).foregroundStyle(.tint)
-                    Text(languages == nil ? "先选择两种翻译语言" : "请先配置大模型")
-                        .font(.system(size: 18, weight: .medium))
-                    Text(error.isEmpty ? "在翻译设置中选择常用语言，并确认用于翻译的大模型。" : error)
-                        .foregroundStyle(.secondary)
+                LumenEmptyState(
+                    symbol: "character.bubble",
+                    tint: LumenStyle.accent,
+                    title: languages == nil ? "先选择两种翻译语言" : "请先配置大模型",
+                    subtitle: error.isEmpty ? "在翻译设置中选择常用语言，并确认用于翻译的大模型。" : error
+                ) {
                     Button("打开翻译设置") { panel.launcher.showSettings(.translation) }
                         .keyboardShortcut(.defaultAction).buttonStyle(LumenButton(.primary)).controlSize(.large)
-                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.top, 4)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .font(.system(size: 13))
@@ -132,9 +141,10 @@ struct TranslationView: View {
             HStack {
                 LanguagePicker(label: "原文语言", prompt: direction.detected.isEmpty ? "自动检测" : "自动检测 · \(TranslationLanguages.name(direction.detected))",
                                selection: $source)
-                Image(systemName: "arrow.right").foregroundStyle(.secondary).frame(width: 36)
+                Image(systemName: "arrow.right").foregroundStyle(LumenStyle.secondary).frame(width: 36)
                 LanguagePicker(label: "目标语言", prompt: "自动 · \(TranslationLanguages.name(direction.automatic))", selection: $target)
-            }.padding(.horizontal, 22).frame(height: 54)
+            }.padding(.horizontal, 22).frame(height: 50)
+            Divider().opacity(0.5)
             HStack(spacing: 0) {
                 TextEditor(text: $input)
                     .focused($focused).scrollContentBackground(.hidden)
@@ -145,7 +155,7 @@ struct TranslationView: View {
                                 .allowsHitTesting(false)
                         }
                     }
-                    .padding(.horizontal, 17)
+                    .padding(.horizontal, 17).padding(.vertical, 12)
                 Divider()
                 ScrollView {
                     if request != nil {
@@ -156,26 +166,37 @@ struct TranslationView: View {
                             .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
                             .accessibilityLabel(output.isEmpty ? "译文" : "译文，\(output)")
                     }
-                }.padding(.horizontal, 22).frame(maxWidth: .infinity)
+                }.padding(.horizontal, 22).padding(.vertical, 12).frame(maxWidth: .infinity)
+                    .background(Color.primary.opacity(0.02))
             }
-            .font(.system(size: 16)).lineSpacing(4).padding(.bottom, 16)
-            HStack(spacing: 16) {
+            .font(.system(size: 16)).lineSpacing(4)
+            HStack(spacing: 10) {
                 if same || !error.isEmpty {
-                    Text(same ? "请选择不同的原文和目标语言" : error).foregroundStyle(.orange)
+                    Text(same ? "请选择不同的原文和目标语言" : error).foregroundStyle(LumenStyle.coral)
                         .lineLimit(2).help(error)
                 } else {
-                    Label(model, systemImage: "cpu").foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                    Label(model, systemImage: "cpu").foregroundStyle(LumenStyle.secondary).lineLimit(1).truncationMode(.middle)
                         .help("提交后将原文发送至 \(model)")
                 }
-                Spacer(minLength: 0)
+                Spacer(minLength: 4)
                 Button(action: copyOutput) {
-                    Label(copied ? "已复制  ⌘↩" : "复制译文  ⌘↩", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    HStack(spacing: 5) {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        Text(copied ? "已复制" : "复制译文")
+                        Text("⌘").lumenKey()
+                        Text("↵").lumenKey()
+                    }
                 }.buttonStyle(LumenButton(.secondary)).disabled(output.isEmpty)
                 if request == nil {
-                    Button("翻译  ↩", action: translate)
-                        .help("回车翻译，⇧↩ 换行")
-                        .buttonStyle(LumenButton(.primary))
-                        .disabled(same || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button(action: translate) {
+                        HStack(spacing: 6) {
+                            Text("翻译")
+                            Text("↵").lumenKey()
+                        }
+                    }
+                    .help("回车翻译，⇧↵ 换行")
+                    .buttonStyle(LumenButton(.primary))
+                    .disabled(same || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 } else {
                     Button("取消翻译", action: reset).buttonStyle(LumenButton(.secondary))
                 }

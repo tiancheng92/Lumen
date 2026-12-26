@@ -2,8 +2,9 @@
 import SwiftUI
 
 struct WindowSettings: View {
-    let manager: WindowManager
+    let launcher: Launcher
     unowned let window: NSWindow
+    private var manager: WindowManager { launcher.windows }
     @State private var access = Access.current
     @State private var chromeAccess: OSStatus?
     @State private var failure: (command: WindowCommand?, message: String)?
@@ -26,33 +27,34 @@ struct WindowSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(spacing: 0) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("辅助功能权限").font(.headline)
-                        Text("用于移动和调整当前窗口").foregroundStyle(LumenStyle.secondary)
-                    }
-                    Spacer()
-                    Label(access.rawValue, systemImage: access == .all ? "checkmark.circle.fill" : "info.circle")
-                        .foregroundStyle(access == .all ? Color.green : .orange)
-                    Button("打开系统设置…", action: openPermissions)
-                }.frame(minHeight: 64)
+                settingsPermissionRow(
+                    title: "辅助功能权限",
+                    detail: "用于移动和调整当前窗口",
+                    granted: access == .all,
+                    grantedText: access.rawValue,
+                    deniedText: access.rawValue,
+                    actionTitle: "打开系统设置…",
+                    action: openPermissions
+                )
                 if let chromeAccess {
                     Divider()
-                    HStack {
-                        Text("Chrome 窗口动画")
+                    HStack(spacing: 12) {
+                        Text("Chrome 窗口动画").font(.system(size: 14, weight: .medium))
                         Spacer()
                         if chromeAccess == noErr {
-                            Label("已授权同步移动与缩放", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                            settingsPermission(true, grantedText: "已授权同步移动与缩放")
                         } else if chromeAccess == errAEEventWouldRequireUserConsent {
                             Button("授权同步移动与缩放…") { Task { await checkChrome(prompt: true) } }
+                                .buttonStyle(LumenButton(.secondary)).controlSize(.small)
                         } else {
                             Button("打开自动化设置…") {
                                 if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation") {
                                     NSWorkspace.shared.open(url)
                                 }
                             }
+                            .buttonStyle(LumenButton(.secondary)).controlSize(.small)
                         }
-                    }.frame(minHeight: 44)
+                    }.frame(minHeight: SettingsLayout.compactRowHeight + 4)
                 }
                 Divider()
                 gapPicker("窗口间距", value: manager.windowGap) {
@@ -63,35 +65,44 @@ struct WindowSettings: View {
                     try manager.setGaps(window: manager.windowGap, screen: $0)
                 }
                 Divider()
-                HStack {
-                    Text("重复执行半屏命令")
+                HStack(spacing: 12) {
+                    Text("重复执行半屏命令").font(.system(size: 14, weight: .medium))
                     Spacer()
                     Picker("半屏循环", selection: Binding(get: { manager.cycle }, set: { value in
                         update { try manager.setCycle(value) }
                     })) {
                         ForEach(WindowCycle.allCases, id: \.self) { Text($0.title).tag($0) }
-                    }.labelsHidden().frame(width: 180)
-                }.frame(minHeight: 44)
+                    }
+                    .labelsHidden().pickerStyle(.menu).frame(width: SettingsLayout.widePickerWidth)
+                }.frame(minHeight: SettingsLayout.compactRowHeight + 4)
             }
             .padding(.horizontal, 16).lumenCard()
+
             if let failure, failure.command == nil {
-                Text(failure.message).foregroundStyle(.orange)
+                settingsNotice(failure.message, kind: .error)
             }
-            HStack {
-                Text("全局快捷键").font(.headline)
-                Spacer()
-                if !manager.conflicts.isEmpty {
-                    Text("请更换冲突的快捷键，或在其他应用中取消占用。").foregroundStyle(.orange).font(.caption)
-                    Button("重试") { failure = nil; manager.retry() }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    settingsSectionTitle("全局快捷键", top: 4)
+                    Spacer()
+                    if !manager.conflicts.isEmpty {
+                        settingsNotice("请更换冲突的快捷键，或在其他应用中取消占用。", kind: .warning)
+                        Button("重试") {
+                            failure = nil
+                            manager.retry { launcher.shortcutOwner(for: $0, registeredOnly: true) != nil }
+                        }
+                            .buttonStyle(LumenButton(.secondary)).controlSize(.small)
+                    }
                 }
-            }
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(WindowCommand.allCases, id: \.self) { command in
-                    if command != WindowCommand.allCases.first { Divider() }
-                    shortcutRow(command)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(WindowCommand.allCases, id: \.self) { command in
+                        if command != WindowCommand.allCases.first { Divider() }
+                        shortcutRow(command)
+                    }
                 }
+                .padding(.horizontal, 16).lumenCard()
             }
-            .padding(.horizontal, 16).lumenCard()
         }
         .font(.system(size: 13))
         .task { await checkChrome(prompt: false) }
@@ -109,39 +120,55 @@ struct WindowSettings: View {
 
     private func gapPicker(_ title: String, value: Int, apply: @escaping (Int) throws -> Void) -> some View {
         let names = ["无", "极小", "小", "中", "大", "特大"]
-        return HStack {
-            Text(title)
+        return HStack(spacing: 12) {
+            Text(title).font(.system(size: 14, weight: .medium))
             Spacer()
             Picker(title, selection: Binding(get: { value }, set: { gap in update { try apply(gap) } })) {
                 ForEach(Array(zip(names, WindowManager.gaps)), id: \.1) { name, gap in
                     Text(gap == 0 ? name : "\(name) · \(gap) pt").tag(gap)
                 }
-            }.labelsHidden().frame(width: 180)
-        }.frame(minHeight: 44)
+            }
+            .labelsHidden().pickerStyle(.menu).frame(width: SettingsLayout.widePickerWidth)
+        }.frame(minHeight: SettingsLayout.compactRowHeight + 4)
     }
 
     @ViewBuilder private func shortcutRow(_ command: WindowCommand) -> some View {
         let shortcut = manager.shortcuts[command]
-        HStack {
+        HStack(spacing: 8) {
             Image(systemName: command.symbol).frame(width: 18).foregroundStyle(LumenStyle.accent)
-            Text(command.title).help(command.rawValue)
+            Text(command.title).font(.system(size: 13.5, weight: .medium)).help(command.rawValue)
             Spacer()
             if manager.conflicts.contains(command) {
-                Text("已占用").font(.caption).foregroundStyle(.orange)
+                Text("已占用")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(LumenStyle.amber)
+                    .padding(.horizontal, 7).padding(.vertical, 2)
+                    .background(LumenStyle.amber.opacity(0.14), in: Capsule())
             }
             ShortcutRecorder(shortcut: shortcut, onChange: { choice in
-                update(command) { try manager.bind(command, to: choice) }
+                update(command) { try launcher.setWindowShortcut(choice, for: command) }
             }, label: command.title + "快捷键")
             Button {
-                update(command) { try manager.bind(command, to: nil) }
+                update(command) { try launcher.setWindowShortcut(nil, for: command) }
             } label: {
-                Image(systemName: "xmark.circle").frame(width: 26, height: 30)
+                Image(systemName: "xmark").frame(width: 30, height: 30)
             }
-            .buttonStyle(.plain).disabled(shortcut == nil)
+            .buttonStyle(LumenButton(.icon)).disabled(shortcut == nil)
             .help("清除快捷键").accessibilityLabel("清除\(command.title)快捷键")
+            if let fallback = command.defaultShortcut {
+                Button {
+                    update(command) { try launcher.setWindowShortcut(fallback, for: command) }
+                } label: {
+                    Image(systemName: "arrow.counterclockwise").frame(width: 30, height: 30)
+                }
+                .buttonStyle(LumenButton(.icon))
+                .disabled(shortcut == fallback && !manager.conflicts.contains(command))
+                .help("恢复默认 \(fallback.title)")
+                .accessibilityLabel("恢复默认\(command.title)快捷键")
+            }
         }.frame(minHeight: 48)
         if let failure, failure.command == command {
-            Text(failure.message).foregroundStyle(.orange).padding(.bottom, 8)
+            settingsNotice(failure.message, kind: .error).padding(.bottom, 8)
         }
     }
 

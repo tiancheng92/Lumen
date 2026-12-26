@@ -13,10 +13,13 @@ struct ModelSettings: View {
     @State private var failed = false
     @State private var models: [String] = []
     @State private var catalogStatus = ""
+    @State private var catalogFailed = false
     @State private var lookup: Task<Void, Never>?
     @State private var test: Task<Void, Never>?
     @State private var picking = false
-    @FocusState private var editingKey: Bool
+    @FocusState private var focusedField: Field?
+
+    private enum Field { case address, key, name }
 
     private var keepKey: Bool { savedKey && address == original && key.isEmpty }
     private var model: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -25,18 +28,21 @@ struct ModelSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("OpenAI 兼容接口", systemImage: "network").font(.system(size: 14, weight: .semibold))
+                Label("OpenAI 兼容接口", systemImage: "network").font(.system(size: 13.5, weight: .semibold))
                 Spacer()
                 Menu("使用预设") {
                     Button("DeepSeek · Flash") { preset("https://api.deepseek.com", "deepseek-flash") }
                     Button("DeepSeek · Pro") { preset("https://api.deepseek.com", "deepseek-v4-pro") }
                     Button("OpenAI") { preset("https://api.openai.com/v1", "") }
-                }.fixedSize()
+                }
+                .menuStyle(.borderlessButton).tint(LumenStyle.ink).fixedSize()
+                .padding(.horizontal, 10).frame(height: 26)
+                .background(Color.primary.opacity(0.075), in: LumenStyle.control)
+                .overlay(LumenStyle.control.strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.7))
             }
             if legacy {
-                HStack {
-                    Text("迁移旧密钥需读取一次钥匙串，也可直接重新填写。")
-                        .font(.system(size: 12)).foregroundStyle(LumenStyle.secondary)
+                HStack(spacing: 12) {
+                    settingsNotice("迁移旧密钥需读取一次钥匙串，也可直接重新填写。", kind: .info)
                     Spacer()
                     Button("迁移旧密钥") {
                         do {
@@ -47,77 +53,104 @@ struct ModelSettings: View {
                             if keepKey { fetch() }
                         } catch { failed = true; status = error.localizedDescription }
                     }
+                    .buttonStyle(LumenButton(.secondary)).controlSize(.small)
                 }
+                .padding(.horizontal, 14).padding(.vertical, 10).lumenCard()
             }
-            VStack(spacing: 11) {
+            VStack(spacing: 12) {
                 LabeledContent {
                     TextField("https://api.openai.com/v1", text: Binding(get: { address }, set: changeAddress))
+                        .textFieldStyle(.plain)
+                        .padding(.horizontal, 10).frame(height: 30)
+                        .lumenField(focused: focusedField == .address)
+                        .focused($focusedField, equals: .address)
                         .accessibilityLabel("接口地址")
                 } label: { fieldLabel("接口地址") }
                 Divider()
                 LabeledContent {
-                    SecureField(keepKey ? (legacy ? "请迁移或重新填写" : "密钥已保存，留空继续使用") : "无鉴权的本地服务可留空",
-                                text: Binding(get: { key }, set: changeKey))
-                        .accessibilityLabel("API Key")
-                        .focused($editingKey)
-                        .onSubmit { fetch() }
-                        .onChange(of: editingKey) { _, active in
-                            if !active && !key.isEmpty && lookup == nil && catalogStatus.isEmpty { fetch() }
+                    HStack(spacing: 8) {
+                        SecureField(keepKey ? (legacy ? "请迁移或重新填写" : "密钥已保存，留空继续使用") : "无鉴权的本地服务可留空",
+                                    text: Binding(get: { key }, set: changeKey))
+                            .textFieldStyle(.plain)
+                            .padding(.horizontal, 10).frame(height: 30)
+                            .lumenField(focused: focusedField == .key)
+                            .accessibilityLabel("API Key")
+                            .focused($focusedField, equals: .key)
+                            .onSubmit { fetch() }
+                            .onChange(of: focusedField == .key) { _, active in
+                                if !active && !key.isEmpty && lookup == nil && catalogStatus.isEmpty { fetch() }
+                            }
+                        if keepKey {
+                            Button {
+                                savedKey = false
+                                resetConnection()
+                                status = "保存后移除密钥"
+                            } label: {
+                                Image(systemName: "trash").foregroundStyle(LumenStyle.secondary)
+                                    .frame(width: 30, height: 30)
+                            }
+                            .buttonStyle(LumenButton(.icon))
+                            .help("移除已保存的密钥").accessibilityLabel("移除已保存的密钥")
                         }
-                    if keepKey {
-                        Button {
-                            savedKey = false
-                            resetConnection()
-                            status = "保存后移除密钥"
-                        } label: { Image(systemName: "trash").foregroundStyle(LumenStyle.secondary) }
-                            .buttonStyle(.plain).help("移除已保存的密钥").accessibilityLabel("移除已保存的密钥")
                     }
                 } label: { fieldLabel("API Key") }
                 Divider()
                 LabeledContent {
-                    TextField("选择模型或手动填写 ID", text: $name)
-                        .accessibilityLabel("模型名称")
-                        .onChange(of: name) { _, _ in cancelTest() }
-                    Button {
-                        picking = true
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(models.isEmpty ? "选择模型" : "选择模型 (\(models.count))")
-                            Image(systemName: "chevron.down").font(.caption2)
+                    HStack(spacing: 8) {
+                        TextField("选择模型或手动填写 ID", text: $name)
+                            .textFieldStyle(.plain)
+                            .padding(.horizontal, 10).frame(height: 30)
+                            .lumenField(focused: focusedField == .name)
+                            .focused($focusedField, equals: .name)
+                            .accessibilityLabel("模型名称")
+                            .onChange(of: name) { _, _ in cancelTest() }
+                        Button {
+                            picking = true
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(models.isEmpty ? "选择模型" : "选择模型 (\(models.count))")
+                                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+                            }
                         }
-                    }
-                    .disabled(models.isEmpty)
-                    .popover(isPresented: $picking, arrowEdge: .bottom) {
-                        ModelPicker(models: models, name: $name, picking: $picking)
-                    }
-                    Button { fetch() } label: {
-                        Image(systemName: "arrow.clockwise").frame(width: 20, height: 22)
-                    }.buttonStyle(.plain).help("刷新模型列表").accessibilityLabel("刷新模型列表")
+                        .buttonStyle(LumenButton(.secondary)).controlSize(.small)
+                        .disabled(models.isEmpty)
+                        .popover(isPresented: $picking, arrowEdge: .bottom) {
+                            ModelPicker(models: models, name: $name, picking: $picking)
+                        }
+                        Button { fetch() } label: {
+                            Image(systemName: "arrow.clockwise").frame(width: 30, height: 30)
+                        }
+                        .buttonStyle(LumenButton(.icon))
+                        .help("刷新模型列表").accessibilityLabel("刷新模型列表")
                         .disabled(url.isEmpty || lookup != nil)
+                    }
                 } label: { fieldLabel("模型名称") }
                 HStack(spacing: 6) {
                     if lookup != nil { ProgressView().controlSize(.small) }
                     Text(catalogStatus.isEmpty ? "填写地址和密钥后自动获取模型。更换地址需重新填写密钥。" : catalogStatus)
+                        .foregroundStyle(catalogFailed ? LumenStyle.amber : LumenStyle.secondary)
                         .lineLimit(2).help(catalogStatus)
                     Spacer(minLength: 0)
-                }.font(.system(size: 12)).foregroundStyle(LumenStyle.secondary)
+                }.font(.system(size: 12))
             }
-            .textFieldStyle(.roundedBorder)
             .padding(16).lumenCard()
             Label(model.isEmpty ? "测试连接会请求模型列表，不发送剪贴板内容。" :
                     "测试会向所选模型发送一条简短消息，可能计费。不会发送剪贴板内容。",
                   systemImage: "lock.shield")
                 .font(.system(size: 12)).foregroundStyle(LumenStyle.secondary)
-            HStack {
+            HStack(spacing: 10) {
                 if test != nil { ProgressView().controlSize(.small) }
-                Text(status).foregroundStyle(failed ? Color.orange : LumenStyle.accent)
-                    .font(.system(size: 12)).lineLimit(2).help(status)
+                Text(status)
+                    .foregroundStyle(failed ? LumenStyle.coral : LumenStyle.mint)
+                    .font(.system(size: 12.5, weight: .medium)).lineLimit(2).help(status)
                 Spacer(minLength: 5)
                 Button(test == nil ? "测试连接" : "取消测试") {
                     if test != nil { cancelTest() }
                     else if model.isEmpty { fetch() }
                     else { testConnection() }
-                }.disabled(url.isEmpty || (model.isEmpty && lookup != nil))
+                }
+                .buttonStyle(LumenButton(.secondary))
+                .disabled(url.isEmpty || (model.isEmpty && lookup != nil))
                 Button("保存配置") {
                     if legacy { confirmReplace = true } else { save() }
                 }
@@ -145,7 +178,7 @@ struct ModelSettings: View {
     }
 
     private func fieldLabel(_ title: String) -> some View {
-        Text(title).fontWeight(.medium).frame(width: 62, alignment: .leading)
+        Text(title).font(.system(size: 13.5, weight: .medium)).frame(width: 66, alignment: .leading)
     }
 
     private func cancelTest() {
@@ -162,6 +195,7 @@ struct ModelSettings: View {
         picking = false
         models = []
         catalogStatus = ""
+        catalogFailed = false
     }
 
     private func preset(_ url: String, _ model: String) {
@@ -206,6 +240,7 @@ struct ModelSettings: View {
     private func fetch(delayed: Bool = false) {
         lookup?.cancel()
         guard !url.isEmpty else { return }
+        catalogFailed = false
         catalogStatus = "正在获取模型列表…"
         lookup = Task {
             do {
@@ -225,6 +260,7 @@ struct ModelSettings: View {
             } catch {
                 guard !Task.isCancelled else { return }
                 models = []
+                catalogFailed = true
                 catalogStatus = "获取失败 · " + error.localizedDescription
             }
             lookup = nil
@@ -277,35 +313,41 @@ private struct ModelPicker: View {
         let results = filter.isEmpty ? models : models.filter { $0.localizedCaseInsensitiveContains(filter) }
         VStack(spacing: 8) {
             HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(LumenStyle.secondary)
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(focused ? LumenStyle.accent : LumenStyle.secondary)
                 TextField("搜索模型 ID", text: $filter).textFieldStyle(.plain).focused($focused)
                     .onSubmit { if let first = results.first { choose(first) } }
+                if !filter.isEmpty {
+                    Button { filter = "" } label: {
+                        Image(systemName: "xmark.circle.fill").font(.system(size: 12)).foregroundStyle(LumenStyle.secondary)
+                    }.buttonStyle(.plain)
+                }
             }
             .padding(.horizontal, 10).frame(height: 30)
-            .background(LumenStyle.surface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .lumenField(focused: focused)
             if results.isEmpty {
-                Text("没有匹配的模型").foregroundStyle(LumenStyle.secondary).frame(maxHeight: .infinity)
+                Text("没有匹配的模型").font(.system(size: 12.5)).foregroundStyle(LumenStyle.secondary)
+                    .frame(maxHeight: .infinity)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 2) {
                         ForEach(results, id: \.self) { id in
                             Button { choose(id) } label: {
                                 HStack {
-                                    Text(verbatim: id).lineLimit(1).truncationMode(.middle)
+                                    Text(verbatim: id).font(.system(size: 13)).lineLimit(1).truncationMode(.middle)
                                     Spacer()
                                     if name == id { Image(systemName: "checkmark").foregroundStyle(LumenStyle.accent) }
                                 }
                                 .padding(.horizontal, 10).frame(height: 30)
-                                .background(name == id ? LumenStyle.selection : .clear,
-                                            in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .contentShape(Rectangle())
+                                .lumenRow(selected: name == id)
                             }.buttonStyle(.plain).help(id)
                         }
                     }
                 }.id(filter)
             }
         }
-        .padding(10).frame(width: 335, height: min(300, 60 + CGFloat(models.count * 32)))
+        .padding(10).frame(width: 335, height: min(300, 62 + CGFloat(models.count * 32)))
         .background(LumenStyle.background)
         .onAppear { focused = true }
     }

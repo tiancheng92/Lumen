@@ -86,6 +86,13 @@ private func testSessionAdmission() async throws {
     expectEqual(result.status, 7)
     expectEqual(result.output, Data("ok".utf8))
     expectEqual(result.diagnostic.count, 4096)
+    let secret = Data(repeating: 42, count: 8192)
+    let echoed = try await helper("/bin/cat").capturedOutput(timeout: .seconds(2), input: secret)
+    expectEqual(echoed.output, secret)
+    do {
+        _ = try await helper("/bin/cat").capturedOutput(timeout: .seconds(2), input: secret + Data([42]))
+        preconditionFailure("Overlong secret accepted")
+    } catch is POSIXError {}
     let large = try await helper("/usr/bin/head -c 1048576 /dev/zero; printf end; printf warn >&2")
         .capturedOutput(timeout: .seconds(3))
     expectEqual(large.output.count, 1_048_579)
