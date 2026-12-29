@@ -56,6 +56,7 @@ enum RecoveryAction: Equatable, Sendable {
     @ObservationIgnored private var speech: (any AssistantSpeechEngine)?
     @ObservationIgnored private var confirmation: CheckedContinuation<Bool, Never>?
     @ObservationIgnored private var clarification = ""
+    @ObservationIgnored private var conversation: [AssistantMessage] = []
     @ObservationIgnored private var requestText = ""
     @ObservationIgnored private var completedActions = [String]()
     @ObservationIgnored private var currentAction: String?
@@ -91,6 +92,7 @@ enum RecoveryAction: Equatable, Sendable {
     func abort(reason: StopReason) {
         invalidate()
         clarification = ""
+        conversation.removeAll()
         requestText = ""
         completedActions.removeAll()
         currentAction = nil
@@ -105,11 +107,11 @@ enum RecoveryAction: Equatable, Sendable {
         }
     }
 
-    func pauseByUser() {
+    func pauseByUser(_ reason: String = "检测到手动鼠标操作，已暂停控制。") {
         guard canTakeOver else { return }
         invalidate()
         state = .pausedByUser(step: completedActions.count, maxSteps: config.maxSteps,
-                              reason: "检测到手动鼠标操作，已暂停控制。")
+                              reason: reason)
     }
 
     func resume() {
@@ -259,7 +261,8 @@ enum RecoveryAction: Equatable, Sendable {
 
     private func run(_ instruction: String, client: AssistantModelClient, epoch: UInt64) async throws {
         let schemas = AssistantTools.schemas(for: mode)
-        var history = [AssistantMessage(.user, instruction)]
+        var history = conversation + [AssistantMessage(.user, instruction)]
+        var fallbackUsed = false
         var verifier = AssistantVerifier()
         var visionCalls = 0
         var steps = 0, modified = false, retried = false
@@ -272,10 +275,15 @@ enum RecoveryAction: Equatable, Sendable {
                 guard visionCalls < 4 else { throw LumenError("已达到 4 次看屏推理上限，已停止。") }
                 visionCalls += 1
             }
+            let focus = tools.focus()
             let start = ContinuousClock.now
             let response = try await client.complete([AssistantMessage(.system, prompt)] + history,
                 mode: mode, tools: schemas, choice: mode == .act ? .required : .auto)
             try validate(epoch)
+            if mode == .act && focus != tools.focus() {
+                pauseByUser("前台窗口发生变化，已暂停。请检查弹窗或切回目标后继续。")
+                return
+            }
             for i in history.indices where history[i].hasImage { history[i].releaseImage() }
             let elapsed = start.duration(to: .now).components
             let ms = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
@@ -299,6 +307,7 @@ enum RecoveryAction: Equatable, Sendable {
                 if call.name.hasPrefix("vision_") && visionCalls >= 4 {
                     throw LumenError("已完成 4 次看屏推理，已停止继续截图。")
                 }
+                let before = tools.focus()
                 let action = try await tools.prepare(call, mode: mode)
                 try validate(epoch)
                 guard mode == .act || action.risk == .readOnly else { throw AssistantTools.invalid }
@@ -319,6 +328,10 @@ enum RecoveryAction: Equatable, Sendable {
                     state = .acting(step: steps, maxSteps: limit, actionTitle: action.title)
                 }
                 try validate(epoch)
+                guard action.risk == .readOnly || before == tools.focus() else {
+                    pauseByUser("确认期间目标窗口发生变化，请检查后继续。")
+                    return
+                }
                 currentAction = action.title
                 var result = try await action.perform()
                 if case .verify(let verify) = result {
@@ -326,9 +339,17 @@ enum RecoveryAction: Equatable, Sendable {
                     state = .verifying(step: steps, maxSteps: limit, actionTitle: action.title)
                     let check = try await verify()
                     try validate(epoch)
-                    try verifier.record(call, result: check)
-                    let text = (check.changed ? "已观察到变化。\n" : "未观察到变化，请核实目标或更换方式。\n") + check.text
-                    result = check.image.map { .image(text, $0) } ?? .observation(text)
+                    do {
+                        try verifier.record(call, result: check)
+                        let text = (check.changed ? "已观察到变化。\n" : "未观察到变化，请核实目标或更换方式。\n") + check.text
+                        result = check.image.map { .image(text, $0) } ?? .observation(text)
+                    } catch {
+                        guard call.name.hasPrefix("ax_"), !fallbackUsed, visionCalls < 4, steps < limit,
+                              let data = try await tools.fallback() else { throw error }
+                        try validate(epoch)
+                        fallbackUsed = true
+                        result = .image("辅助功能操作后无变化。请根据截图尝试一次视觉定位，不要重复控件操作。", data)
+                    }
                 }
                 currentAction = nil
                 if case .handoff = result {
@@ -367,6 +388,11 @@ enum RecoveryAction: Equatable, Sendable {
     }
 
     private func show(_ title: String, _ body: String?, steps: Int, dismiss: Bool = false) {
+        tools.releaseObservation()
+        let reply = [title, body].compactMap { $0 }.joined(separator: "\n")
+        conversation.append(AssistantMessage(.user, String(requestText.prefix(1000))))
+        conversation.append(AssistantMessage(.assistant, AssistantSafety.observation(String(reply.prefix(1500)))))
+        if conversation.count > 6 { conversation.removeFirst(2) }
         let delay: Duration? = dismiss ? .milliseconds(2500) : nil
         state = .showingAnswer(AssistantOutcome(mode: mode, title: title, body: body, stepsExecuted: steps, autoDismissAfter: delay))
         if let delay {

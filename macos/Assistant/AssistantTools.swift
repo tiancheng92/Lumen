@@ -281,9 +281,39 @@ class AssistantTools {
         }.joined(separator: "\n")
     }
 
-    func reset() {
+
+    struct Focus: Equatable {
+        let pid: pid_t
+        let window: CGWindowID?
+    }
+
+    func focus() -> Focus? {
+        guard launcher?.clipboard.sessionActive == true, let app = front else { return nil }
+        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        let first = rows.first { ($0[kCGWindowOwnerPID as String] as? pid_t) == app.processIdentifier
+            && ($0[kCGWindowLayer as String] as? Int) == 0 }
+        return Focus(pid: app.processIdentifier, window: first?[kCGWindowNumber as String] as? CGWindowID)
+    }
+
+    func fallback() async throws -> Data? {
+        guard let target = ax.latest?.target, CGPreflightScreenCaptureAccess() else { return nil }
+        try checkFront(target)
+        let frame = try await AssistantVision.capture(target, scope: .focused_window, launcher: launcher)
+        let data = try await frame.encode()
+        try checkFront(target)
+        ax.reset()
+        lastFrame = frame
+        return data
+    }
+
+    func releaseObservation() {
         ax.reset()
         lastFrame = nil
+    }
+
+    func reset() {
+        releaseObservation()
         overlay.clear()
     }
 }

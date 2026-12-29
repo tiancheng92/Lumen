@@ -138,6 +138,15 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
 
 @MainActor private final class AssistantTestTools: AssistantTools {
     var performed = [String]()
+    var canFallback = false
+    var fallbackCount = 0
+    var simulatedFocus: Focus?
+    override func focus() -> Focus? { simulatedFocus }
+    override func fallback() async throws -> Data? {
+        guard canFallback else { return nil }
+        fallbackCount += 1
+        return Data([1, 2, 3])
+    }
     var hold = false
     var delayed: CheckedContinuation<Void, Never>?
     override func check(_ target: String? = nil) throws { try Task.checkCancellation() }
@@ -250,6 +259,18 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     start([assistantReply([press]), assistantReply([press])])
     try await assistantWait { if case .failed = engine.state { return true }; return false }
     expectEqual(tools.performed, ["press", "press"])
+    tools.canFallback = true
+    start([assistantReply([press]), assistantReply([press]), assistantReply([finish])])
+    try await answer()
+    expectEqual(tools.fallbackCount, 1)
+    start([assistantReply([lock])])
+    try await assistantWait { if case .awaitingConfirmation = engine.state { return true }; return false }
+    guard case .awaitingConfirmation(let pending) = engine.state else { preconditionFailure() }
+    tools.simulatedFocus = .init(pid: 34, window: 44)
+    engine.confirm(pending)
+    try await assistantWait { if case .pausedByUser = engine.state { return true }; return false }
+    expectEqual(locked, 1)
+    engine.abort(reason: .closed)
     for mode in [AssistantMode.ask, .guide] {
         let names = AssistantTools.schemas(for: mode).map(\.name)
         precondition(!names.contains("open_app") && !names.contains("arrange_window"))
