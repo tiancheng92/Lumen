@@ -90,7 +90,10 @@ struct AssistantBarView: View {
                 ProgressView(value: Double(step), total: Double(limit)).controlSize(.small)
             }
         case .showingAnswer, .failed:
-            Button { engine.input() } label: { Label("继续输入", systemImage: "keyboard") }
+            Button {
+                if case .failed(_, .switchToTextInput(let draft)) = engine.state { engine.input(draft) }
+                else { engine.input() }
+            } label: { Label("继续输入", systemImage: "keyboard") }
         case .awaitingConfirmation: Text("等待确认").foregroundStyle(LumenStyle.secondary)
         case .pausedByUser: Text("控制已暂停")
         case .idle: EmptyView()
@@ -148,7 +151,9 @@ struct AssistantBarView: View {
         case .failed(let message, let recovery):
             VStack(alignment: .leading, spacing: 8) {
                 LumenStatusBanner(message: message)
-                if let recovery, recovery != .switchToTextInput {
+                if case .switchToTextInput(let draft) = recovery {
+                    if !draft.isEmpty { Text("已保留识别文字。点「继续输入」检查后再提交。").font(.caption) }
+                } else if let recovery {
                     Button(recovery == .openAssistantSettings ? "桌面助手设置…" : "打开系统设置…") {
                         engine.abort(reason: .closed)
                         if case .openPrivacyPane(let pane) = recovery { AssistantSettingsLinks.open(pane) }

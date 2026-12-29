@@ -24,6 +24,7 @@ struct AssistantConfig: Equatable, Sendable {
     var reasoningEffort = AssistantReasoningEffort.none
     var voiceEnabled = true
     var speechLocale = "zh_CN"
+    var microphoneUID = ""
     var confirmPolicy = AssistantConfirmPolicy.balanced
     var maxSteps = 8
     var customVocab: [String] = []
@@ -42,6 +43,9 @@ struct AssistantConfig: Equatable, Sendable {
     func validate() throws {
         guard (1...20).contains(maxSteps), ["zh_CN", "zh_TW", "en_US"].contains(speechLocale) else {
             throw LumenError("请检查助手的步数限制和语音语言。")
+        }
+        guard microphoneUID.utf8.count <= 1024, microphoneUID.rangeOfCharacter(from: .controlCharacters) == nil else {
+            throw LumenError("麦克风标识无效，请重新选择输入设备。")
         }
         _ = try Self.parseVocab(customVocab.joined(separator: "\n"))
         _ = try ModelClient.baseURL(modelURL)

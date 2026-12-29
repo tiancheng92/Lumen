@@ -148,8 +148,12 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
 @MainActor private final class AssistantTestSpeech: AssistantSpeechEngine {
     let events = AsyncStream<AssistantSpeechEvent>.makeStream()
     var cancelled = false
+    var selectedUID: String?
     func availability(locale: String) async -> AssistantSpeechAvailability { .available(locale: locale) }
-    func startListening(locale: String) async throws -> AsyncStream<AssistantSpeechEvent> { events.stream }
+    func startListening(locale: String, microphoneUID: String) async throws -> AsyncStream<AssistantSpeechEvent> {
+        selectedUID = microphoneUID
+        return events.stream
+    }
     func finishListening() async { events.continuation.yield(.endOfSpeech); events.continuation.finish() }
     func cancelListening() async { cancelled = true; events.continuation.finish() }
 }
@@ -235,6 +239,15 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     engine.finishSpeech()
     try await assistantWait { starting.cancelled }
     expectEqual(engine.state, .inputText(mode: .act, draft: ""))
+    let disconnected = AssistantTestSpeech()
+    engine.listen(using: disconnected)
+    disconnected.events.continuation.yield(.volatile("未完成的指令"))
+    disconnected.events.continuation.yield(.failed("麦克风连接已中断。"))
+    disconnected.events.continuation.yield(.endOfSpeech)
+    try await assistantWait { disconnected.cancelled }
+    expectEqual(disconnected.selectedUID, "airpods-fixture")
+    expectEqual(engine.state, .failed(message: "麦克风连接已中断。", recovery: .switchToTextInput("未完成的指令")))
+    precondition(tools.performed.isEmpty)
     let interrupted = AssistantTestSpeech()
     engine.listen(using: interrupted)
     interrupted.events.continuation.yield(.final("打开"))
@@ -385,8 +398,18 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
         assistantRejects { try store.saveAssistantConfig(config) }
     }
     config.maxSteps = 8
+    let headphones = AssistantMicrophone(id: "airpods-fixture", name: "AirPods Pro", deviceID: 70)
+    let reconnected = AssistantMicrophone(id: headphones.id, name: "AirPods Pro", deviceID: 91)
+    let other = AssistantMicrophone(id: "different-pair", name: headphones.name, deviceID: 81)
+    expectEqual(try AssistantMicrophone.preferred("", in: [headphones])?.deviceID, nil)
+    expectEqual(try AssistantMicrophone.preferred(headphones.id, in: [other, reconnected])?.deviceID, 91)
+    assistantRejects { _ = try AssistantMicrophone.preferred(headphones.id, in: [other]) }
+    config.microphoneUID = "invalid\0mic"
+    assistantRejects { try store.saveAssistantConfig(config) }
+    config.microphoneUID = headphones.id
     config.enabled = true
     try store.saveAssistantConfig(config)
+    expectEqual(try Store(directory: directory).assistantConfig().microphoneUID, headphones.id)
     expectEqual(try store.assistantConfig(), config)
     for bundle in AssistantSafety.sensitive {
         assistantRejects { try AssistantSafety.validate(targetBundleID: bundle, secureInput: false, active: true, protectedField: false) }

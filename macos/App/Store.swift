@@ -216,6 +216,7 @@ final class Store {
             "assistant_reasoning_effort": "none",
             "assistant_voice_enabled": "1",
             "assistant_speech_locale": "zh_CN",
+            "assistant_microphone_uid": "",
             "assistant_confirm_policy": "balanced",
             "assistant_max_steps": "8",
             "assistant_custom_vocab": ""
@@ -1194,7 +1195,8 @@ final class Store {
         let config = try AssistantConfig(enabled: get("assistant_enabled") == "1", modelURL: get("assistant_model_url"),
             modelName: get("assistant_model_name"), sourceName: selectedModel(.assistant)?.source.title ?? "",
             reasoningEffort: effort, voiceEnabled: get("assistant_voice_enabled") == "1",
-            speechLocale: get("assistant_speech_locale"), confirmPolicy: policy, maxSteps: steps,
+            speechLocale: get("assistant_speech_locale"), microphoneUID: get("assistant_microphone_uid"),
+            confirmPolicy: policy, maxSteps: steps,
             customVocab: AssistantConfig.parseVocab(get("assistant_custom_vocab")))
         try config.validate()
         return config
@@ -1211,6 +1213,7 @@ final class Store {
             try set("assistant_reasoning_effort", config.reasoningEffort.rawValue)
             try set("assistant_voice_enabled", config.voiceEnabled ? "1" : "0")
             try set("assistant_speech_locale", config.speechLocale)
+            try set("assistant_microphone_uid", config.microphoneUID)
             try set("assistant_confirm_policy", config.confirmPolicy.rawValue)
             try set("assistant_max_steps", String(config.maxSteps))
             try set("assistant_custom_vocab", config.customVocab.joined(separator: "\n"))

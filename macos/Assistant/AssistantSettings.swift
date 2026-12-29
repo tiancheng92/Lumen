@@ -19,12 +19,13 @@ struct AssistantSettings<ShortcutRow: View>: View {
     @State private var speech: AssistantSpeechAvailability = .unsupportedOS
     @State private var progress: Progress?
     @State private var download: Task<Void, Never>?
+    @State private var microphones = [AssistantMicrophone]()
     @State private var mic = false
     @State private var ax = false
     @State private var screen = false
 
     var body: some View {
-        Group {
+        VStack(alignment: .leading, spacing: 16) {
             SettingsSection(title: "桌面助手", topSpacing: 0) {
                 Toggle(isOn: Binding(get: { engine.config.enabled }, set: enable)) {
                     settingsCaption("启用桌面助手", "按需唤起。按 Esc 停止操作，关闭悬浮条清空会话。")
@@ -88,11 +89,18 @@ struct AssistantSettings<ShortcutRow: View>: View {
                 Toggle(isOn: setting(\.voiceEnabled)) {
                     Text("启用语音输入").frame(maxWidth: .infinity, alignment: .leading)
                 }.toggleStyle(.switch).frame(minHeight: 48)
-                Picker("识别语言", selection: setting(\.speechLocale)) {
-                    Text("简体中文 · 中英混说").tag("zh_CN")
-                    Text("繁体中文").tag("zh_TW")
-                    Text("English").tag("en_US")
-                }.disabled(download != nil)
+                Divider()
+                microphonePicker
+                Divider()
+                HStack {
+                    Text("识别语言")
+                    Spacer()
+                    Picker("识别语言", selection: setting(\.speechLocale)) {
+                        Text("简体中文 · 中英混说").tag("zh_CN")
+                        Text("繁体中文").tag("zh_TW")
+                        Text("English").tag("en_US")
+                    }.labelsHidden().disabled(download != nil).frame(width: 214)
+                }.frame(minHeight: 44)
                 HStack {
                     Text(speech.message).font(.caption).foregroundStyle(LumenStyle.secondary)
                     Spacer()
@@ -115,6 +123,31 @@ struct AssistantSettings<ShortcutRow: View>: View {
         }
     }
 
+    @available(macOS 26, *)
+    private var microphonePicker: some View {
+        let selected = engine.config.microphoneUID
+        let missing = !selected.isEmpty && !microphones.contains { $0.id == selected }
+        return HStack(spacing: 8) {
+            settingsCaption("输入设备", missing ? "请连接所选麦克风或切换输入设备。" : "连接 AirPods 后可选择耳机麦克风，仅对助手生效。")
+            Spacer(minLength: 4)
+            Picker("输入设备", selection: setting(\.microphoneUID)) {
+                Text("跟随系统默认").tag("")
+                if missing { Text("所选设备未连接").tag(selected) }
+                ForEach(microphones) { input in Text(verbatim: input.name).tag(input.id) }
+            }.labelsHidden().frame(maxWidth: 214)
+            Button { microphones = AssistantMicrophone.inputs() } label: {
+                Image(systemName: "arrow.clockwise").frame(width: 26, height: 26)
+            }.buttonStyle(LumenButton(.icon)).help("刷新输入设备").accessibilityLabel("刷新输入设备")
+        }
+        .padding(.vertical, 10)
+        .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.wasConnectedNotification)) { _ in
+            microphones = AssistantMicrophone.inputs()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: AVCaptureDevice.wasDisconnectedNotification)) { _ in
+            microphones = AssistantMicrophone.inputs()
+        }
+    }
+
     private func permission(_ title: String, _ detail: String, _ granted: Bool, _ pane: String) -> some View {
         settingsPermissionRow(title: title, detail: detail, granted: granted, actionTitle: "系统设置…") {
             AssistantSettingsLinks.open(pane)
@@ -122,6 +155,7 @@ struct AssistantSettings<ShortcutRow: View>: View {
     }
 
     private func refreshPermissions() {
+        if #available(macOS 26, *) { microphones = AssistantMicrophone.inputs() }
         mic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
         ax = AXIsProcessTrusted()
         screen = CGPreflightScreenCaptureAccess()

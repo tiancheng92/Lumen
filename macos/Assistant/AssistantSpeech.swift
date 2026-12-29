@@ -1,5 +1,32 @@
 import AVFoundation
+import CoreAudio
 import Speech
+
+struct AssistantMicrophone: Identifiable, Sendable {
+    let id: String
+    let name: String
+    let deviceID: AudioDeviceID
+
+    @available(macOS 26, *)
+    static func inputs() -> [Self] {
+        let devices = (try? AudioHardwareSystem.shared.devices) ?? []
+        return devices.compactMap { device in
+            guard (try? device.isAlive) == true, (try? device.isHidden) != true,
+                  (try? device.streams.contains { (try? $0.direction) == .input }) == true,
+                  let uid = try? device.uid, !uid.isEmpty, let name = try? device.name else { return nil }
+            return Self(id: uid, name: name, deviceID: device.id)
+        }
+    }
+
+    static func preferred(_ uid: String, in inputs: [Self]) throws -> Self? {
+        guard !uid.isEmpty else { return nil }
+        // Bluetooth device IDs can change on reconnect. Never substitute another mic for a pinned UID.
+        guard let input = inputs.first(where: { $0.id == uid }) else {
+            throw LumenError("所选麦克风未连接，请连接设备或在桌面助手设置中更换输入设备。")
+        }
+        return input
+    }
+}
 
 enum AssistantSpeechAvailability: Equatable, Sendable {
     case available(locale: String)
@@ -29,7 +56,7 @@ enum AssistantSpeechEvent: Equatable, Sendable {
 
 @MainActor protocol AssistantSpeechEngine: AnyObject, Sendable {
     func availability(locale: String) async -> AssistantSpeechAvailability
-    func startListening(locale: String) async throws -> AsyncStream<AssistantSpeechEvent>
+    func startListening(locale: String, microphoneUID: String) async throws -> AsyncStream<AssistantSpeechEvent>
     func finishListening() async
     func cancelListening() async
 }
@@ -80,7 +107,16 @@ enum AssistantSpeech {
         }
     }
 
-    func startListening(locale: String) async throws -> AsyncStream<AssistantSpeechEvent> {
+    private static func inputDevice(_ node: AVAudioInputNode, select id: AudioDeviceID? = nil) throws -> AudioDeviceID {
+        func configure(_ unit: AUAudioUnit) throws -> AudioDeviceID {
+            if let id, unit.deviceID != id { try unit.setDeviceID(id) }
+            return unit.deviceID
+        }
+        if #available(macOS 27, *) { return try node.withAUAudioUnit { try configure($0) } }
+        return try configure(node.auAudioUnit)
+    }
+
+    func startListening(locale: String, microphoneUID: String) async throws -> AsyncStream<AssistantSpeechEvent> {
         let ready = await availability(locale: locale)
         guard case .available(let identifier) = ready else { throw LumenError(ready.message) }
         try Task.checkCancellation()
@@ -90,9 +126,15 @@ enum AssistantSpeech {
             }
         }
         try Task.checkCancellation()
+        let selected = try AssistantMicrophone.preferred(microphoneUID, in: AssistantMicrophone.inputs())
         let transcriber = Self.transcriber(Locale(identifier: identifier))
         let audio = AVAudioEngine()
         let node = audio.inputNode
+        let deviceID = try Self.inputDevice(node, select: selected?.deviceID)
+        let unavailable = LumenError("麦克风连接已变化，请确认输入设备后重试。")
+        guard deviceID != kAudioObjectUnknown, selected == nil || selected?.deviceID == deviceID else { throw unavailable }
+        let device = AudioHardwareDevice(id: deviceID)
+        let activeUID = try device.uid
         let format = node.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0,
               let target = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber], considering: format),
@@ -126,15 +168,19 @@ enum AssistantSpeech {
             try await analyzer.start(inputSequence: input.stream)
             try Task.checkCancellation()
             try AssistantSafety.checkContextAllowed(targetBundleID: nil, launcher: nil)
+            guard try Self.inputDevice(node) == deviceID, try device.isAlive,
+                  node.outputFormat(forBus: 0) == format else { throw unavailable }
             let bridge = AssistantAudioBridge(converter: converter, input: input.continuation, events: output)
             try bridge.attach(to: node, format: format)
             self.audio = audio
             try audio.start()
+            guard try Self.inputDevice(node) == deviceID, try device.isAlive else { throw unavailable }
             let center = NotificationCenter.default
             for name in [Notification.Name.AVAudioEngineConfigurationChange, AVCaptureDevice.wasDisconnectedNotification] {
                 observers.append(center.addObserver(forName: name, object: name == .AVAudioEngineConfigurationChange ? audio : nil,
                                                     queue: .main) { note in
-                    if let device = note.object as? AVCaptureDevice, !device.hasMediaType(.audio) { return }
+                    if let disconnected = note.object as? AVCaptureDevice,
+                       disconnected.uniqueID != activeUID, (try? device.isAlive) == true { return }
                     output.yield(.failed("麦克风连接已中断。"))
                 })
             }

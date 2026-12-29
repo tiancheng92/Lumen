@@ -36,7 +36,7 @@ struct AssistantOutcome: Equatable, Sendable {
 enum RecoveryAction: Equatable, Sendable {
     case openAssistantSettings
     case openPrivacyPane(String)
-    case switchToTextInput
+    case switchToTextInput(String)
 }
 
 @MainActor @Observable final class AssistantEngine {
@@ -171,7 +171,7 @@ enum RecoveryAction: Equatable, Sendable {
                                     recovery: availability == .microphoneDenied ? .openPrivacyPane("Privacy_Microphone") : .openAssistantSettings)
                     return
                 }
-                let stream = try await service.startListening(locale: config.speechLocale)
+                let stream = try await service.startListening(locale: config.speechLocale, microphoneUID: config.microphoneUID)
                 try validate(epoch)
                 listeningStarted = true
                 var transcript = "", final = ""
@@ -196,7 +196,11 @@ enum RecoveryAction: Equatable, Sendable {
                         }
                         submit(final)
                         return
-                    case .failed(let message): throw LumenError(message)
+                    case .failed(let message):
+                        try validate(epoch)
+                        invalidate()
+                        state = .failed(message: message, recovery: .switchToTextInput(transcript))
+                        return
                     }
                     state = .listening(mode: mode, transcript: transcript, level: volume)
                 }
@@ -206,7 +210,7 @@ enum RecoveryAction: Equatable, Sendable {
                 invalidate()
                 let denied = AVCaptureDevice.authorizationStatus(for: .audio) == .denied
                 state = .failed(message: (error as? LumenError)?.message ?? "语音输入不可用，请使用文字输入。",
-                                recovery: denied ? .openPrivacyPane("Privacy_Microphone") : .switchToTextInput)
+                                recovery: denied ? .openPrivacyPane("Privacy_Microphone") : .openAssistantSettings)
             }
         }
     }
