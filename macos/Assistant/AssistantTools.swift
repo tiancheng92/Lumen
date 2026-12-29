@@ -35,6 +35,12 @@ class AssistantTools {
     var ax = AssistantAX()
     var lastFrame: AssistantVision.Frame?
     var displayFingerprints = [CGDirectDisplayID: AssistantFrameDiff]()
+    enum Sample {
+        case guide(AssistantVision.Frame, Data)
+        case desktop(windows: String, snapshot: AssistantAX.Snapshot?)
+    }
+    private(set) var prefetched: (epoch: UInt64, focus: Focus, expires: ContinuousClock.Instant, sample: Sample)?
+    private var prefetchTask: Task<Void, Never>?
     let overlay = AssistantOverlay()
     init(sink: any AssistantEventSink = LiveAssistantEventSink()) { self.sink = sink }
 
@@ -70,6 +76,12 @@ class AssistantTools {
     }
 
     func previewVision(_ point: CGPoint) async throws { try await overlay.preview(point) }
+
+    func annotate(_ mark: AssistantOverlay.Mark, frame: AssistantVision.Frame) throws {
+        try frame.checkWindow()
+        overlay.annotate(mark)
+    }
+
     static let positions: [String: WindowCommand] = ["left": .left, "right": .right, "top": .top, "bottom": .bottom,
         "top_left": .topLeft, "top_right": .topRight, "bottom_left": .bottomLeft, "bottom_right": .bottomRight, "maximize": .maximize]
     private static let commands: [String: Hit] = ["screenshot": .screenshot, "image_translation": .imageTranslation,
@@ -116,7 +128,8 @@ class AssistantTools {
         if mode == .guide {
             let region: [String: Any] = ["type": "object", "properties": ["x": number, "y": number, "width": number, "height": number],
                                           "required": ["x", "y"]]
-            tools.append(.tool("guide_annotate", "在最新截图目标中心标注，不点击", ["target": region, "label": string,
+            tools.append(.tool("guide_annotate", "在最新截图目标中心标注，不点击。完成时传 done=true 和简短指引 summary。",
+                ["target": region, "label": string, "done": ["type": "boolean"], "summary": string,
                 "style": ["type": "string", "enum": ["ring", "box", "arrow"]] as [String: Any]],
                 required: ["target", "style", "label"]))
         }
@@ -175,14 +188,18 @@ class AssistantTools {
         try AssistantSafety.checkContextAllowed(targetBundleID: target ?? front?.bundleIdentifier, launcher: launcher)
     }
 
-    func context() throws -> String {
+    func catalog() throws -> String {
         try check()
         guard let launcher else { throw Self.invalid }
-        let catalog = AssistantPromptBuilder.catalog(launcher.apps, options: launcher.appSearchOptions,
-                                                     running: launcher.runningPaths, usage: launcher.appUsage)
-        let current = front
-        let title = windows(pid: current?.processIdentifier).first ?? ""
-        return "前台：\(current?.localizedName ?? "") \(title.prefix(96))\n应用及别名：\(catalog)"
+        return AssistantPromptBuilder.catalog(launcher.apps, options: launcher.appSearchOptions,
+                                              running: launcher.runningPaths, usage: launcher.appUsage)
+    }
+
+    func context() throws -> String {
+        try check()
+        guard let current = front else { return "" }
+        let title = windows(pid: current.processIdentifier).first ?? ""
+        return "\(current.localizedName ?? "") \(title.prefix(96))"
     }
 
     private func windows(pid: pid_t? = nil) -> [String] {
@@ -234,7 +251,8 @@ class AssistantTools {
         case "list_windows" where mode != .guide:
             return AssistantAction(title: "查看窗口") { [self] in
                 try check()
-                return .observation(windows().prefix(40).joined(separator: "\n"))
+                if case .desktop(let rows, _) = takePrefetch() { return .observation(rows) }
+                return .observation(windowList())
             }
         case "run_lumen_command" where mode != .guide:
             let query = args.query ?? ""
@@ -366,21 +384,101 @@ class AssistantTools {
         return Focus(pid: app.processIdentifier, window: first?[kCGWindowNumber as String] as? CGWindowID)
     }
 
-    func fallback() async throws -> Data? {
-        guard let target = ax.latest?.target, CGPreflightScreenCaptureAccess() else { return nil }
+    private func windowList() -> String { windows().prefix(40).joined(separator: "\n") }
+
+    func canSample(_ mode: AssistantMode) -> Bool {
+        switch mode {
+        case .guide: CGPreflightScreenCaptureAccess()
+        case .act: AXIsProcessTrusted() || CGPreflightScreenCaptureAccess()
+        case .ask: false
+        }
+    }
+
+    private func focusedImage(_ target: AssistantAX.Target) async throws -> (AssistantVision.Frame, Data) {
         let epoch = engine?.sessionEpoch
         try checkFront(target)
         let frame = try await AssistantVision.capture(target, scope: .focused_window, launcher: launcher)
         try checkSession(epoch)
+        try checkFront(target)
         let data = try await frame.encode()
         try checkSession(epoch)
         try checkFront(target)
+        return (frame, data)
+    }
+
+    func sample(_ mode: AssistantMode) async throws -> Sample? {
+        let epoch = engine?.sessionEpoch
+        let target = try target(named: nil)
+        if mode == .guide {
+            let (frame, data) = try await focusedImage(target)
+            return .guide(frame, data)
+        }
+        guard mode == .act else { return nil }
+        try checkFront(target)
+        let rows = windowList()
+        let snapshot = AXIsProcessTrusted() ? try? await readAX(target) : nil
+        try checkSession(epoch)
+        try checkFront(target)
+        return .desktop(windows: rows, snapshot: snapshot)
+    }
+
+    func prefetch(mode: AssistantMode, epoch: UInt64) {
+        guard canSample(mode), let current = focus(), current.window != nil else { return }
+        let expires = ContinuousClock.now + .seconds(3)
+        prefetchTask = Task {
+            do {
+                try checkSession(epoch)
+                guard let sample = try await sample(mode) else { return }
+                try checkSession(epoch)
+                guard .now < expires, current == focus() else { return }
+                prefetched = (epoch, current, expires, sample)
+                while .now < expires, current == focus(), canSample(mode) {
+                    try await Task.sleep(until: min(expires, .now + .milliseconds(200)))
+                    try checkSession(epoch)
+                }
+            } catch {}
+            if !Task.isCancelled { prefetched = nil }
+        }
+    }
+
+    func clearPrefetch() {
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        prefetched = nil
+    }
+
+    func takePrefetch(now: ContinuousClock.Instant = .now) -> Sample? {
+        defer { clearPrefetch() }
+        guard let prefetched, let engine, prefetched.epoch == engine.sessionEpoch, canSample(engine.mode),
+              now < prefetched.expires, prefetched.focus == focus() else { return nil }
+        return prefetched.sample
+    }
+
+    func initialGuideFrame() async throws -> Data? {
+        let epoch = engine?.sessionEpoch
+        try checkSession(epoch)
+        guard canSample(.guide), let current = focus(), current.window != nil else { clearPrefetch(); return nil }
+        let observation: Sample?
+        if let cached = takePrefetch() { observation = cached }
+        else { observation = try? await sample(.guide) }
+        try checkSession(epoch)
+        guard case .guide(let frame, let data) = observation, canSample(.guide), current == focus(),
+              frame.target.pid == current.pid, frame.windowID == current.window else { return nil }
+        try checkFront(frame.target)
+        lastFrame = frame
+        return data
+    }
+
+    func fallback() async throws -> Data? {
+        guard let target = ax.latest?.target, CGPreflightScreenCaptureAccess() else { return nil }
+        let (frame, data) = try await focusedImage(target)
         ax.reset()
         lastFrame = frame
         return data
     }
 
     func releaseObservation() {
+        clearPrefetch()
         ax.reset()
         lastFrame = nil
         displayFingerprints.removeAll()

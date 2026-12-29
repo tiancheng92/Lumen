@@ -214,7 +214,7 @@ final class Store {
             "assistant_model_url": AssistantConfig().modelURL,
             "assistant_model_name": "",
             "assistant_model_key": "",
-            "assistant_reasoning_effort": "none",
+            "assistant_reasoning_effort": AssistantConfig().reasoningEffort.rawValue,
             "assistant_voice_enabled": "1",
             "assistant_speech_locale": "zh_CN",
             "assistant_microphone_uid": "",

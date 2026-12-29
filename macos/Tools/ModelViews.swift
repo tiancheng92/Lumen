@@ -293,10 +293,12 @@ struct ModelSelectionView: View {
                 guard try store.selectedModel(usage) == choice else { throw LumenError("模型配置已更改，请重新选择。") }
                 switch usage {
                 case .assistant:
-                    let client = try AssistantModelClient(config: store.assistantConfig(), key: store.assistantModelKey())
+                    let config = try store.assistantConfig()
+                    let client = try AssistantModelClient(config: config, key: store.assistantModelKey())
                     let tools = AssistantTools.schemas(for: .act).filter { $0.name == "finish_task" }
                     let reply = try await client.complete([AssistantMessage(.user, "Call finish_task with summary OK.")],
-                        mode: .act, tools: tools, choice: .required, test: true)
+                        mode: .act, tools: tools, choice: .required,
+                        effort: config.reasoningEffort.resolvedEffort(mode: .act, recovering: false), test: true)
                     guard reply.toolCalls.first?.name == "finish_task" else {
                         throw LumenError("模型已响应，但没有按要求调用工具。")
                     }

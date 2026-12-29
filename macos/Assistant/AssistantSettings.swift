@@ -117,7 +117,8 @@ struct AssistantSettings<ShortcutRow: View>: View {
                                changed: engine.reloadSettings)
             Divider()
             Picker("推理强度", selection: setting(\.reasoningEffort)) {
-                Text("关闭思考 · 推荐").tag(AssistantReasoningEffort.none)
+                Text("智能 · 推荐").tag(AssistantReasoningEffort.auto)
+                Text("极速").tag(AssistantReasoningEffort.none)
                 Text("轻度思考").tag(AssistantReasoningEffort.low)
             }.pickerStyle(.segmented).padding(.vertical, 14)
         }

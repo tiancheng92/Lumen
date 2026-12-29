@@ -16,7 +16,8 @@ enum AssistantVision {
         let x, y, from_x, from_y, to_x, to_y: CGFloat?
         let display_index: Int?
         let clicks, delta_x, delta_y: Int?
-        let submit: Bool?
+        let submit, done: Bool?
+        let summary: String?
         let modifiers: [String]?
     }
 
@@ -29,6 +30,7 @@ enum AssistantVision {
         let image: CGImage
         let diff: AssistantFrameDiff
         var displayID: CGDirectDisplayID?
+        var capturedAt = ContinuousClock.now
 
         func encode() async throws -> Data {
             try await AssistantAX.background {
@@ -236,7 +238,6 @@ extension AssistantTools {
         let transform = frame.transform
         if call.name == "guide_annotate" {
             try checkFront(target)
-            try frame.checkWindow()
             guard mode == .guide, let region = args.target, let style = args.style,
                   let label = args.label, !label.isEmpty, label.count <= 80,
                   (0...1000).contains(region.width ?? 0), (0...1000).contains(region.height ?? 0) else { throw Self.invalid }
@@ -245,9 +246,12 @@ extension AssistantTools {
                               height: max(26, (region.height ?? 0) * transform.quartzRect.height / 1000))
             return AssistantAction(title: "标注位置") { [self] in
                 try checkFront(target)
-                try frame.checkWindow()
                 try checkSession(epoch)
-                overlay.annotate(.init(point: transform.appKit(point), size: size, style: style, label: label))
+                try annotate(.init(point: transform.appKit(point), size: size, style: style, label: label), frame: frame)
+                if args.done == true {
+                    let summary = args.summary?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    return .answer(summary.isEmpty ? label : summary, nil)
+                }
                 return .observation("已标注目标位置。")
             }
         }
@@ -347,10 +351,12 @@ extension AssistantTools {
     func validateFrame(_ frame: AssistantVision.Frame, points: [CGPoint], epoch: UInt64?, canObserve: Bool) async throws {
         try checkSession(epoch)
         _ = try inspect(frame, at: nil)
-        guard canObserve else { return }
+        for point in points { _ = try inspect(frame, at: point) }
+        guard canObserve, !points.isEmpty, frame.capturedAt.duration(to: .now) > .milliseconds(1500) else { return }
         let fresh = try await recapture(frame)
         try checkSession(epoch)
-        guard fresh.windowID == frame.windowID, fresh.transform.quartzRect == frame.transform.quartzRect else {
+        guard fresh.windowID == frame.windowID, fresh.displayID == frame.displayID,
+              AssistantCoordinateTransform.unchanged(frame.transform.quartzRect, fresh.transform.quartzRect) else {
             throw AssistantAX.stale
         }
         for point in points {
@@ -380,10 +386,11 @@ extension AssistantTools {
     }
 
     private func verifyVision(_ previous: AssistantVision.Frame, hit: AssistantVision.Hit?, epoch: UInt64?) async throws -> AssistantVerification {
-        let deadline = ContinuousClock.now + .milliseconds(1500)
-        try await Task.sleep(for: .milliseconds(150))
-        var last: AssistantVision.Frame?
+        let deadline = ContinuousClock.now + .milliseconds(1200)
+        var delay = Duration.milliseconds(140)
+        var changed: AssistantFrameDiff?
         while true {
+            try await Task.sleep(until: min(deadline, .now + delay))
             try checkSession(epoch)
             var source = previous
             if previous.scope == .active_display, let hit, hit.pid != previous.target.pid,
@@ -394,17 +401,17 @@ extension AssistantTools {
             let frame = try await recapture(source)
             try checkSession(epoch)
             try checkFront(source.target)
-            if .now >= deadline || last.map({ $0.diff.mad(frame.diff) < 1.5 }) == true {
+            let mad = previous.diff.mad(frame.diff)
+            if .now >= deadline || changed.map({ $0.mad(frame.diff) < 1.5 }) == true {
                 let data = try await frame.encode()
                 try checkSession(epoch)
                 try checkFront(source.target)
                 lastFrame = frame
-                let mad = previous.diff.mad(frame.diff)
                 return AssistantVerification(text: "操作后的画面。" + displayNote(frame), before: previous.diff.fingerprint,
                     after: mad < 1 ? previous.diff.fingerprint : frame.diff.fingerprint, image: data)
             }
-            last = frame
-            try await Task.sleep(for: .milliseconds(200))
+            changed = mad >= 2 ? frame.diff : nil
+            delay = .milliseconds(changed == nil ? 180 : 140)
         }
     }
 }

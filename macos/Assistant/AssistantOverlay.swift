@@ -50,8 +50,9 @@ import SwiftUI
         if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion { cursor = point; return }
         await Task.yield()
         try Task.checkCancellation()
-        withAnimation(.easeInOut(duration: 0.15)) { cursor = point }
-        try await Task.sleep(for: .milliseconds(150))
+        guard SessionActivity.current.active else { throw CancellationError() }
+        withAnimation(.easeInOut(duration: 0.09)) { cursor = point }
+        try await Task.sleep(for: .milliseconds(90))
     }
 
     func clicked() {

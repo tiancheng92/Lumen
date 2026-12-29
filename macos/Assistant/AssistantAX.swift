@@ -357,6 +357,10 @@ extension AssistantTools {
             let target = try target(named: args.app_name)
             return AssistantAction(title: "读取窗口控件", target: target.name) { [self] in
                 ax.reset()
+                try check(target.bundle)
+                if case .desktop(_, let snapshot?) = takePrefetch(), snapshot.target == target, AXIsProcessTrusted() {
+                    return .observation(ax.replace(with: snapshot))
+                }
                 let snapshot = try await readAX(target)
                 return .observation(ax.replace(with: snapshot))
             }

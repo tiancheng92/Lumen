@@ -32,7 +32,7 @@ struct AssistantMessage: Equatable, Sendable {
     var hasImage: Bool { parts.contains { if case .image = $0 { return true }; return false } }
 
     mutating func releaseImage() {
-        parts = [.text("[上一轮窗口截图已释放]")]
+        parts.removeAll { if case .image = $0 { return true }; return false }
     }
 
     func json() throws -> [String: Any] {
@@ -191,19 +191,18 @@ struct AssistantModelClient: Sendable {
     private let url: URL
     private let name: String
     private let key: String
-    private let effort: AssistantReasoningEffort
 
     init(config: AssistantConfig, key: String, session: URLSession = network) throws {
         url = try ModelClient.baseURL(config.modelURL)
         name = config.modelName.trimmingCharacters(in: .whitespaces)
         guard name.rangeOfCharacter(from: .controlCharacters) == nil else { throw LumenError("模型名称含有无效字符。") }
         self.key = try ModelClient.validatedKey(key)
-        effort = config.reasoningEffort
         self.session = session
     }
 
     func request(_ messages: [AssistantMessage], mode: AssistantMode, tools: [AssistantToolSchema],
-                 choice: AssistantToolChoice, extensions: Bool = true) throws -> URLRequest {
+                 choice: AssistantToolChoice, effort: AssistantReasoningEffort, extensions: Bool = true) throws -> URLRequest {
+        guard effort != .auto else { throw LumenError("请先确定本轮推理强度。") }
         guard !name.isEmpty else { throw LumenError("请先选择桌面助手模型。") }
         var request = ModelClient.authorizedRequest(url.appending(path: "chat/completions"), key: key)
         request.httpMethod = "POST"
@@ -230,16 +229,16 @@ struct AssistantModelClient: Sendable {
             case .function(let name): body["tool_choice"] = ["type": "function", "function": ["name": name]] as [String: Any]
             }
         }
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        request.httpBody = try JSONSerialization.data(withJSONObject: body, options: .sortedKeys)
         return request
     }
 
     func complete(_ messages: [AssistantMessage], mode: AssistantMode, tools: [AssistantToolSchema],
-                  choice: AssistantToolChoice, test: Bool = false,
+                  choice: AssistantToolChoice, effort: AssistantReasoningEffort, test: Bool = false,
                   emit: @escaping @Sendable (AssistantStreamEvent) -> Void = { _ in }) async throws -> AssistantCompletion {
         for extensions in [true, false] {
             try Task.checkCancellation()
-            let request = try request(messages, mode: mode, tools: tools, choice: choice, extensions: extensions)
+            let request = try request(messages, mode: mode, tools: tools, choice: choice, effort: effort, extensions: extensions)
             var parser = AssistantSSEParser()
             let limit = test ? 64 * 1024 : 2 * 1024 * 1024
             let (body, http) = try await ModelClient.sendResponse(request, session: session, limit: limit) { chunk, response in

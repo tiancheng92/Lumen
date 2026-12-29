@@ -84,6 +84,13 @@ enum RecoveryAction: Equatable, Sendable {
     private func invalidate() {
         sessionEpoch &+= 1
         speechTest.reset()
+        stopTasks()
+        confirmation?.resume(returning: false)
+        confirmation = nil
+        tools.reset()
+    }
+
+    private func stopTasks() {
         runTask?.cancel()
         runTask = nil
         finishTask?.cancel()
@@ -93,9 +100,6 @@ enum RecoveryAction: Equatable, Sendable {
             self.speech = nil
             Task { await speech.cancelListening() }
         }
-        confirmation?.resume(returning: false)
-        confirmation = nil
-        tools.reset()
     }
 
     func abort(reason: StopReason) {
@@ -152,6 +156,7 @@ enum RecoveryAction: Equatable, Sendable {
     func select(_ next: AssistantMode) {
         guard next != mode else { return }
         if case .listening(_, let text, let level) = state {
+            tools.clearPrefetch()
             mode = next
             state = .listening(mode: next, transcript: text, level: level)
         } else {
@@ -181,6 +186,7 @@ enum RecoveryAction: Equatable, Sendable {
                 try validate(epoch)
                 listeningStarted = true
                 var transcript = "", final = ""
+                var warmed = false
                 var lastSound = ContinuousClock.now
                 let start = lastSound
                 var volume: Float = 0
@@ -192,7 +198,13 @@ enum RecoveryAction: Equatable, Sendable {
                         if level > 0.22 { lastSound = .now }
                         if !transcript.isEmpty && lastSound.duration(to: .now) >= .milliseconds(1200)
                             || start.duration(to: .now) > .seconds(60) { finishSpeech() }
-                    case .volatile(let text): transcript = text
+                    case .volatile(let text):
+                        transcript = text
+                        if !warmed, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            warmed = true
+                            try validate(epoch)
+                            tools.prefetch(mode: mode, epoch: epoch)
+                        }
                     case .final(let text): final = text; transcript = text
                     case .endOfSpeech:
                         try validate(epoch)
@@ -210,9 +222,9 @@ enum RecoveryAction: Equatable, Sendable {
                     }
                     state = .listening(mode: mode, transcript: transcript, level: volume)
                 }
-                if epoch == sessionEpoch { input(transcript) }
+                if epoch == sessionEpoch, !Task.isCancelled { input(transcript) }
             } catch {
-                guard epoch == sessionEpoch else { return }
+                guard epoch == sessionEpoch, !Task.isCancelled else { return }
                 invalidate()
                 let denied = AVCaptureDevice.authorizationStatus(for: .audio) == .denied
                 state = .failed(message: (error as? LumenError)?.message ?? "语音输入不可用，请使用文字输入。",
@@ -251,7 +263,8 @@ enum RecoveryAction: Equatable, Sendable {
     }
 
     private func begin(_ instruction: String) {
-        invalidate()
+        // The final transcript continues the listening session and may reuse its read-only sample.
+        if case .listening = state, listeningStarted { stopTasks() } else { invalidate() }
         let epoch = sessionEpoch
         currentAction = nil
         state = .thinking(mode: mode, step: min(steps + 1, config.maxSteps), maxSteps: config.maxSteps, summary: "理解指令")
@@ -283,38 +296,52 @@ enum RecoveryAction: Equatable, Sendable {
 
     private func run(_ instruction: String, client: AssistantModelClient, epoch: UInt64) async throws {
         let schemas = AssistantTools.schemas(for: mode)
-        var history = conversation + [AssistantMessage(.user, instruction)]
+        let system = AssistantPromptBuilder.systemPrompt(mode: mode, catalog: try tools.catalog(), vocab: config.customVocab)
+        var history = [AssistantMessage(.system, system)] + conversation + [AssistantMessage(.user, instruction)]
+        if mode == .guide, let data = try await tools.initialGuideFrame() {
+            try validate(epoch)
+            history[history.count - 1].parts.append(.image(data: data, mimeType: "image/jpeg"))
+        }
         var verifier = AssistantVerifier()
         var retried = false
+        var recovering = false
         let limit = config.maxSteps
         while true {
             try validate(epoch)
             let reporting = steps == limit
-            let available = reporting ? schemas.filter { $0.name == "finish_task" } : schemas
-            let prompt = AssistantPromptBuilder.prompt(mode: mode, context: try tools.context(), vocab: config.customVocab)
+            let context = AssistantPromptBuilder.turnContext(front: try tools.context(), step: steps, maxSteps: limit)
+            let last = history.count - 1
+            // Only the newly appended user message or tool reply gets this turn's metadata.
+            if case .text(let text) = history[last].parts.first {
+                history[last].parts[0] = .text(history[last].role == .tool ? text + "\n" + context : context + "\n" + text)
+            }
             state = .thinking(mode: mode, step: min(steps + 1, limit), maxSteps: limit,
                               summary: reporting ? "汇总结果" : steps == 0 ? "理解指令" : "核对下一步")
-            if history.contains(where: \.hasImage) {
+            try validate(epoch)
+            if history[last].hasImage {
                 guard visionCalls < Self.maxVisionInferences else { throw LumenError("已达看屏推理上限。") }
                 visionCalls += 1
             }
             let trackFocus = mode == .act && steps > 0
             let focus = trackFocus ? tools.focus() : nil
+            let effort = config.reasoningEffort.resolvedEffort(mode: mode, recovering: recovering)
+            let choice: AssistantToolChoice = mode != .act ? .auto : (reporting ? .function("finish_task") : .required)
             let start = ContinuousClock.now
-            let response = try await client.complete([AssistantMessage(.system, prompt)] + history,
-                mode: mode, tools: available, choice: mode == .act ? .required : .auto)
+            let response = try await client.complete(history, mode: mode, tools: schemas, choice: choice, effort: effort)
             try validate(epoch)
+            recovering = false
             if trackFocus && focus != tools.focus() {
                 pauseByUser("前台窗口发生变化，已暂停。请检查弹窗或切回目标后继续。")
                 return
             }
-            for i in history.indices where history[i].hasImage { history[i].releaseImage() }
+            if history[last].hasImage { history[last].releaseImage() }
             let elapsed = start.duration(to: .now).components
             let ms = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
             LumenLog.assistant.info("model_response ms=\(ms) steps=\(self.steps)")
             if response.toolCalls.isEmpty {
                 if mode == .act && !reporting && !retried {
                     retried = true
+                    recovering = true
                     history.append(AssistantMessage(.user, "请直接调用工具，不要口头声称已执行。"))
                     continue
                 }
@@ -326,12 +353,16 @@ enum RecoveryAction: Equatable, Sendable {
                 throw LumenError("已达到任务步数上限，请核对当前进度。")
             }
             guard response.toolCalls.filter({ $0.name.hasPrefix("vision_") }).count <= 1,
-                  response.toolCalls.allSatisfy({ call in available.contains { $0.name == call.name } }) else {
+                  response.toolCalls.allSatisfy({ call in
+                      (!reporting || call.name == "finish_task") && schemas.contains { $0.name == call.name }
+                  }) else {
                 throw AssistantTools.invalid
             }
-            history.append(AssistantMessage(.assistant, response.text, calls: response.toolCalls))
+            var calls = response.toolCalls
+            if mode == .guide, calls.map(\.name) == ["finish_task", "guide_annotate"] { calls.reverse() }
+            history.append(AssistantMessage(.assistant, response.text, calls: calls))
             var latestImage: Data?
-            for call in response.toolCalls {
+            for call in calls {
                 try validate(epoch)
                 let canObserve = visionCalls < Self.maxVisionInferences
                 if call.name == "vision_capture" && !canObserve {
@@ -362,6 +393,7 @@ enum RecoveryAction: Equatable, Sendable {
                     return
                 }
                 currentAction = action.title
+                if action.risk != .readOnly { tools.clearPrefetch() }
                 var result = try await action.perform()
                 try validate(epoch)
                 if case .verify(let verify) = result {
@@ -369,6 +401,7 @@ enum RecoveryAction: Equatable, Sendable {
                     try validate(epoch)
                     let check = try await verify()
                     try validate(epoch)
+                    recovering = !check.changed
                     do {
                         try verifier.record(call, result: check)
                         let text = (check.changed ? "已观察到变化。\n" : "未观察到变化，请核实目标或更换方式。\n") + check.text
@@ -378,6 +411,7 @@ enum RecoveryAction: Equatable, Sendable {
                               let data = try await tools.fallback() else { throw error }
                         try validate(epoch)
                         fallbackUsed = true
+                        recovering = true
                         result = .image("辅助功能操作后无变化。请根据截图尝试一次视觉定位，不要重复控件操作。", data)
                     }
                 }

@@ -12,7 +12,14 @@ enum AssistantMode: String, CaseIterable, Sendable {
     }
 }
 
-enum AssistantReasoningEffort: String, Sendable { case none, low }
+enum AssistantReasoningEffort: String, CaseIterable, Sendable {
+    case auto, none, low
+
+    func resolvedEffort(mode: AssistantMode, recovering: Bool) -> Self {
+        guard self == .auto else { return self }
+        return mode == .ask || (mode == .act && recovering) ? .low : .none
+    }
+}
 enum AssistantConfirmPolicy: String, Sendable { case balanced, strict }
 
 struct AssistantConfig: Equatable, Sendable {
@@ -23,7 +30,7 @@ struct AssistantConfig: Equatable, Sendable {
     var modelName = ""
     var sourceName = ""
     var displayName: String { sourceName.isEmpty ? modelName : sourceName + "/" + modelName }
-    var reasoningEffort = AssistantReasoningEffort.none
+    var reasoningEffort = AssistantReasoningEffort.auto
     var voiceEnabled = true
     var speechLocale = "zh_CN"
     var microphoneUID = ""

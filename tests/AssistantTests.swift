@@ -18,10 +18,20 @@ private final class AssistantStub: URLProtocol {
 
     static let replies = OSAllocatedUnfairLock(initialState: [Reply]())
     static let stopped = OSAllocatedUnfairLock(initialState: 0)
-    static let lastBody = OSAllocatedUnfairLock(initialState: Data())
+    static let bodies = OSAllocatedUnfairLock(initialState: [Data]())
+    static func requests() throws -> [[String: Any]] {
+        try bodies.withLock { $0 }.map { try JSONSerialization.jsonObject(with: $0) as! [String: Any] }
+    }
     static func messages() throws -> [[String: Any]] {
-        let body = try JSONSerialization.jsonObject(with: lastBody.withLock { $0 }) as! [String: Any]
+        let body = try JSONSerialization.jsonObject(with: bodies.withLock { $0.last! }) as! [String: Any]
         return body["messages"] as! [[String: Any]]
+    }
+    static func efforts() throws -> [String] {
+        try requests().map {
+            let effort = $0["reasoning_effort"] as! String
+            expectEqual($0["chat_template_kwargs"] as? [String: String], ["reasoning_effort": effort])
+            return effort
+        }
     }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -38,7 +48,7 @@ private final class AssistantStub: URLProtocol {
                 body.append(contentsOf: buffer.prefix(count))
             }
         }
-        Self.lastBody.withLock { [body] in $0 = body }
+        Self.bodies.withLock { [body] in $0.append(body) }
         let reply = Self.replies.withLock { $0.removeFirst() }
         let response = HTTPURLResponse(url: request.url!, statusCode: reply.status, httpVersion: "HTTP/1.1",
             headerFields: ["Content-Type": reply.mime, "Location": "https://blocked.invalid/"])!
@@ -112,7 +122,8 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     let secret = UUID().uuidString
     let client = try AssistantModelClient(config: config, key: secret, session: session)
     let messages = [AssistantMessage(.user, "测试")]
-    let request = try client.request(messages, mode: .act, tools: [], choice: .required)
+    assistantRejects { _ = try client.request(messages, mode: .act, tools: [], choice: .required, effort: .auto) }
+    let request = try client.request(messages, mode: .act, tools: [], choice: .required, effort: .none)
     let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
     expectEqual(body["reasoning_effort"] as? String, "none")
     expectEqual(body["chat_template_kwargs"] as? [String: String], ["reasoning_effort": "none"])
@@ -120,7 +131,7 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     precondition(request.value(forHTTPHeaderField: "Authorization") == "Bearer " + secret)
     precondition(request.url?.path == "/v1/chat/completions")
     @Sendable func fetch(test: Bool = false) async throws -> AssistantCompletion {
-        try await client.complete(messages, mode: .act, tools: [], choice: .none, test: test)
+        try await client.complete(messages, mode: .act, tools: [], choice: .none, effort: .none, test: test)
     }
     for code in [301, 307, 401, 500] {
         AssistantStub.replies.withLock { $0 = [.init(secret, code: code)] }
@@ -135,7 +146,7 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     for message in ["unsupported stream_options", "unknown chat_template_kwargs", "model does not support reasoning_effort"] {
         AssistantStub.replies.withLock { $0 = [.init(message, code: 400), assistantReply(text: "ok")] }
         expectEqual(try await fetch().text, "ok")
-        let retry = try JSONSerialization.jsonObject(with: AssistantStub.lastBody.withLock { $0 }) as! [String: Any]
+        let retry = try AssistantStub.requests().last!
         precondition(retry["chat_template_kwargs"] == nil && retry["stream_options"] == nil)
         precondition(retry["reasoning_effort"] == nil)
         expectEqual(retry["model"] as? String, config.modelName)
@@ -254,6 +265,7 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     var fixture: AssistantVision.Frame?
     var ocr = ""
     var recaptures = 0
+    var frames = [AssistantVision.Frame]()
     var blocked = false
     override func checkFront(_ target: AssistantAX.Target) throws {
         try check(target.bundle)
@@ -267,6 +279,7 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     override func localText(_ frame: AssistantVision.Frame, at point: CGPoint) async throws -> String { ocr }
     override func recapture(_ frame: AssistantVision.Frame) async throws -> AssistantVision.Frame {
         recaptures += 1
+        if !frames.isEmpty { return frames.removeFirst() }
         return fixture ?? frame
     }
     override func previewVision(_ point: CGPoint) async throws {}
@@ -288,24 +301,29 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     var hold = false
     var delayed: CheckedContinuation<Void, Never>?
     override func check(_ target: String? = nil) throws { try Task.checkCancellation() }
-    override func context() throws -> String { "测试" }
+    var sampleResult: Sample?
+    var samples = [AssistantMode]()
+    var fronts = [String]()
+    override func canSample(_ mode: AssistantMode) -> Bool { mode != .ask && sampleResult != nil }
+    override func sample(_ mode: AssistantMode) async throws -> Sample? {
+        samples.append(mode)
+        return sampleResult
+    }
+    override func annotate(_ mark: AssistantOverlay.Mark, frame: AssistantVision.Frame) throws {
+        performed.append("guide")
+    }
+    override func context() throws -> String { fronts.isEmpty ? "测试" : fronts.removeFirst() }
     override func prepare(_ call: AssistantToolCall, mode: AssistantMode, canObserve: Bool) async throws -> AssistantAction {
         if hold && call.name != "list_windows" { await withCheckedContinuation { delayed = $0 } }
         if call.name == "vision_capture" {
             return AssistantAction(title: "模拟看屏") {
-                self.lastFrame = self.fixture
+                self.lastFrame = try self.fixture ?? assistantFrame()
                 self.performed.append("capture")
                 return .image("截图", Data([1, 2, 3]))
             }
         }
         if call.name == "list_windows" {
             return AssistantAction(title: "模拟窗口") { .observation("窗口") }
-        }
-        if call.name == "guide_annotate" {
-            return AssistantAction(title: "模拟标注") {
-                self.performed.append("guide")
-                return .observation("已标注")
-            }
         }
         if call.name == "ax_press" {
             return AssistantAction(title: "控件", risk: .reversible) {
@@ -414,6 +432,7 @@ private extension AssistantGuard {
     }
     precondition(locked == 0 && tools.performed.isEmpty)
     func start(_ replies: [AssistantStub.Reply]) {
+        AssistantStub.bodies.withLock { $0.removeAll() }
         AssistantStub.replies.withLock { $0 = replies }
         engine.submit("本机测试")
     }
@@ -421,12 +440,24 @@ private extension AssistantGuard {
         try await assistantWait { if case .showingAnswer = engine.state { return true }; return false }
         precondition(AssistantStub.replies.withLock { $0.isEmpty })
     }
+    tools.fronts = ["第一窗口<甲>", "第二窗口<乙>"]
     start([assistantReply([right, left]), assistantReply([finish])])
     try await answer()
+    let turns = try AssistantStub.requests()
+    let messages = turns.map { $0["messages"] as! [[String: Any]] }
+    func bytes(_ value: Any) throws -> Data { try JSONSerialization.data(withJSONObject: value, options: .sortedKeys) }
+    expectEqual(try bytes(messages[0][0]), try bytes(messages[1][0]))
+    expectEqual(try bytes(turns[0]["tools"]!), try bytes(turns[1]["tools"]!))
+    expectEqual(try bytes(messages[0]), try bytes(Array(messages[1].prefix(messages[0].count))))
+    precondition(!(messages[0][0]["content"] as! String).contains("第一窗口"))
+    precondition((messages[0][1]["content"] as! String).contains("前台：第一窗口&lt;甲&gt;"))
+    precondition((messages[1].last!["content"] as! String).contains("前台：第二窗口&lt;乙&gt;"))
+    expectEqual(try AssistantStub.efforts(), ["none", "none"])
     expectEqual(tools.performed, ["Ghosttyright", "Chromeleft"])
     tools.performed.removeAll()
     start([assistantReply(text: "已执行"), assistantReply(text: "已执行")])
     try await answer()
+    expectEqual(try AssistantStub.efforts(), ["none", "low"])
     guard case .showingAnswer(let outcome) = engine.state else { preconditionFailure() }
     expectEqual(outcome.title, "未执行任何桌面操作")
     precondition(tools.performed.isEmpty)
@@ -530,6 +561,7 @@ private extension AssistantGuard {
     start([assistantReply([press]), assistantReply([press]), assistantReply([finish])])
     try await answer()
     expectEqual(tools.fallbackCount, 1)
+    expectEqual(try AssistantStub.efforts(), ["none", "low", "low"])
     start([assistantReply([lock])])
     try await assistantWait { if case .awaitingConfirmation = engine.state { return true }; return false }
     guard case .awaitingConfirmation(let pending) = engine.state else { preconditionFailure() }
@@ -553,11 +585,75 @@ private extension AssistantGuard {
     start([assistantReply([capture]), assistantReply([guide, finish])])
     try await answer()
     expectEqual(tools.performed, ["capture", "guide"])
+    engine.abort(reason: .closed)
+    let annotation = ("guide_annotate", #"{"target":{"x":120,"y":450},"style":"ring","label":"设置","done":true,"summary":"已圈出设置"}"#)
+    let sample = try assistantFrame()
+    tools.sampleResult = .guide(sample, Data([1, 2, 3]))
+    tools.simulatedFocus = .init(pid: sample.target.pid, window: sample.windowID)
+    tools.performed.removeAll()
+    start([assistantReply([annotation])])
+    try await answer()
+    expectEqual(try AssistantStub.efforts(), ["none"])
+    expectEqual(tools.performed, ["guide"])
+    guard case .showingAnswer(let marked) = engine.state else { preconditionFailure() }
+    expectEqual(marked.title, "已圈出设置")
+    expectEqual(marked.stepsExecuted, 1)
+    let parts = try AssistantStub.messages().last!["content"] as! [[String: Any]]
+    expectEqual(parts.compactMap { $0["type"] as? String }, ["text", "image_url"])
+    precondition((parts[0]["text"] as! String).contains("本机测试") && tools.lastFrame == nil)
+    engine.abort(reason: .closed)
+    start([assistantReply([guide]), assistantReply([finish])])
+    try await answer()
+    let firstUser = try AssistantStub.messages()[1]["content"] as! String
+    expectEqual(firstUser, parts[0]["text"] as! String)
+    tools.performed.removeAll()
+    start([assistantReply([finish, guide])])
+    try await answer()
+    expectEqual(tools.performed, ["guide"])
+    for changeFocus in [false, true] {
+        engine.abort(reason: .closed)
+        tools.samples.removeAll()
+        tools.simulatedFocus = .init(pid: 99, window: 7)
+        let mic = AssistantTestSpeech()
+        engine.listen(using: mic)
+        mic.events.continuation.yield(.volatile("找"))
+        mic.events.continuation.yield(.volatile("找设置"))
+        try await assistantWait { tools.prefetched != nil }
+        expectEqual(tools.samples, [.guide])
+        if changeFocus {
+            tools.simulatedFocus = .init(pid: 99, window: 8)
+            try await assistantWait { tools.prefetched == nil }
+        }
+        AssistantStub.replies.withLock { $0 = [assistantReply(changeFocus ? [finish] : [annotation])] }
+        mic.events.continuation.yield(.final("找设置"))
+        mic.events.continuation.yield(.endOfSpeech)
+        try await answer()
+        expectEqual(tools.samples.count, changeFocus ? 2 : 1)
+        let sent = try AssistantStub.messages().last!
+        precondition((sent["content"] is String) == changeFocus && tools.prefetched == nil)
+    }
+    engine.select(.act)
+    tools.sampleResult = .desktop(windows: "预热窗口", snapshot: nil)
+    let warming = AssistantTestSpeech()
+    engine.listen(using: warming)
+    warming.events.continuation.yield(.volatile("排列窗口"))
+    try await assistantWait { tools.prefetched != nil }
+    engine.abort(reason: .sessionInactive)
+    precondition(tools.prefetched == nil)
+    tools.prefetch(mode: .act, epoch: engine.sessionEpoch)
+    try await assistantWait { tools.prefetched != nil }
+    precondition(tools.takePrefetch(now: tools.prefetched!.expires) == nil)
+    tools.prefetch(mode: .act, epoch: engine.sessionEpoch)
+    try await assistantWait { tools.prefetched != nil }
+    guard case .desktop("预热窗口", nil) = tools.takePrefetch() else { preconditionFailure() }
+    precondition(tools.takePrefetch() == nil)
+    tools.sampleResult = nil
     engine.select(.ask)
     tools.performed.removeAll()
     engine.abort(reason: .closed)
     start([assistantReply([capture, ("list_windows", "{}")]), assistantReply(text: "看到了")])
     try await answer()
+    expectEqual(try AssistantStub.efforts(), ["low", "low"])
     expectEqual(try AssistantStub.messages().compactMap { $0["role"] as? String },
                 ["system", "user", "assistant", "tool", "tool", "user"])
     for turn in 1...4 {
@@ -588,6 +684,10 @@ private extension AssistantGuard {
         try await answer()
         expectEqual(tools.performed, Array(repeating: "capture", count: 6))
         precondition(!sink.events.isEmpty && tools.recaptures == 0)
+        let imageCounts = try AssistantStub.requests().map { request in
+            (request["messages"] as! [[String: Any]]).filter { $0["content"] is [[String: Any]] }.count
+        }
+        expectEqual(imageCounts, [0, 1, 1, 1, 1, 1, 1, 0])
         let messages = try AssistantStub.messages()
         precondition(messages.allSatisfy { $0["content"] is String })
     }
@@ -612,6 +712,18 @@ private extension AssistantGuard {
 @MainActor func testAssistant(directory: URL) async throws {
     let store = try Store(directory: directory)
     expectEqual(try store.assistantConfig(), AssistantConfig())
+    expectEqual(try store.get("assistant_reasoning_effort"), "auto")
+    for effort in AssistantReasoningEffort.allCases {
+        for mode in AssistantMode.allCases {
+            for recovering in [false, true] {
+                let auto: AssistantReasoningEffort = mode == .ask || (mode == .act && recovering) ? .low : .none
+                expectEqual(effort.resolvedEffort(mode: mode, recovering: recovering), effort == .auto ? auto : effort)
+            }
+        }
+        try store.set("assistant_reasoning_effort", effort.rawValue)
+        expectEqual(try Store(directory: directory).assistantConfig().reasoningEffort, effort)
+    }
+    try store.set("assistant_reasoning_effort", "auto")
     expectEqual(try store.get("assistant_hotkey"), "")
     expectEqual(try store.get("assistant_interrupt_hotkey"), "doubleEsc")
     try store.saveSource(id: nil, title: "translation", url: "https://translation.invalid", key: "translation-secret")
@@ -850,6 +962,28 @@ private func testAssistantTraversal() throws {
     expectEqual(tools.displayNote(try assistantFrame(display: 9, gray: 1)), "")
     tools.reset()
     precondition(tools.displayFingerprints.isEmpty)
+    var fresh = frame
+    fresh.capturedAt = .now
+    try await tools.validateFrame(fresh, points: [point], epoch: nil, canObserve: true)
+    expectEqual(tools.recaptures, 0)
+    fresh.capturedAt = .now - .seconds(2)
+    try await tools.validateFrame(fresh, points: [point], epoch: nil, canObserve: true)
+    expectEqual(tools.recaptures, 1)
+    let changed = try assistantFrame(display: 9, gray: 1)
+    tools.fixture = changed
+    do {
+        try await tools.validateFrame(fresh, points: [point], epoch: nil, canObserve: true)
+        preconditionFailure("Stale crop accepted")
+    } catch {}
+    for beforeChange in [0, 1] {
+        tools.recaptures = 0
+        tools.frames = Array(repeating: frame, count: beforeChange) + [changed, changed]
+        guard case .verify(let verify) = tools.finishVision(frame, canObserve: true, hit: nil) else { preconditionFailure() }
+        let result = try await verify()
+        precondition(result.changed && result.image != nil)
+        expectEqual(tools.recaptures, beforeChange + 2)
+    }
+    tools.fixture = nil
     func drag(_ x: Int, _ y: Int) async throws -> AssistantAction {
         tools.lastFrame = frame
         let call = AssistantToolCall(id: "d", name: "vision_drag",
@@ -1006,7 +1140,7 @@ private func testModelSources(_ directory: URL) throws {
     expectEqual(request.url?.absoluteString, localURL + "/chat/completions")
     expectEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer new")
     let assistant = try AssistantModelClient(config: reopened.assistantConfig(), key: reopened.assistantModelKey())
-    let route = try assistant.request([.init(.user, "test")], mode: .ask, tools: [], choice: .auto)
+    let route = try assistant.request([.init(.user, "test")], mode: .ask, tools: [], choice: .auto, effort: .low)
     expectEqual(route.url?.absoluteString, endpoint + "/chat/completions")
     expectEqual(route.value(forHTTPHeaderField: "Authorization"), "Bearer old")
     let json = try JSONSerialization.jsonObject(with: route.httpBody!) as! [String: Any]
