@@ -213,7 +213,7 @@ final class WindowManager {
     }
 
     func layout(_ command: WindowCommand, frame: CGRect, screens: [CGRect],
-                resizable: Bool = true) throws -> (target: CGRect, bounds: CGRect) {
+                resizable: Bool = true, cycleOnRepeat: Bool = true) throws -> (target: CGRect, bounds: CGRect) {
         func area(_ screen: CGRect) -> CGFloat {
             let rect = screen.intersection(frame)
             return rect.isNull ? 0 : rect.width * rect.height
@@ -230,7 +230,7 @@ final class WindowManager {
             return resizable ? tile : WindowAccess.aligned(tile, size: frame.size, in: bounds)
         }
         let half = place(command, in: bounds)
-        guard [.left, .right, .top, .bottom].contains(command) else { return (half, bounds) }
+        guard cycleOnRepeat, [.left, .right, .top, .bottom].contains(command) else { return (half, bounds) }
         func matches(_ rect: CGRect) -> Bool {
             abs(frame.minX - rect.minX) <= 1 && abs(frame.minY - rect.minY) <= 1 &&
             abs(frame.width - rect.width) <= 1 && abs(frame.height - rect.height) <= 1
@@ -278,7 +278,7 @@ final class WindowManager {
             (frame.minY == target.minY || (frame.maxY == target.maxY && target.maxY == display.height))
     }
 
-    func run(_ command: WindowCommand, pid: pid_t) throws {
+    func run(_ command: WindowCommand, pid: pid_t, cycleOnRepeat: Bool = true) throws {
         let previous = motion
         let window = try WindowAccess(pid: pid)
         let screens = NSScreen.screens
@@ -287,7 +287,8 @@ final class WindowManager {
         if let native, !CFEqual(native.window.element, window.element) { self.native = nil }
         let adjusted = lastTile.flatMap { $0.window.adjustedTarget($0.target, for: window) }
         let reference = native?.target ?? previous?.destination(for: window) ?? adjusted ?? window.frame
-        let (target, bounds) = try layout(command, frame: reference, screens: frames, resizable: window.resizable)
+        let (target, bounds) = try layout(command, frame: reference, screens: frames, resizable: window.resizable,
+                                          cycleOnRepeat: cycleOnRepeat)
         guard target != reference else { return }
         lastTile = nil
         if let previous {

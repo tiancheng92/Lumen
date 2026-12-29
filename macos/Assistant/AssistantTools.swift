@@ -245,7 +245,7 @@ class AssistantTools {
                 try check(app.bundleIdentifier)
                 guard let layout else { return .observation("已打开应用") }
                 let deadline = ContinuousClock.now + .milliseconds(2500)
-                while (try? WindowAccess(pid: app.processIdentifier)) == nil {
+                while app != front || (try? WindowAccess(pid: app.processIdentifier)) == nil {
                     guard !app.isTerminated, .now < deadline else { throw LumenError("目标应用没有可排列的窗口。") }
                     try await Task.sleep(for: .milliseconds(100))
                     try check(app.bundleIdentifier)
@@ -254,7 +254,8 @@ class AssistantTools {
                 let pid = app.processIdentifier
                 let before = try WindowAccess(pid: pid).frame
                 try check(app.bundleIdentifier)
-                try launcher.windows.run(layout, pid: pid)
+                guard app == front else { throw AssistantAX.stale }
+                try launcher.windows.run(layout, pid: pid, cycleOnRepeat: false)
                 return .verify {
                     try await Task.sleep(for: .milliseconds(220))
                     try self.check(app.bundleIdentifier)
@@ -280,7 +281,6 @@ class AssistantTools {
             "\($0.name) PID=\($0.pid) CPU=\($0.cpuUsage) 内存=\($0.memoryUsage)"
         }.joined(separator: "\n")
     }
-
 
     struct Focus: Equatable {
         let pid: pid_t

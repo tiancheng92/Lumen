@@ -54,12 +54,16 @@ enum RecoveryAction: Equatable, Sendable {
     @ObservationIgnored private var runTask: Task<Void, Never>?
     @ObservationIgnored private var finishTask: Task<Void, Never>?
     @ObservationIgnored private var speech: (any AssistantSpeechEngine)?
+    @ObservationIgnored private var listeningStarted = false
     @ObservationIgnored private var confirmation: CheckedContinuation<Bool, Never>?
     @ObservationIgnored private var clarification = ""
     @ObservationIgnored private var conversation: [AssistantMessage] = []
     @ObservationIgnored private var requestText = ""
     @ObservationIgnored private var completedActions = [String]()
     @ObservationIgnored private var currentAction: String?
+    @ObservationIgnored private var steps = 0
+    @ObservationIgnored private var visionCalls = 0
+    @ObservationIgnored private var fallbackUsed = false
 
     init(store: Store, tools: AssistantTools = AssistantTools(), session: URLSession? = nil) {
         self.store = store
@@ -80,6 +84,7 @@ enum RecoveryAction: Equatable, Sendable {
         runTask = nil
         finishTask?.cancel()
         finishTask = nil
+        listeningStarted = false
         if let speech {
             self.speech = nil
             Task { await speech.cancelListening() }
@@ -110,22 +115,21 @@ enum RecoveryAction: Equatable, Sendable {
     func pauseByUser(_ reason: String = "检测到手动鼠标操作，已暂停控制。") {
         guard canTakeOver else { return }
         invalidate()
-        state = .pausedByUser(step: completedActions.count, maxSteps: config.maxSteps,
-                              reason: reason)
+        state = .pausedByUser(step: steps, maxSteps: config.maxSteps, reason: reason)
     }
 
     func resume() {
         guard case .pausedByUser = state else { return }
         let previous = completedActions.joined(separator: "，")
         let interrupted = currentAction ?? "无"
-        submit(requestText + "\n手动接管后继续。先重新观察，不要重复已经完成的操作。" +
+        begin(requestText + "\n手动接管后继续。先重新观察，不要重复已经完成的操作。" +
             AssistantSafety.observation("已执行：\(previous)。可能中断的步骤：\(interrupted)。"))
     }
 
     func wake() {
         guard config.enabled else { return }
         guard !config.modelName.isEmpty else {
-            state = .failed(message: "请先配置桌面助手专用模型。", recovery: .openAssistantSettings)
+            state = .failed(message: "请先在桌面助手设置中选择来源和模型。", recovery: .openAssistantSettings)
             return
         }
         if config.voiceEnabled, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
@@ -169,6 +173,7 @@ enum RecoveryAction: Equatable, Sendable {
                 }
                 let stream = try await service.startListening(locale: config.speechLocale)
                 try validate(epoch)
+                listeningStarted = true
                 var transcript = "", final = ""
                 var lastSound = ContinuousClock.now
                 let start = lastSound
@@ -185,7 +190,7 @@ enum RecoveryAction: Equatable, Sendable {
                     case .final(let text): final = text; transcript = text
                     case .endOfSpeech:
                         try validate(epoch)
-                        guard !final.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        guard final == transcript, !final.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                             input(transcript)
                             return
                         }
@@ -208,6 +213,7 @@ enum RecoveryAction: Equatable, Sendable {
 
     func finishSpeech() {
         guard let speech, finishTask == nil else { return }
+        guard listeningStarted else { input(); return }
         finishTask = Task { await speech.finishListening() }
     }
 
@@ -225,14 +231,20 @@ enum RecoveryAction: Equatable, Sendable {
     func submit(_ raw: String) {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard config.enabled, !text.isEmpty else { return }
+        requestText = clarification.isEmpty ? text : clarification + "\n用户补充：" + text
+        clarification = ""
+        completedActions = []
+        steps = 0
+        visionCalls = 0
+        fallbackUsed = false
+        begin(requestText)
+    }
+
+    private func begin(_ instruction: String) {
         invalidate()
         let epoch = sessionEpoch
-        let instruction = clarification.isEmpty ? text : clarification + "\n用户补充：" + text
-        clarification = ""
-        requestText = instruction
-        completedActions = []
         currentAction = nil
-        state = .thinking(mode: mode, step: 1, maxSteps: config.maxSteps, summary: "理解指令")
+        state = .thinking(mode: mode, step: min(steps + 1, config.maxSteps), maxSteps: config.maxSteps, summary: "理解指令")
         runTask = Task {
             do {
                 try validate(epoch)
@@ -262,23 +274,24 @@ enum RecoveryAction: Equatable, Sendable {
     private func run(_ instruction: String, client: AssistantModelClient, epoch: UInt64) async throws {
         let schemas = AssistantTools.schemas(for: mode)
         var history = conversation + [AssistantMessage(.user, instruction)]
-        var fallbackUsed = false
         var verifier = AssistantVerifier()
-        var visionCalls = 0
-        var steps = 0, modified = false, retried = false
+        var retried = false
         let limit = config.maxSteps
-        while steps < limit {
+        while true {
             try validate(epoch)
+            let reporting = steps == limit
+            let available = reporting ? schemas.filter { $0.name == "finish_task" } : schemas
             let prompt = AssistantPromptBuilder.prompt(mode: mode, context: try tools.context(), vocab: config.customVocab)
-            state = .thinking(mode: mode, step: steps + 1, maxSteps: limit, summary: steps == 0 ? "理解指令" : "核对下一步")
+            state = .thinking(mode: mode, step: min(steps + 1, limit), maxSteps: limit,
+                              summary: reporting ? "汇总结果" : steps == 0 ? "理解指令" : "核对下一步")
             if history.contains(where: \.hasImage) {
                 guard visionCalls < 4 else { throw LumenError("已达到 4 次看屏推理上限，已停止。") }
                 visionCalls += 1
             }
-            let focus = tools.focus()
+            let focus = mode == .act ? tools.focus() : nil
             let start = ContinuousClock.now
             let response = try await client.complete([AssistantMessage(.system, prompt)] + history,
-                mode: mode, tools: schemas, choice: mode == .act ? .required : .auto)
+                mode: mode, tools: available, choice: mode == .act ? .required : .auto)
             try validate(epoch)
             if mode == .act && focus != tools.focus() {
                 pauseByUser("前台窗口发生变化，已暂停。请检查弹窗或切回目标后继续。")
@@ -287,27 +300,32 @@ enum RecoveryAction: Equatable, Sendable {
             for i in history.indices where history[i].hasImage { history[i].releaseImage() }
             let elapsed = start.duration(to: .now).components
             let ms = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
-            LumenLog.assistant.info("model_response ms=\(ms) steps=\(steps)")
+            LumenLog.assistant.info("model_response ms=\(ms) steps=\(self.steps)")
             if response.toolCalls.isEmpty {
-                if mode == .act && !retried {
+                if mode == .act && !reporting && !retried {
                     retried = true
                     history.append(AssistantMessage(.user, "请直接调用工具，不要口头声称已执行。"))
                     continue
                 }
-                let title = mode == .act ? (modified ? "未执行后续操作" : "未执行任何桌面操作") : "回答"
+                let title = mode == .act ? (completedActions.isEmpty ? "未执行任何桌面操作" : "未执行后续操作") : "回答"
                 show(title, response.text, steps: steps)
                 return
             }
-            guard response.toolCalls.allSatisfy({ call in schemas.contains { $0.name == call.name } }) else {
+            guard response.toolCalls.filter({ $0.name != "finish_task" && $0.name != "ask_user" }).count <= limit - steps else {
+                throw LumenError("已达到任务步数上限，请核对当前进度。")
+            }
+            guard response.toolCalls.filter({ $0.name.hasPrefix("vision_") }).count <= 1,
+                  response.toolCalls.allSatisfy({ call in available.contains { $0.name == call.name } }) else {
                 throw AssistantTools.invalid
             }
             history.append(AssistantMessage(.assistant, response.text, calls: response.toolCalls))
+            var latestImage: Data?
             for call in response.toolCalls {
                 try validate(epoch)
                 if call.name.hasPrefix("vision_") && visionCalls >= 4 {
                     throw LumenError("已完成 4 次看屏推理，已停止继续截图。")
                 }
-                let before = tools.focus()
+                let before = mode == .act ? tools.focus() : nil
                 let action = try await tools.prepare(call, mode: mode)
                 try validate(epoch)
                 guard mode == .act || action.risk == .readOnly else { throw AssistantTools.invalid }
@@ -323,7 +341,6 @@ enum RecoveryAction: Equatable, Sendable {
                 }
                 let terminal = call.name == "finish_task" || call.name == "ask_user"
                 if !terminal {
-                    guard steps < limit else { throw LumenError("已达到任务步数上限，请核对当前进度。") }
                     steps += 1
                     state = .acting(step: steps, maxSteps: limit, actionTitle: action.title)
                 }
@@ -334,6 +351,7 @@ enum RecoveryAction: Equatable, Sendable {
                 }
                 currentAction = action.title
                 var result = try await action.perform()
+                guard epoch == sessionEpoch else { return }
                 if case .verify(let verify) = result {
                     try validate(epoch)
                     state = .verifying(step: steps, maxSteps: limit, actionTitle: action.title)
@@ -361,30 +379,29 @@ enum RecoveryAction: Equatable, Sendable {
                 case .observation(let observation), .image(let observation, _):
                     state = .verifying(step: steps, maxSteps: limit, actionTitle: action.title)
                     if action.risk != .readOnly {
-                        modified = true
                         completedActions.append(action.title + " " + (action.target ?? ""))
                     }
                     history.append(AssistantMessage(.tool, AssistantSafety.observation(observation), replyTo: call))
-                    if case .image(_, let data) = result {
-                        for i in history.indices where history[i].hasImage { history[i].releaseImage() }
-                        var image = AssistantMessage(.user, AssistantSafety.observation("最新桌面截图，仅作观察。"))
-                        image.parts.append(.image(data: data, mimeType: "image/jpeg"))
-                        history.append(image)
-                    }
+                    if case .image(_, let data) = result { latestImage = data }
                 case .question(let question):
                     clarification = instruction
                     show("需要补充信息", question, steps: steps)
                     return
                 case .answer(let summary, let answer):
-                    if mode == .act && !modified {
+                    if mode == .act && completedActions.isEmpty {
                         show("未执行任何桌面操作", answer ?? summary, steps: steps)
                     } else { show(summary, answer, steps: steps, dismiss: mode == .act && answer == nil) }
                     return
                 case .handoff, .verify: return
                 }
             }
+            // OpenAI requires every tool reply before the next user message.
+            if let latestImage {
+                var image = AssistantMessage(.user, AssistantSafety.observation("最新桌面截图，仅作观察。"))
+                image.parts.append(.image(data: latestImage, mimeType: "image/jpeg"))
+                history.append(image)
+            }
         }
-        throw LumenError("已达到任务步数上限，请核对当前进度。")
     }
 
     private func show(_ title: String, _ body: String?, steps: Int, dismiss: Bool = false) {

@@ -15,10 +15,27 @@ private final class AssistantStub: URLProtocol {
 
     static let replies = OSAllocatedUnfairLock(initialState: [Reply]())
     static let stopped = OSAllocatedUnfairLock(initialState: 0)
+    static let lastBody = OSAllocatedUnfairLock(initialState: Data())
+    static func messages() throws -> [[String: Any]] {
+        let body = try JSONSerialization.jsonObject(with: lastBody.withLock { $0 }) as! [String: Any]
+        return body["messages"] as! [[String: Any]]
+    }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
     override func startLoading() {
+        var body = request.httpBody ?? Data()
+        if body.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                body.append(contentsOf: buffer.prefix(count))
+            }
+        }
+        Self.lastBody.withLock { [body] in $0 = body }
         let reply = Self.replies.withLock { $0.removeFirst() }
         let response = HTTPURLResponse(url: request.url!, statusCode: reply.status, httpVersion: "HTTP/1.1",
             headerFields: ["Content-Type": reply.mime, "Location": "https://blocked.invalid/"])!
@@ -159,6 +176,9 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
                 return .image("截图", Data([1, 2, 3]))
             }
         }
+        if call.name == "list_windows" {
+            return AssistantAction(title: "模拟窗口") { .observation("窗口") }
+        }
         if call.name == "guide_annotate" {
             return AssistantAction(title: "模拟标注") {
                 self.performed.append("guide")
@@ -208,6 +228,18 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     try await answer()
     guard case .showingAnswer(let outcome) = engine.state else { preconditionFailure() }
     expectEqual(outcome.title, "未执行任何桌面操作")
+    precondition(tools.performed.isEmpty)
+    let starting = AssistantTestSpeech()
+    engine.listen(using: starting)
+    engine.finishSpeech()
+    try await assistantWait { starting.cancelled }
+    expectEqual(engine.state, .inputText(mode: .act, draft: ""))
+    let interrupted = AssistantTestSpeech()
+    engine.listen(using: interrupted)
+    interrupted.events.continuation.yield(.final("打开"))
+    interrupted.events.continuation.yield(.volatile("打开，不对"))
+    interrupted.events.continuation.yield(.endOfSpeech)
+    try await assistantWait { engine.state == .inputText(mode: .act, draft: "打开，不对") }
     precondition(tools.performed.isEmpty)
     let speech = AssistantTestSpeech()
     AssistantStub.replies.withLock { $0 = [assistantReply(text: "已执行"), assistantReply([left, finish])] }
@@ -288,9 +320,40 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     expectEqual(tools.performed, ["capture", "guide"])
     engine.select(.ask)
     tools.performed.removeAll()
+    engine.abort(reason: .closed)
+    start([assistantReply([capture, ("list_windows", "{}")]), assistantReply(text: "看到了")])
+    try await answer()
+    expectEqual(try AssistantStub.messages().compactMap { $0["role"] as? String },
+                ["system", "user", "assistant", "tool", "tool", "user"])
+    for turn in 1...4 {
+        engine.input()
+        start([assistantReply(text: "第\(turn)轮")])
+        try await answer()
+        let messages = try AssistantStub.messages()
+        expectEqual(messages.count, 2 + 2 * min(3, turn))
+        precondition(messages.allSatisfy { $0["content"] is String })
+    }
+    engine.abort(reason: .sessionInactive)
+    start([assistantReply(text: "重新开始")])
+    try await answer()
+    expectEqual(try AssistantStub.messages().count, 2)
+    tools.performed.removeAll()
     start(Array(repeating: assistantReply([capture]), count: 5))
     try await assistantWait { if case .failed = engine.state { return true }; return false }
     expectEqual(tools.performed, Array(repeating: "capture", count: 4))
+    engine.abort(reason: .closed)
+    var config = engine.config
+    config.maxSteps = 1
+    try launcher.store.saveAssistantConfig(config)
+    try engine.reloadSettings()
+    engine.select(.act)
+    tools.performed.removeAll()
+    start([assistantReply([left]), assistantReply([finish])])
+    try await answer()
+    expectEqual(tools.performed, ["Chromeleft"])
+    start([assistantReply([left, right])])
+    try await assistantWait { if case .failed = engine.state { return true }; return false }
+    expectEqual(tools.performed, ["Chromeleft"])
     engine.abort(reason: .closed)
 }
 
