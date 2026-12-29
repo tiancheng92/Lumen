@@ -43,6 +43,7 @@ enum RecoveryAction: Equatable, Sendable {
     enum StopReason { case escape, closed, sessionInactive, appTerminating, disabled }
     private let store: Store
     let tools: AssistantTools
+    let speechTest = AssistantSpeechTest()
     private let session: URLSession?
     private(set) var config: AssistantConfig
     private(set) var mode: AssistantMode = .act
@@ -74,12 +75,13 @@ enum RecoveryAction: Equatable, Sendable {
 
     func reloadSettings() throws {
         let next = try store.assistantConfig()
-        if state != .idle { abort(reason: .disabled) }
+        if state != .idle || speechTest.phase != .idle { abort(reason: .disabled) }
         config = next
     }
 
     private func invalidate() {
         sessionEpoch &+= 1
+        speechTest.reset()
         runTask?.cancel()
         runTask = nil
         finishTask?.cancel()
@@ -128,6 +130,7 @@ enum RecoveryAction: Equatable, Sendable {
 
     func wake() {
         guard config.enabled else { return }
+        speechTest.reset()
         guard !config.modelName.isEmpty else {
             state = .failed(message: "请先在桌面助手设置中选择来源和模型。", recovery: .openAssistantSettings)
             return

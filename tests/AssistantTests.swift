@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import SQLite3
 import os
 
@@ -147,15 +148,69 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
 
 @MainActor private final class AssistantTestSpeech: AssistantSpeechEngine {
     let events = AsyncStream<AssistantSpeechEvent>.makeStream()
+    let inputName: String? = "AirPods Pro"
     var cancelled = false
     var selectedUID: String?
+    var selectedLocale: String?
     func availability(locale: String) async -> AssistantSpeechAvailability { .available(locale: locale) }
     func startListening(locale: String, microphoneUID: String) async throws -> AsyncStream<AssistantSpeechEvent> {
         selectedUID = microphoneUID
+        selectedLocale = locale
         return events.stream
     }
     func finishListening() async { events.continuation.yield(.endOfSpeech); events.continuation.finish() }
     func cancelListening() async { cancelled = true; events.continuation.finish() }
+}
+
+@MainActor private func testSpeechPreview(_ engine: AssistantEngine) async throws {
+    let test = engine.speechTest
+    let mic = AssistantTestSpeech()
+    test.start(using: mic, locale: "zh_CN", microphoneUID: "airpods-fixture")
+    mic.events.continuation.yield(.level(0.6))
+    mic.events.continuation.yield(.volatile("锁"))
+    try await assistantWait { test.transcript == "锁" }
+    expectEqual(test.phase, .listening)
+    expectEqual(test.inputName, "AirPods Pro")
+    expectEqual(test.level, 0.6)
+    expectEqual(mic.selectedUID, "airpods-fixture")
+    expectEqual(mic.selectedLocale, "zh_CN")
+    mic.events.continuation.yield(.final("锁屏"))
+    test.stop()
+    try await assistantWait { mic.cancelled }
+    expectEqual(test.phase, .finished)
+    expectEqual(test.level, 0)
+    expectEqual(test.transcript, "锁屏")
+    expectEqual(engine.state, .idle)
+
+    let silent = AssistantTestSpeech()
+    test.start(using: silent, locale: "en_US", microphoneUID: "", duration: .milliseconds(20))
+    try await assistantWait { silent.cancelled }
+    expectEqual(test.phase, .finished)
+    expectEqual(test.transcript, "")
+    let disconnected = AssistantTestSpeech()
+    test.start(using: disconnected, locale: "zh_CN", microphoneUID: "airpods-fixture")
+    disconnected.events.continuation.yield(.failed("设备断开"))
+    disconnected.events.continuation.yield(.final("迟到的结果"))
+    try await assistantWait { disconnected.cancelled }
+    expectEqual(test.phase, .failed("设备断开"))
+    expectEqual(test.transcript, "")
+
+    let starting = AssistantTestSpeech()
+    test.start(using: starting, locale: "zh_CN", microphoneUID: "")
+    test.stop()
+    try await assistantWait { starting.cancelled }
+    precondition(starting.selectedUID == nil)
+    let active = AssistantTestSpeech()
+    test.start(using: active, locale: "zh_CN", microphoneUID: "")
+    active.events.continuation.yield(.volatile("临时内容"))
+    try await assistantWait { test.transcript == "临时内容" }
+    engine.abort(reason: .sessionInactive)
+    active.events.continuation.yield(.final("迟到的结果"))
+    try await assistantWait { active.cancelled }
+    expectEqual(test.phase, .idle)
+    expectEqual(test.inputName, "")
+    expectEqual(test.transcript, "")
+    expectEqual(engine.state, .idle)
 }
 
 @MainActor private final class AssistantTestTools: AssistantTools {
@@ -217,6 +272,8 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     let finish = ("finish_task", #"{"summary":"完成"}"#)
     var locked = 0
     launcher.lockScreen = { locked += 1 }
+    try await testSpeechPreview(engine)
+    precondition(locked == 0 && tools.performed.isEmpty)
     func start(_ replies: [AssistantStub.Reply]) {
         AssistantStub.replies.withLock { $0 = replies }
         engine.submit("本机测试")
@@ -453,6 +510,24 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
         var registered = false
         try launcher.restoreShortcuts { _, action in if action == .assistant { registered = true } }
         expectEqual(registered, enabled)
+    }
+    try store.selectModel(nil, for: .assistant)
+    try launcher.assistant.reloadSettings()
+    precondition(!launcher.assistant.config.enabled && launcher.assistant.config.modelName.isEmpty)
+    let settings = SettingsWindow(launcher: launcher, register: { _, _ in })
+    let preview = launcher.assistant.speechTest
+    for escape in [true, false] {
+        let mic = AssistantTestSpeech()
+        preview.start(using: mic, locale: "zh_CN", microphoneUID: "")
+        mic.events.continuation.yield(.volatile("仅测试"))
+        try await assistantWait { preview.transcript == "仅测试" }
+        if escape {
+            settings.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: settings.windowNumber, context: nil, characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}",
+                isARepeat: false, keyCode: UInt16(kVK_Escape))!)
+        } else { settings.close() }
+        try await assistantWait { mic.cancelled }
+        precondition(!settings.isVisible && preview.phase == .idle && preview.transcript.isEmpty)
     }
     lumen_request(0)
     for term in ["助手", "ai", "zhushou"] {

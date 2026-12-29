@@ -67,8 +67,14 @@ struct AssistantSettings<ShortcutRow: View>: View {
             refreshPermissions()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshPermissions() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            if note.object is SettingsWindow, engine.speechTest.phase == .listening { engine.speechTest.reset() }
+        }
         .task(id: engine.config.speechLocale) { await refreshSpeech() }
-        .onDisappear { download?.cancel(); progress?.cancel() }
+        .onChange(of: engine.speechTest.phase) { _, _ in
+            mic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        }
+        .onDisappear { engine.speechTest.reset(); download?.cancel(); progress?.cancel() }
     }
 
     private var modelCard: some View {
@@ -86,37 +92,39 @@ struct AssistantSettings<ShortcutRow: View>: View {
     private var speechCard: some View {
         SettingsSection(title: "语音识别") {
             if #available(macOS 26, *) {
-                Toggle(isOn: setting(\.voiceEnabled)) {
-                    Text("启用语音输入").frame(maxWidth: .infinity, alignment: .leading)
-                }.toggleStyle(.switch).frame(minHeight: 48)
-                Divider()
-                microphonePicker
-                Divider()
-                HStack {
+                HStack(spacing: 10) {
+                    Toggle("启用语音输入", isOn: setting(\.voiceEnabled)).toggleStyle(.switch).fixedSize()
+                    Spacer(minLength: 0)
                     Text("识别语言")
-                    Spacer()
                     Picker("识别语言", selection: setting(\.speechLocale)) {
                         Text("简体中文 · 中英混说").tag("zh_CN")
                         Text("繁体中文").tag("zh_TW")
                         Text("English").tag("en_US")
-                    }.labelsHidden().disabled(download != nil).frame(width: 214)
-                }.frame(minHeight: 44)
-                HStack {
-                    Text(speech.message).font(.caption).foregroundStyle(LumenStyle.secondary)
-                    Spacer()
-                    if let progress { ProgressView(progress).frame(maxWidth: 160) }
-                    else if case .assetNotInstalled = speech {
-                        Button("下载离线语音包") {
-                            download = Task {
-                                defer { progress = nil; download = nil }
-                                do {
-                                    try await AppleSpeechEngine.download(engine.config.speechLocale) { progress = $0 }
-                                    await refreshSpeech()
-                                } catch { if !Task.isCancelled { self.error = "语音包下载失败，请稍后重试。" } }
-                            }
-                        }.disabled(download != nil)
-                    }
-                }.frame(minHeight: 44)
+                    }.labelsHidden().disabled(download != nil || engine.speechTest.active).frame(width: 214)
+                }.frame(minHeight: 48)
+                Divider()
+                microphonePicker.disabled(engine.speechTest.active)
+                Divider()
+                if case .available = speech {
+                    AssistantSpeechTestRow(engine: engine, availability: speech)
+                } else {
+                    HStack {
+                        Text(speech.message).font(.caption).foregroundStyle(LumenStyle.secondary)
+                        Spacer()
+                        if let progress { ProgressView(progress).frame(maxWidth: 160) }
+                        else if case .assetNotInstalled = speech {
+                            Button("下载离线语音包") {
+                                download = Task {
+                                    defer { progress = nil; download = nil }
+                                    do {
+                                        try await AppleSpeechEngine.download(engine.config.speechLocale) { progress = $0 }
+                                        await refreshSpeech()
+                                    } catch { if !Task.isCancelled { self.error = "语音包下载失败，请稍后重试。" } }
+                                }
+                            }.disabled(download != nil)
+                        }
+                    }.frame(minHeight: 44)
+                }
                 Divider()
                 permission("麦克风", "仅收音时使用，录音不保存。", mic, "Privacy_Microphone")
             } else { settingsNotice(speech.message, kind: .info).padding(.vertical, 14) }
@@ -157,6 +165,7 @@ struct AssistantSettings<ShortcutRow: View>: View {
     private func refreshPermissions() {
         if #available(macOS 26, *) { microphones = AssistantMicrophone.inputs() }
         mic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        if mic, speech == .microphoneDenied { speech = .available(locale: engine.config.speechLocale) }
         ax = AXIsProcessTrusted()
         screen = CGPreflightScreenCaptureAccess()
     }
@@ -190,5 +199,55 @@ struct AssistantSettings<ShortcutRow: View>: View {
                 try register(key, .assistant)
             } else { try register(nil, .assistant) }
         } catch { self.error = error.localizedDescription }
+    }
+}
+
+@available(macOS 26, *)
+struct AssistantSpeechTestRow: View {
+    let engine: AssistantEngine
+    let availability: AssistantSpeechAvailability
+    private var test: AssistantSpeechTest { engine.speechTest }
+
+    private var hint: String {
+        if engine.state != .idle { return "请先关闭助手悬浮条。" }
+        switch test.phase {
+        case .starting: return "正在准备麦克风…"
+        case .listening: return "请说话，最多收音 15 秒。按 Esc 取消。"
+        case .finishing: return "正在完成识别…"
+        case .finished: return test.transcript.isEmpty ? "没有识别到语音，请检查麦克风或识别语言。" : "测试完成，仅在本机显示。"
+        default: return "测试内容只在本机显示，不发送给模型，也不执行指令。"
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 12) {
+                settingsCaption(test.inputName.isEmpty ? availability.message : test.inputName, hint)
+                Spacer(minLength: 0)
+                if test.active {
+                    Button("停止测试", action: test.stop).disabled(test.phase == .finishing)
+                } else {
+                    if test.phase != .idle {
+                        Button("清除", action: test.reset)
+                    }
+                    Button(test.phase == .idle ? "语音测试" : "重新测试") {
+                        guard engine.state == .idle else { return }
+                        test.start(using: AppleSpeechEngine(), locale: engine.config.speechLocale,
+                                   microphoneUID: engine.config.microphoneUID)
+                    }.disabled(engine.state != .idle)
+                }
+            }.buttonStyle(LumenButton(.secondary))
+            if test.phase == .listening {
+                HStack {
+                    Text("输入音量").font(.caption).foregroundStyle(LumenStyle.secondary)
+                    ProgressView(value: test.level).tint(LumenStyle.mint).accessibilityLabel("输入音量")
+                }
+            }
+            if !test.transcript.isEmpty {
+                Text(verbatim: test.transcript).lineLimit(4).truncationMode(.head)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(10).lumenField()
+            }
+            if case .failed(let message) = test.phase { settingsNotice(message, kind: .error) }
+        }.padding(.vertical, 9)
     }
 }

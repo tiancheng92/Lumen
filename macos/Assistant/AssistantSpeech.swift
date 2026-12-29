@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreAudio
+import Observation
 import Speech
 
 struct AssistantMicrophone: Identifiable, Sendable {
@@ -55,6 +56,7 @@ enum AssistantSpeechEvent: Equatable, Sendable {
 }
 
 @MainActor protocol AssistantSpeechEngine: AnyObject, Sendable {
+    var inputName: String? { get }
     func availability(locale: String) async -> AssistantSpeechAvailability
     func startListening(locale: String, microphoneUID: String) async throws -> AsyncStream<AssistantSpeechEvent>
     func finishListening() async
@@ -68,8 +70,89 @@ enum AssistantSpeech {
     }
 }
 
+// A settings test consumes audio events locally and has no path to submit a command.
+@MainActor @Observable final class AssistantSpeechTest {
+    enum Phase: Equatable { case idle, starting, listening, finishing, finished, failed(String) }
+    private(set) var phase = Phase.idle
+    private(set) var inputName = ""
+    private(set) var transcript = ""
+    private(set) var level: Float = 0
+    var active: Bool { phase == .starting || phase == .listening || phase == .finishing }
+    @ObservationIgnored private var service: (any AssistantSpeechEngine)?
+    @ObservationIgnored private var reader: Task<Void, Never>?
+    @ObservationIgnored private var timer: Task<Void, Never>?
+    @ObservationIgnored private var finalizer: Task<Void, Never>?
+
+    func start(using service: any AssistantSpeechEngine, locale: String, microphoneUID: String,
+               duration: Duration = .seconds(15)) {
+        reset()
+        self.service = service
+        phase = .starting
+        reader = Task {
+            do {
+                try Task.checkCancellation()
+                let stream = try await service.startListening(locale: locale, microphoneUID: microphoneUID)
+                try Task.checkCancellation()
+                inputName = service.inputName ?? "麦克风"
+                phase = .listening
+                timer = Task {
+                    try? await Task.sleep(for: duration)
+                    if !Task.isCancelled { stop() }
+                }
+                for await event in stream {
+                    guard !Task.isCancelled else { return }
+                    switch event {
+                    case .level(let value): level = value
+                    case .volatile(let text), .final(let text): transcript = text
+                    case .endOfSpeech: complete(.finished); return
+                    case .failed(let message): complete(.failed(message)); return
+                    }
+                }
+                if !Task.isCancelled { complete(.failed("语音测试已中断。")) }
+            } catch {
+                if !Task.isCancelled { complete(.failed((error as? LumenError)?.message ?? "无法开始语音测试，请检查输入设备。")) }
+            }
+        }
+    }
+
+    func stop() {
+        if phase == .starting { reset(); return }
+        guard phase == .listening, let service else { return }
+        phase = .finishing
+        timer?.cancel()
+        finalizer = Task { await service.finishListening() }
+        timer = Task {
+            try? await Task.sleep(for: .seconds(3))
+            if !Task.isCancelled { complete(.failed("语音识别超时，请重试。")) }
+        }
+    }
+
+    func reset() {
+        guard phase != .idle else { return }
+        complete(.idle)
+        inputName = ""
+        transcript = ""
+    }
+
+    private func complete(_ next: Phase) {
+        reader?.cancel()
+        timer?.cancel()
+        finalizer?.cancel()
+        reader = nil
+        timer = nil
+        finalizer = nil
+        if let service {
+            self.service = nil
+            Task { await service.cancelListening() }
+        }
+        level = 0
+        phase = next
+    }
+}
+
 @available(macOS 26, *)
 @MainActor final class AppleSpeechEngine: AssistantSpeechEngine {
+    private(set) var inputName: String?
     private var audio: AVAudioEngine?
     private var analyzer: SpeechAnalyzer?
     private var input: AsyncStream<AnalyzerInput>.Continuation?
@@ -135,6 +218,8 @@ enum AssistantSpeech {
         guard deviceID != kAudioObjectUnknown, selected == nil || selected?.deviceID == deviceID else { throw unavailable }
         let device = AudioHardwareDevice(id: deviceID)
         let activeUID = try device.uid
+        guard selected == nil || selected?.id == activeUID else { throw unavailable }
+        inputName = (try? device.name) ?? selected?.name
         let format = node.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0,
               let target = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber], considering: format),

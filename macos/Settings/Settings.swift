@@ -1,3 +1,4 @@
+import Carbon.HIToolbox
 import ServiceManagement
 import SwiftUI
 
@@ -118,11 +119,16 @@ final class SettingsWindow: NSWindow {
     }
 
     override func close() {
+        launcher.assistant.speechTest.reset()
         navigation.open = false
         super.close()
     }
 
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, event.keyCode == kVK_Escape, launcher.assistant.speechTest.active {
+            launcher.assistant.speechTest.reset()
+            return
+        }
         if event.type == .keyDown, (firstResponder as? NSTextView)?.hasMarkedText() != true,
            let shortcut = Shortcut(event: event) {
             if shortcut == launcher.binding(for: .search) {
