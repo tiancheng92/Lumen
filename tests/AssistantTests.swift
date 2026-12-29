@@ -113,6 +113,18 @@ private func testAssistantParser() throws {
 }
 
 private func testAssistantClient(_ config: AssistantConfig, session: URLSession) async throws {
+    for (url, local) in [
+        ("http://127.0.0.1:10086/v1", true), ("HTTPS://LOCALHOST/v1", true), ("http://[::1]:11434/v1", true),
+        ("https://192.168.1.100:8080/v1", false), ("https://api.openai.com/v1", false),
+        ("https://localhost.example.org", false), ("http://10.0.0.10", false), ("https://localhost@example.org", false),
+        ("https://%6cocalhost", false), ("https://[::2]", false), ("https://127.0.0.10/v1", false)
+    ] {
+        expectEqual(ModelClient.isLoopback(url), local)
+        let source = ModelSource(id: "fixture", title: "测试", url: url, hasKey: false)
+        let choice = ModelChoice(source: source, model: "test")
+        expectEqual(choice.requiresRemoteConfirmation(for: .assistant), !local)
+        precondition(!choice.requiresRemoteConfirmation(for: .translation))
+    }
     for host in ["127.0.0.1", "localhost", "[::1]"] {
         _ = try ModelClient.baseURL("http://\(host):8000/v1")
     }
@@ -175,6 +187,7 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     let events = AsyncStream<AssistantSpeechEvent>.makeStream()
     let inputName: String? = "AirPods Pro"
     var cancelled = false
+    var finishes = [ContinuousClock.Instant]()
     var selectedUID: String?
     var selectedLocale: String?
     func availability(locale: String) async -> AssistantSpeechAvailability { .available(locale: locale) }
@@ -183,8 +196,86 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
         selectedLocale = locale
         return events.stream
     }
-    func finishListening() async { events.continuation.yield(.endOfSpeech); events.continuation.finish() }
+    func finishListening() async {
+        finishes.append(.now)
+        events.continuation.yield(.endOfSpeech)
+        events.continuation.finish()
+    }
     func cancelListening() async { cancelled = true; events.continuation.finish() }
+}
+
+@MainActor private func testSpeechEndpoint(_ launcher: Launcher, session: URLSession) async throws {
+    let start = ContinuousClock.now
+    var utterance = AssistantUtterance(start: start)
+    utterance.receive(.volatile(" "), at: start)
+    expectEqual(utterance.deadline, start + .seconds(60))
+    precondition(utterance.submission == nil)
+    utterance.receive(.volatile("查"), at: start)
+    utterance.receive(.level(0.05), at: start + .milliseconds(500))
+    expectEqual(utterance.deadline, start + .milliseconds(750))
+    utterance.receive(.level(0.23), at: start + .milliseconds(600))
+    expectEqual(utterance.deadline, start + .milliseconds(1350))
+    utterance.receive(.volatile("查天气"), at: start + .seconds(1))
+    utterance.receive(.volatile("查天气"), at: start + .milliseconds(1300))
+    expectEqual(utterance.deadline, start + .milliseconds(1750))
+    utterance.receive(.final("查天气"), at: start + .milliseconds(1400))
+    expectEqual(utterance.deadline, start + .milliseconds(2150))
+    utterance.receive(.speechActivity(true), at: start + .seconds(2))
+    expectEqual(utterance.deadline, start + .seconds(60))
+    utterance.receive(.speechActivity(false), at: start + .seconds(10))
+    utterance.receive(.speechActivity(false), at: start + .milliseconds(10300))
+    utterance.receive(.level(0.95), at: start + .milliseconds(10600))
+    expectEqual(utterance.deadline, start + .milliseconds(10750))
+    utterance.receive(.volatile("查天气和温度"), at: start + .milliseconds(59900))
+    expectEqual(utterance.deadline, start + .seconds(60))
+    precondition(utterance.submission == nil)
+    utterance.receive(.final("查天气。"))
+    precondition(utterance.submission == nil)
+    utterance.receive(.final(" 查天气和温度。 "))
+    expectEqual(utterance.submission, "查天气和温度。")
+
+    let tools = AssistantTestTools(sink: AssistantTestSink())
+    tools.launcher = launcher
+    let engine = AssistantEngine(store: launcher.store, tools: tools, session: session)
+    engine.select(.ask)
+    for detector in [true, false] {
+        let mic = AssistantTestSpeech()
+        engine.abort(reason: .closed)
+        AssistantStub.replies.withLock { $0 = [assistantReply(text: "晴天")] }
+        engine.listen(using: mic)
+        let stream = mic.events.continuation
+        stream.yield(.level(0.05))
+        if detector { stream.yield(.speechActivity(true)) }
+        stream.yield(.volatile("查"))
+        try await assistantWait { engine.state == .listening(mode: .ask, transcript: "查", level: 0.05) }
+        try await Task.sleep(for: .milliseconds(420))
+        if detector { stream.yield(.speechActivity(true)) }
+        else { stream.yield(.volatile("查天")) }
+        try await Task.sleep(for: .milliseconds(420))
+        precondition(mic.finishes.isEmpty)
+        let stopped = ContinuousClock.now
+        if detector {
+            stream.yield(.final(" 查天气。 "))
+            stream.yield(.volatile("查天气！"))
+            stream.yield(.speechActivity(false))
+            stream.yield(.level(0.9))
+        } else {
+            stream.yield(.volatile("查天气"))
+            stream.yield(.final(""))
+        }
+        // No further volume events are needed to trigger the silence timer.
+        try await assistantWait { if case .showingAnswer = engine.state { return true }; return false }
+        expectEqual(mic.finishes.count, 1)
+        precondition(stopped.duration(to: mic.finishes[0]) >= .milliseconds(750))
+        let text = try AssistantStub.messages().last!["content"] as! String
+        precondition(text.hasSuffix(detector ? "\n查天气。" : "\n查天气"))
+    }
+    let stopped = AssistantTestSpeech()
+    engine.listen(using: stopped)
+    stopped.events.continuation.yield(.volatile("未定稿"))
+    stopped.events.continuation.finish()
+    try await assistantWait { engine.state == .inputText(mode: .ask, draft: "未定稿") }
+    engine.abort(reason: .closed)
 }
 
 @MainActor private func testSpeechPreview(_ engine: AssistantEngine) async throws {
@@ -206,6 +297,7 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     let mic = AssistantTestSpeech()
     test.start(using: mic, locale: "zh_CN", microphoneUID: "airpods-fixture")
     mic.events.continuation.yield(.level(0.6))
+    mic.events.continuation.yield(.speechActivity(true))
     mic.events.continuation.yield(.volatile("锁"))
     try await assistantWait { test.transcript == "锁" }
     expectEqual(test.phase, .listening)
@@ -991,6 +1083,7 @@ private extension AssistantGuard {
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
     let launcher = try Launcher(store: store, board: board, sessionActive: false)
+    try await testSpeechEndpoint(launcher, session: session)
     try await testAssistantSequence(launcher, session: session)
     try await testAssistantStream(launcher, session: session)
     try await testAssistantEngine(launcher, session: session)

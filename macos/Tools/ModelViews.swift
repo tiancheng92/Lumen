@@ -221,6 +221,7 @@ struct ModelSelectionView: View {
     var changed: () throws -> Void = {}
     @State private var sources = [ModelSource]()
     @State private var current: ModelChoice?
+    @State private var pendingRemote: ModelChoice?
     @State private var error: String?
     @State private var picking = false
     @State private var test: Task<Void, Never>?
@@ -260,7 +261,16 @@ struct ModelSelectionView: View {
             if let error { settingsNotice(error, kind: .error) }
         }.padding(.vertical, 10)
             .onAppear { do { try reload() } catch { self.error = error.localizedDescription } }
-            .onDisappear { resetTest() }
+            .onDisappear { pendingRemote = nil; resetTest() }
+            .alert("确认将桌面助手连接到远程服务？", isPresented: Binding(
+                get: { pendingRemote != nil }, set: { if !$0 { pendingRemote = nil } }
+            ), presenting: pendingRemote) { choice in
+                Button("取消", role: .cancel) {}
+                Button("确认使用远程来源") { apply(choice) }
+            } message: { choice in
+                let host = URL(string: choice.source.url)?.host() ?? "远程服务"
+                Text(verbatim: "使用远程来源「\(choice.source.title)」时，你的指令、窗口控件文本与屏幕截图可能会发送到 \(host)。如更注重隐私，建议选择本机模型（如 oMLX / Ollama）。")
+            }
     }
 
     private func reload() throws {
@@ -271,6 +281,14 @@ struct ModelSelectionView: View {
     private func select(_ choice: ModelChoice?) {
         picking = false
         resetTest()
+        if let choice, choice.requiresRemoteConfirmation(for: usage) {
+            pendingRemote = choice
+            return
+        }
+        apply(choice)
+    }
+
+    private func apply(_ choice: ModelChoice?) {
         do {
             try store.selectModel(choice, for: usage)
             try changed()

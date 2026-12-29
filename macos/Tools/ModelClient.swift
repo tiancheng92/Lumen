@@ -18,6 +18,14 @@ struct ModelClient: Sendable {
     }
 
     static func baseURL(_ url: String) throws -> URL {
+        try parseBaseURL(url).endpoint
+    }
+
+    static func isLoopback(_ urlString: String) -> Bool {
+        (try? parseBaseURL(urlString).local) == true
+    }
+
+    private static func parseBaseURL(_ url: String) throws -> (endpoint: URL, local: Bool) {
         let address = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard url.rangeOfCharacter(from: .controlCharacters) == nil,
               var parts = URLComponents(string: address, encodingInvalidCharacters: false),
@@ -37,7 +45,7 @@ struct ModelClient: Sendable {
         if path.hasSuffix(chat) { path.removeLast(chat.count) }
         parts.percentEncodedPath = path
         guard let endpoint = parts.url else { throw LumenError("无效的 API 地址。") }
-        return endpoint
+        return (endpoint, local)
     }
 
     static func validatedKey(_ key: String) throws -> String {
@@ -55,13 +63,12 @@ struct ModelClient: Sendable {
     }
 
     static func modelRequests(url: String, key: String) throws -> [(request: URLRequest, source: ListSource)] {
-        let base = try baseURL(url)
+        let (base, local) = try parseBaseURL(url)
         let key = try validatedKey(key)
         let path = base.path(percentEncoded: true)
         let official = ["api.openai.com", "api.deepseek.com"].contains(base.host()?.lowercased() ?? "")
         let standard = base.appending(path: "models")
         var routes: [(URL, ListSource)] = []
-        let local = ["localhost", "127.0.0.1", "[::1]"].contains(base.host()?.lowercased() ?? "")
         if !official && !local && (path.isEmpty || path == "/v1" || path.hasSuffix("/api/v1")) {
             let catalog = path.hasSuffix("/api/v1")
                 ? standard : base.deletingLastPathComponent().appending(path: "api/v1/models")

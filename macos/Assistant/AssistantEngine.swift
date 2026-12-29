@@ -186,46 +186,42 @@ enum RecoveryAction: Equatable, Sendable {
                 let stream = try await service.startListening(locale: config.speechLocale, microphoneUID: config.microphoneUID)
                 try validate(epoch)
                 listeningStarted = true
-                var transcript = "", final = ""
+                var utterance = AssistantUtterance()
                 var warmed = false
-                var lastSound = ContinuousClock.now
-                let start = lastSound
-                var volume: Float = 0
+                var deadline = utterance.deadline
+                var timer = speechTimer(until: deadline, epoch: epoch)
+                defer { timer.cancel() }
                 for await event in stream {
-                    guard sessionEpoch == epoch, !Task.isCancelled else { return }
+                    try validate(epoch)
+                    utterance.receive(event)
                     switch event {
-                    case .level(let level):
-                        volume = level
-                        if level > 0.22 { lastSound = .now }
-                        if !transcript.isEmpty && lastSound.duration(to: .now) >= .milliseconds(1200)
-                            || start.duration(to: .now) > .seconds(60) { finishSpeech() }
                     case .volatile(let text):
-                        transcript = text
                         if !warmed, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                             warmed = true
-                            try validate(epoch)
                             tools.prefetch(mode: mode, epoch: epoch)
                         }
-                    case .final(let text): final = text; transcript = text
                     case .endOfSpeech:
-                        try validate(epoch)
-                        guard final == transcript, !final.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                            input(transcript)
-                            return
-                        }
-                        submit(final)
+                        if let text = utterance.submission { submit(text) }
+                        else { input(utterance.transcript) }
                         return
                     case .failed(let message):
-                        try validate(epoch)
                         invalidate()
-                        state = .failed(message: message, recovery: .switchToTextInput(transcript))
+                        state = .failed(message: message, recovery: .switchToTextInput(utterance.transcript))
                         return
+                    case .level, .speechActivity, .final: break
                     }
-                    state = .listening(mode: mode, transcript: transcript, level: volume)
+                    let next = utterance.deadline
+                    if next != deadline, finishTask == nil {
+                        timer.cancel()
+                        deadline = next
+                        timer = speechTimer(until: deadline, epoch: epoch)
+                    }
+                    state = .listening(mode: mode, transcript: utterance.transcript, level: utterance.level)
                 }
-                if epoch == sessionEpoch, !Task.isCancelled { input(transcript) }
+                if epoch == sessionEpoch, !Task.isCancelled { input(utterance.transcript) }
             } catch {
                 guard epoch == sessionEpoch, !Task.isCancelled else { return }
+                if error is CancellationError { abort(reason: .sessionInactive); return }
                 invalidate()
                 let denied = AVCaptureDevice.authorizationStatus(for: .audio) == .denied
                 state = .failed(message: (error as? LumenError)?.message ?? "语音输入不可用，请使用文字输入。",
@@ -234,10 +230,23 @@ enum RecoveryAction: Equatable, Sendable {
         }
     }
 
+    private func speechTimer(until deadline: ContinuousClock.Instant, epoch: UInt64) -> Task<Void, Never> {
+        Task {
+            try? await Task.sleep(until: deadline)
+            guard !Task.isCancelled, sessionEpoch == epoch else { return }
+            finishSpeech()
+        }
+    }
+
     func finishSpeech() {
         guard let speech, finishTask == nil else { return }
         guard listeningStarted else { input(); return }
-        finishTask = Task { await speech.finishListening() }
+        let epoch = sessionEpoch
+        finishTask = Task {
+            guard !Task.isCancelled, sessionEpoch == epoch else { return }
+            do { try validate(epoch) } catch { abort(reason: .sessionInactive); return }
+            await speech.finishListening()
+        }
     }
 
     private func validate(_ epoch: UInt64) throws {

@@ -1,5 +1,23 @@
 import SwiftUI
 
+struct AssistantSourceBadge: View {
+    let config: AssistantConfig
+
+    var body: some View {
+        if !config.modelName.isEmpty {
+            let local = ModelClient.isLoopback(config.modelURL)
+            let color = local ? LumenStyle.secondary : LumenStyle.amber
+            Text(local ? "本机" : "远程")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(color)
+                .padding(.horizontal, 6).padding(.vertical, 2)
+                .background(color.opacity(0.12), in: Capsule()).fixedSize()
+                .accessibilityLabel(local ? "本机模型" : "远程模型")
+                .help(URL(string: config.modelURL)?.host() ?? config.displayName)
+        }
+    }
+}
+
 struct AssistantBarView: View {
     let launcher: Launcher
     let interruptTitle: String
@@ -25,6 +43,7 @@ struct AssistantBarView: View {
                     }
                 }.disabled(!canSwitch)
                 content.frame(maxWidth: .infinity, alignment: .leading)
+                AssistantSourceBadge(config: engine.config)
                 Button { engine.abort(reason: .closed) } label: {
                     Image(systemName: "stop.fill").foregroundStyle(LumenStyle.coral)
                         .frame(width: 28, height: 28).background(LumenStyle.coral.opacity(0.13), in: Circle())

@@ -122,6 +122,7 @@ struct AssistantSettings<ShortcutRow: View>: View {
                 Text("轻度思考").tag(AssistantReasoningEffort.low)
             }.pickerStyle(.segmented).padding(.vertical, 14)
         }
+        .overlay(alignment: .topTrailing) { AssistantSourceBadge(config: engine.config) }
     }
 
     private var speechCard: some View {

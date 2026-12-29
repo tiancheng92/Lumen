@@ -57,10 +57,63 @@ enum AssistantSpeechAvailability: Equatable, Sendable {
 
 enum AssistantSpeechEvent: Equatable, Sendable {
     case level(Float)
+    case speechActivity(Bool)
     case volatile(String)
     case final(String)
     case endOfSpeech
     case failed(String)
+}
+
+struct AssistantUtterance {
+    private let limit: ContinuousClock.Instant
+    private var lastActivity: ContinuousClock.Instant
+    private var speaking: Bool?
+    private var final = ""
+    private(set) var transcript = ""
+    private(set) var level: Float = 0
+
+    init(start: ContinuousClock.Instant = .now) {
+        limit = start + .seconds(60)
+        lastActivity = start
+    }
+
+    var deadline: ContinuousClock.Instant {
+        guard speaking != true, !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return limit }
+        return min(limit, lastActivity + .milliseconds(750))
+    }
+
+    private func words(_ text: String) -> String {
+        text.filter { !$0.isWhitespace && !$0.isPunctuation }
+    }
+
+    mutating func receive(_ event: AssistantSpeechEvent, at now: ContinuousClock.Instant = .now) {
+        switch event {
+        case .level(let value):
+            level = value
+            if speaking == nil, value > 0.22 { lastActivity = now }
+        case .speechActivity(let active):
+            if active || speaking != active { lastActivity = now }
+            speaking = active
+        case .volatile(let text):
+            if transcript != text { lastActivity = now }
+            transcript = text
+        case .final(let text):
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            if final != text { lastActivity = now }
+            final = text
+            let draft = words(transcript), confirmed = words(text)
+            // A finalized prefix can arrive while a later segment is still provisional.
+            if draft == confirmed || !draft.hasPrefix(confirmed) { transcript = text }
+        case .endOfSpeech, .failed: break
+        }
+    }
+
+    var submission: String? {
+        let text = (final.isEmpty ? transcript : final).trimmingCharacters(in: .whitespacesAndNewlines)
+        let confirmed = words(text)
+        guard !confirmed.isEmpty, confirmed.hasPrefix(words(transcript)) else { return nil }
+        return text
+    }
 }
 
 @MainActor protocol AssistantSpeechEngine: AnyObject, Sendable {
@@ -111,6 +164,7 @@ enum AssistantSpeech {
                     guard !Task.isCancelled else { return }
                     switch event {
                     case .level(let value): level = value
+                    case .speechActivity: break
                     case .volatile(let text), .final(let text): transcript = text
                     case .endOfSpeech: complete(.finished); return
                     case .failed(let message): complete(.failed(message)); return
@@ -166,6 +220,7 @@ enum AssistantSpeech {
     private var input: AsyncStream<AnalyzerInput>.Continuation?
     private var events: AsyncStream<AssistantSpeechEvent>.Continuation?
     private var reader: Task<Void, Never>?
+    private var detectorReader: Task<Void, Never>?
     private var observers: [NSObjectProtocol] = []
 
     private static func transcriber(_ locale: Locale) -> SpeechTranscriber {
@@ -217,6 +272,7 @@ enum AssistantSpeech {
         try Task.checkCancellation()
         let selected = try AssistantMicrophone.preferred(microphoneUID, in: AssistantMicrophone.inputs())
         let transcriber = Self.transcriber(Locale(identifier: identifier))
+        let detector = SpeechDetector(detectionOptions: .init(sensitivityLevel: .medium), reportResults: true)
         let audio = AVAudioEngine()
         let node = audio.inputNode
         let deviceID = try Self.inputDevice(node, select: selected?.deviceID)
@@ -228,16 +284,30 @@ enum AssistantSpeech {
         inputName = (try? device.name) ?? selected?.name
         let format = node.outputFormat(forBus: 0)
         guard format.sampleRate > 0, format.channelCount > 0,
-              let target = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber], considering: format),
+              let target = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber, detector], considering: format),
               let converter = AVAudioConverter(from: format, to: target) else { throw LumenError("麦克风格式不可用。") }
         try Task.checkCancellation()
         let events = AsyncStream<AssistantSpeechEvent>.makeStream()
         let input = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(48))
-        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        let analyzer = SpeechAnalyzer(modules: [transcriber, detector])
         self.input = input.continuation
         self.events = events.continuation
         self.analyzer = analyzer
         let output = events.continuation
+        detectorReader = Task {
+            var last: Bool?
+            do {
+                for try await result in detector.results {
+                    try Task.checkCancellation()
+                    if last != result.speechDetected {
+                        last = result.speechDetected
+                        output.yield(.speechActivity(result.speechDetected))
+                    }
+                }
+            } catch {
+                if !Task.isCancelled { output.yield(.failed("本机语音检测已中断。")) }
+            }
+        }
         reader = Task {
             var confirmed = ""
             do {
@@ -301,6 +371,8 @@ enum AssistantSpeech {
 
     func cancelListening() async {
         stopAudio()
+        detectorReader?.cancel()
+        detectorReader = nil
         reader?.cancel()
         reader = nil
         events?.finish()
