@@ -2,6 +2,7 @@ import AppKit
 
 enum AssistantResult {
     case observation(String)
+    case verify(@MainActor () async throws -> AssistantVerification)
     case answer(String, String?)
     case question(String)
     case handoff
@@ -28,6 +29,7 @@ extension AssistantToolSchema {
 @MainActor
 class AssistantTools {
     weak var launcher: Launcher?
+    var ax = AssistantAX()
     static let positions: [String: WindowCommand] = ["left": .left, "right": .right, "top": .top, "bottom": .bottom,
         "top_left": .topLeft, "top_right": .topRight, "bottom_left": .bottomLeft, "bottom_right": .bottomRight, "maximize": .maximize]
     private static let commands: [String: Hit] = ["screenshot": .screenshot, "image_translation": .imageTranslation,
@@ -41,6 +43,7 @@ class AssistantTools {
         var tools: [AssistantToolSchema] = [
             .tool("finish_task", "任务完成，汇报实际结果", ["summary": string, "answer": string], required: ["summary"])
         ]
+        tools.append(.tool("ax_snapshot", "读取焦点窗口控件树，旧编号立即失效", ["app_name": string]))
         if mode != .guide {
             let names = mode == .act ? commands.keys.sorted() + ["clipboard_search", "process_lookup"] : ["process_lookup"]
             tools += [
@@ -51,6 +54,12 @@ class AssistantTools {
         }
         if mode == .act {
             tools += [
+                .tool("ax_press", "按下最新快照中的控件，完整复制标签", ["node_id": ["type": "integer"], "expected_label": string],
+                      required: ["node_id", "expected_label"]),
+                .tool("ax_set_value", "设置可写控件的值", ["node_id": ["type": "integer"],
+                      "value": ["type": ["string", "boolean", "number"]]], required: ["node_id", "value"]),
+                .tool("ax_menu_click", "按完整路径选择前台应用菜单项", ["app_name": string,
+                      "menu_path": ["type": "array", "items": string] as [String: Any]], required: ["menu_path"]),
                 .tool("open_app", "打开或激活应用", ["app_name": string], required: ["app_name"]),
                 .tool("arrange_window", "直接打开并排列指定应用窗口，省略应用时排列当前窗口",
                       ["app_name": string, "position": ["type": "string", "enum": positions.keys.sorted()] as [String: Any]],
@@ -127,6 +136,7 @@ class AssistantTools {
     func prepare(_ call: AssistantToolCall, mode: AssistantMode) async throws -> AssistantAction {
         try check()
         guard let launcher else { throw Self.invalid }
+        if call.name.hasPrefix("ax_") { return try await prepareAX(call, mode: mode) }
         let args = try Self.arguments(Arguments.self, for: call)
         switch call.name {
         case "finish_task":
@@ -190,6 +200,7 @@ class AssistantTools {
             if arrange && !AXIsProcessTrusted() { throw WindowAccess.PermissionDenied() }
             return AssistantAction(title: layout?.title ?? "打开应用", target: selected?.title ?? active?.localizedName,
                                    risk: .reversible) { [self] in
+                ax.reset()
                 let app: NSRunningApplication
                 if let selected {
                     let url = URL(fileURLWithPath: selected.path)
@@ -207,10 +218,18 @@ class AssistantTools {
                     try check(app.bundleIdentifier)
                 }
                 try check(app.bundleIdentifier)
-                try launcher.windows.run(layout, pid: app.processIdentifier)
-                try await Task.sleep(for: .milliseconds(220))
+                let pid = app.processIdentifier
+                let before = try WindowAccess(pid: pid).frame
                 try check(app.bundleIdentifier)
-                return .observation("已请求排列：\(layout.title)。" + (windows(pid: app.processIdentifier).first ?? ""))
+                try launcher.windows.run(layout, pid: pid)
+                return .verify {
+                    try await Task.sleep(for: .milliseconds(220))
+                    try self.check(app.bundleIdentifier)
+                    guard !app.isTerminated else { throw AssistantAX.stale }
+                    let after = try WindowAccess(pid: pid).frame
+                    return AssistantVerification(text: "窗口位置 \(after.integral) 目标 \(layout.title)",
+                        before: NSStringFromRect(before).hashValue, after: NSStringFromRect(after).hashValue)
+                }
             }
         default: throw Self.invalid
         }
@@ -229,5 +248,5 @@ class AssistantTools {
         }.joined(separator: "\n")
     }
 
-    func reset() {}
+    func reset() { ax.reset() }
 }

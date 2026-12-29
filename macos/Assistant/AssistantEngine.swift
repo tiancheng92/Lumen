@@ -56,6 +56,9 @@ enum RecoveryAction: Equatable, Sendable {
     @ObservationIgnored private var speech: (any AssistantSpeechEngine)?
     @ObservationIgnored private var confirmation: CheckedContinuation<Bool, Never>?
     @ObservationIgnored private var clarification = ""
+    @ObservationIgnored private var requestText = ""
+    @ObservationIgnored private var completedActions = [String]()
+    @ObservationIgnored private var currentAction: String?
 
     init(store: Store, tools: AssistantTools = AssistantTools(), session: URLSession? = nil) {
         self.store = store
@@ -88,7 +91,33 @@ enum RecoveryAction: Equatable, Sendable {
     func abort(reason: StopReason) {
         invalidate()
         clarification = ""
+        requestText = ""
+        completedActions.removeAll()
+        currentAction = nil
         state = .idle
+    }
+
+    var canTakeOver: Bool {
+        guard mode == .act else { return false }
+        switch state {
+        case .acting, .verifying, .thinking: return true
+        default: return false
+        }
+    }
+
+    func pauseByUser() {
+        guard canTakeOver else { return }
+        invalidate()
+        state = .pausedByUser(step: completedActions.count, maxSteps: config.maxSteps,
+                              reason: "检测到手动鼠标操作，已暂停控制。")
+    }
+
+    func resume() {
+        guard case .pausedByUser = state else { return }
+        let previous = completedActions.joined(separator: "，")
+        let interrupted = currentAction ?? "无"
+        submit(requestText + "\n手动接管后继续。先重新观察，不要重复已经完成的操作。" +
+            AssistantSafety.observation("已执行：\(previous)。可能中断的步骤：\(interrupted)。"))
     }
 
     func wake() {
@@ -198,6 +227,9 @@ enum RecoveryAction: Equatable, Sendable {
         let epoch = sessionEpoch
         let instruction = clarification.isEmpty ? text : clarification + "\n用户补充：" + text
         clarification = ""
+        requestText = instruction
+        completedActions = []
+        currentAction = nil
         state = .thinking(mode: mode, step: 1, maxSteps: config.maxSteps, summary: "理解指令")
         runTask = Task {
             do {
@@ -225,6 +257,7 @@ enum RecoveryAction: Equatable, Sendable {
     private func run(_ instruction: String, client: AssistantModelClient, epoch: UInt64) async throws {
         let schemas = AssistantTools.schemas(for: mode)
         var history = [AssistantMessage(.user, instruction)]
+        var verifier = AssistantVerifier()
         var steps = 0, modified = false, retried = false
         let limit = config.maxSteps
         while steps < limit {
@@ -274,7 +307,17 @@ enum RecoveryAction: Equatable, Sendable {
                     state = .acting(step: steps, maxSteps: limit, actionTitle: action.title)
                 }
                 try validate(epoch)
-                let result = try await action.perform()
+                currentAction = action.title
+                var result = try await action.perform()
+                if case .verify(let verify) = result {
+                    try validate(epoch)
+                    state = .verifying(step: steps, maxSteps: limit, actionTitle: action.title)
+                    let check = try await verify()
+                    try validate(epoch)
+                    try verifier.record(call, result: check)
+                    result = .observation((check.changed ? "已观察到变化。\n" : "未观察到变化，请核实目标或更换方式。\n") + check.text)
+                }
+                currentAction = nil
                 if case .handoff = result {
                     if epoch == sessionEpoch { abort(reason: .closed) }
                     return
@@ -283,7 +326,10 @@ enum RecoveryAction: Equatable, Sendable {
                 switch result {
                 case .observation(let observation):
                     state = .verifying(step: steps, maxSteps: limit, actionTitle: action.title)
-                    if action.risk != .readOnly { modified = true }
+                    if action.risk != .readOnly {
+                        modified = true
+                        completedActions.append(action.title + " " + (action.target ?? ""))
+                    }
                     history.append(AssistantMessage(.tool, AssistantSafety.observation(observation), replyTo: call))
                 case .question(let question):
                     clarification = instruction
@@ -294,7 +340,7 @@ enum RecoveryAction: Equatable, Sendable {
                         show("未执行任何桌面操作", answer ?? summary, steps: steps)
                     } else { show(summary, answer, steps: steps, dismiss: mode == .act && answer == nil) }
                     return
-                case .handoff: return
+                case .handoff, .verify: return
                 }
             }
         }

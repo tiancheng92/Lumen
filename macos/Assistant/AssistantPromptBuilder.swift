@@ -3,7 +3,7 @@ import Foundation
 enum AssistantPromptBuilder {
     static func prompt(mode: AssistantMode, context: String, vocab: [String]) -> String {
         let rules = switch mode {
-        case .act: "优先调用原生工具，其次辅助功能，最后视觉。多窗口按顺序分别调用 arrange_window。每步依据实际结果继续，完成所有目标才调用 finish_task。不得口头声称已执行。意图不明用 ask_user。"
+        case .act: "优先调用原生工具，其次辅助功能，最后视觉。多窗口按顺序分别调用 arrange_window。控件操作先获取 ax_snapshot，再使用最新编号和准确标签，优先设置明确的目标值。每步依据实际结果继续，完成所有目标才调用 finish_task。不得口头声称已执行。意图不明用 ask_user。"
         case .guide: "只读指导，不操作桌面。根据当前界面给出简短指引。"
         case .ask: "只读问答，按需查询，给出简明的中文答案，不操作桌面。"
         }

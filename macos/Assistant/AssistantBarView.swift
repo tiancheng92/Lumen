@@ -99,6 +99,15 @@ struct AssistantBarView: View {
 
     @ViewBuilder private var card: some View {
         switch engine.state {
+        case .pausedByUser(_, _, let reason):
+            VStack(alignment: .leading, spacing: 12) {
+                LumenStatusBanner(message: reason)
+                HStack {
+                    Spacer()
+                    Button("结束") { engine.abort(reason: .closed) }.buttonStyle(LumenButton(.secondary))
+                    Button("继续") { engine.resume() }.buttonStyle(LumenButton(.primary))
+                }
+            }
         case .awaitingConfirmation(let pending):
             VStack(alignment: .leading, spacing: 8) {
                 Label(pending.title, systemImage: "exclamationmark.shield.fill").font(.headline)

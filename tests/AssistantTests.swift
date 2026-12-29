@@ -147,6 +147,12 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     override func context() throws -> String { "测试" }
     override func prepare(_ call: AssistantToolCall, mode: AssistantMode) async throws -> AssistantAction {
         if hold { await withCheckedContinuation { delayed = $0 } }
+        if call.name == "ax_press" {
+            return AssistantAction(title: "控件", risk: .reversible) {
+                self.performed.append("press")
+                return .verify { AssistantVerification(text: "控件", before: 1, after: 1) }
+            }
+        }
         if call.name == "arrange_window" || call.name == "open_app" {
             let args = try Self.arguments(Arguments.self, for: call)
             return AssistantAction(title: "排列", risk: .reversible) {
@@ -219,7 +225,22 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
         await Task.yield()
         precondition(engine.sessionEpoch > epoch && engine.state == .idle && tools.performed.isEmpty)
     }
+    start([assistantReply([right])])
+    try await assistantWait { tools.delayed != nil }
+    engine.pauseByUser()
+    if case .pausedByUser = engine.state {} else { preconditionFailure("Mouse takeover ignored") }
+    tools.delayed?.resume()
+    tools.delayed = nil
     tools.hold = false
+    AssistantStub.replies.withLock { $0 = [assistantReply([left, finish])] }
+    engine.resume()
+    try await answer()
+    expectEqual(tools.performed, ["Chromeleft"])
+    tools.performed.removeAll()
+    let press = ("ax_press", #"{"node_id":1,"expected_label":"开关"}"#)
+    start([assistantReply([press]), assistantReply([press])])
+    try await assistantWait { if case .failed = engine.state { return true }; return false }
+    expectEqual(tools.performed, ["press", "press"])
     for mode in [AssistantMode.ask, .guide] {
         let names = AssistantTools.schemas(for: mode).map(\.name)
         precondition(!names.contains("open_app") && !names.contains("arrange_window"))
@@ -274,6 +295,7 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     for name in ["谷歌浏览器", "chrome", "gOoGle chrOME", "浏览器", "gg"] {
         expectEqual(AssistantTools.matches(name, apps: [app], options: [app.path: .init(aliases: "gg")]), [app])
     }
+    try testAssistantAX()
     try testAssistantParser()
     let connection = URLSessionConfiguration.ephemeral
     connection.protocolClasses = [AssistantStub.self]
@@ -303,4 +325,39 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
         expectEqual(try Search.query(term, scope: .commands, limit: 1, ticket: 0).first, .assistant)
     }
     print("Assistant settings, model isolation, SSE, permissions, tool routing, speech and cancellation OK")
+}
+
+private func testAssistantAX() throws {
+    precondition(AssistantSafety.secureNode(["AXTextField", "AXSecureTextField"]))
+    precondition(AssistantSafety.secureNode(["AXGroup", "API Key"]))
+    precondition(!AssistantSafety.secureNode(["AXCheckBox", "自动调节亮度"]))
+    for bundle in ["com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "dev.warp.Warp-Stable",
+                   "org.alacritty", "net.kovidgoyal.kitty", "org.wezfurlong.wezterm"] {
+        expectEqual(try AssistantSafety.controlRisk(bundle: bundle, label: "输入", context: "", input: "text"), .high)
+    }
+    expectEqual(try AssistantSafety.controlRisk(bundle: "app", label: "显示器", context: ""), .reversible)
+    expectEqual(try AssistantSafety.controlRisk(bundle: "app", label: "同意", context: "永久删除"), .high)
+    assistantRejects { _ = try AssistantSafety.controlRisk(bundle: "com.apple.systempreferences", label: "Lumen", context: "辅助功能") }
+    var ax = AssistantAX()
+    let target = AssistantAX.Target(pid: 1, bundle: "app", name: "样例")
+    let bounds = CGRect(x: 5, y: 5, width: 300, height: 400)
+    let node = AssistantAX.Node(path: [0], role: "AXCheckBox", label: "亮度", context: "", frame: bounds,
+                                enabled: true, value: "0")
+    let snapshot = AssistantAX.Snapshot(target: target, window: 1, title: "显示器", bounds: bounds, nodes: [node])
+    let first = ax.replace(with: snapshot)
+    precondition(first.contains("[#1]") && first.contains("亮度"))
+    expectEqual(try ax.resolve(1, label: "亮度"), node)
+    assistantRejects { _ = try ax.resolve(1, label: "删除") }
+    let second = ax.replace(with: snapshot)
+    precondition(second.contains("[#1001]"))
+    assistantRejects { _ = try ax.resolve(1, label: "亮度") }
+    ax.reset()
+    assistantRejects { _ = try ax.resolve(1001, label: nil) }
+    var motion = AssistantMouseMovement()
+    precondition(!motion.accept(dx: 80, dy: 20, click: true, time: 0, tag: AssistantGuard.marker))
+    precondition(!motion.accept(dx: 20, dy: 0, click: false, time: 0.1, tag: 0))
+    precondition(!motion.accept(dx: 10, dy: 0, click: false, time: 0.5, tag: 0))
+    precondition(!motion.accept(dx: 14, dy: 0, click: false, time: 0.6, tag: 0))
+    precondition(motion.accept(dx: 0, dy: 1, click: false, time: 0.7, tag: 0))
+    precondition(motion.accept(dx: 0, dy: 0, click: true, time: 1, tag: 0))
 }
