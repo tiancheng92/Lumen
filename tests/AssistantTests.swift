@@ -147,6 +147,18 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     override func context() throws -> String { "测试" }
     override func prepare(_ call: AssistantToolCall, mode: AssistantMode) async throws -> AssistantAction {
         if hold { await withCheckedContinuation { delayed = $0 } }
+        if call.name == "vision_capture" {
+            return AssistantAction(title: "模拟看屏") {
+                self.performed.append("capture")
+                return .image("截图", Data([1, 2, 3]))
+            }
+        }
+        if call.name == "guide_annotate" {
+            return AssistantAction(title: "模拟标注") {
+                self.performed.append("guide")
+                return .observation("已标注")
+            }
+        }
         if call.name == "ax_press" {
             return AssistantAction(title: "控件", risk: .reversible) {
                 self.performed.append("press")
@@ -249,6 +261,18 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
         try await assistantWait { if case .failed = engine.state { return true }; return false }
         precondition(locked == 1)
     }
+    let capture = ("vision_capture", #"{"scope":"focused_window"}"#)
+    let guide = ("guide_annotate", #"{"style":"ring","target":{"x":12,"y":86},"label":"示例"}"#)
+    engine.select(.guide)
+    tools.performed.removeAll()
+    start([assistantReply([capture]), assistantReply([guide, finish])])
+    try await answer()
+    expectEqual(tools.performed, ["capture", "guide"])
+    engine.select(.ask)
+    tools.performed.removeAll()
+    start(Array(repeating: assistantReply([capture]), count: 5))
+    try await assistantWait { if case .failed = engine.state { return true }; return false }
+    expectEqual(tools.performed, Array(repeating: "capture", count: 4))
     engine.abort(reason: .closed)
 }
 
@@ -295,6 +319,7 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     for name in ["谷歌浏览器", "chrome", "gOoGle chrOME", "浏览器", "gg"] {
         expectEqual(AssistantTools.matches(name, apps: [app], options: [app.path: .init(aliases: "gg")]), [app])
     }
+    try testAssistantVision()
     try testAssistantAX()
     try testAssistantParser()
     let connection = URLSessionConfiguration.ephemeral
@@ -360,4 +385,56 @@ private func testAssistantAX() throws {
     precondition(!motion.accept(dx: 14, dy: 0, click: false, time: 0.6, tag: 0))
     precondition(motion.accept(dx: 0, dy: 1, click: false, time: 0.7, tag: 0))
     precondition(motion.accept(dx: 0, dy: 0, click: true, time: 1, tag: 0))
+}
+
+@MainActor private func testAssistantVision() throws {
+    for scale in [CGFloat(1), 2] {
+        for origin in [CGPoint.zero, CGPoint(x: -1280, y: -800), CGPoint(x: 1280, y: 150)] {
+            let bounds = CGRect(origin: origin, size: CGSize(width: 1280, height: 800))
+            let transform = AssistantCoordinateTransform(quartzRect: bounds,
+                pixels: CGSize(width: 1280 * scale, height: 800 * scale), primaryHeight: 900)
+            if scale == 2 { expectEqual(transform.imageSize, CGSize(width: 2048, height: 1280)) }
+            let normal = CGPoint(x: 250, y: 700)
+            let point = try transform.checkedPoint(normal)
+            expectEqual(point, CGPoint(x: origin.x + 320, y: origin.y + 560))
+            expectEqual(transform.normalized(point), normal)
+            let local = transform.appKit(point, origin: origin)
+            expectEqual(transform.quartzFromAppKit(local, origin: origin), point)
+            expectEqual(transform.pixel(point).x, transform.imageSize.width / 4)
+            expectEqual(transform.quartz(CGPoint(x: -1, y: 1001)), CGPoint(x: bounds.minX, y: bounds.maxY))
+            assistantRejects { _ = try transform.checkedPoint(CGPoint(x: -1, y: 1001)) }
+            precondition(AssistantCoordinateTransform.unchanged(bounds, bounds.offsetBy(dx: 4, dy: -4)))
+            precondition(!AssistantCoordinateTransform.unchanged(bounds, bounds.offsetBy(dx: 5, dy: 0)))
+        }
+    }
+    let context = CGContext(data: nil, width: 128, height: 128, bitsPerComponent: 8, bytesPerRow: 128,
+        space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+    let first = try AssistantFrameDiff(context.makeImage()!)
+    expectEqual(first.mad(first), 0)
+    context.setFillColor(gray: 1, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: 64, height: 128))
+    let second = try AssistantFrameDiff(context.makeImage()!)
+    precondition(first.mad(second) > 120)
+    let readOnly = ["open_app", "arrange_window", "ax_set_value", "ax_press", "ax_menu_click", "vision_click",
+                    "vision_hotkey", "vision_scroll", "vision_type_text"]
+    for mode in [AssistantMode.guide, .ask] {
+        let schemas = AssistantTools.schemas(for: mode)
+        precondition(Set(schemas.map(\.name)).isDisjoint(with: readOnly))
+        precondition(schemas.contains { $0.name == "guide_annotate" } == (mode == .guide))
+        for schema in schemas { _ = try JSONSerialization.jsonObject(with: schema.parametersJSON) }
+    }
+    for (key, mods) in [("q", ["cmd"]), ("delete", ["cmd"]), ("return", ["cmd"]), ("c", ["ctrl"])] {
+        let shortcut = try AssistantVision.ShortcutInput(key: key, modifiers: mods)
+        precondition(shortcut.high)
+    }
+    for bundle in AssistantSafety.sensitive { precondition(AssistantVision.excluded(pid: 1, bundle: bundle)) }
+    precondition(AssistantVision.excluded(pid: getpid(), bundle: "app"))
+    var image = AssistantMessage(.user, "画面")
+    image.parts.append(.image(data: Data([1, 2, 3]), mimeType: "image/jpeg"))
+    precondition(image.hasImage)
+    let json = try image.json()
+    let content = json["content"] as! [[String: Any]]
+    expectEqual((content.last?["image_url"] as? [String: String])?["url"], "data:image/jpeg;base64,AQID")
+    image.releaseImage()
+    precondition(!image.hasImage)
 }

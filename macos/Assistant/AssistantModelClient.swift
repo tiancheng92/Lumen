@@ -29,6 +29,12 @@ struct AssistantMessage: Equatable, Sendable {
         toolName = replyTo?.name
     }
 
+    var hasImage: Bool { parts.contains { if case .image = $0 { return true }; return false } }
+
+    mutating func releaseImage() {
+        parts = [.text("[上一轮窗口截图已释放]")]
+    }
+
     func json() throws -> [String: Any] {
         var object: [String: Any] = ["role": role.rawValue]
         if parts.count == 1, case .text(let text) = parts[0] {

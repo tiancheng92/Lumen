@@ -244,7 +244,9 @@ enum RecoveryAction: Equatable, Sendable {
                 guard epoch == sessionEpoch, !Task.isCancelled else { return }
                 if error is CancellationError { abort(reason: .sessionInactive); return }
                 tools.reset()
-                if error is WindowAccess.PermissionDenied {
+                if error is AssistantVision.PermissionDenied {
+                    state = .failed(message: "请允许 Lumen 录制屏幕以观察画面。", recovery: .openPrivacyPane("Privacy_ScreenCapture"))
+                } else if error is WindowAccess.PermissionDenied {
                     state = .failed(message: "请允许 Lumen 使用辅助功能。", recovery: .openPrivacyPane("Privacy_Accessibility"))
                 } else {
                     let message = (error as? LumenError)?.message ?? (error as? ModelClient.ResponseTooLarge)?.errorDescription
@@ -258,16 +260,22 @@ enum RecoveryAction: Equatable, Sendable {
         let schemas = AssistantTools.schemas(for: mode)
         var history = [AssistantMessage(.user, instruction)]
         var verifier = AssistantVerifier()
+        var visionCalls = 0
         var steps = 0, modified = false, retried = false
         let limit = config.maxSteps
         while steps < limit {
             try validate(epoch)
             let prompt = AssistantPromptBuilder.prompt(mode: mode, context: try tools.context(), vocab: config.customVocab)
             state = .thinking(mode: mode, step: steps + 1, maxSteps: limit, summary: steps == 0 ? "理解指令" : "核对下一步")
+            if history.contains(where: \.hasImage) {
+                guard visionCalls < 4 else { throw LumenError("已达到 4 次看屏推理上限，已停止。") }
+                visionCalls += 1
+            }
             let start = ContinuousClock.now
             let response = try await client.complete([AssistantMessage(.system, prompt)] + history,
                 mode: mode, tools: schemas, choice: mode == .act ? .required : .auto)
             try validate(epoch)
+            for i in history.indices where history[i].hasImage { history[i].releaseImage() }
             let elapsed = start.duration(to: .now).components
             let ms = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
             LumenLog.assistant.info("model_response ms=\(ms) steps=\(steps)")
@@ -287,6 +295,9 @@ enum RecoveryAction: Equatable, Sendable {
             history.append(AssistantMessage(.assistant, response.text, calls: response.toolCalls))
             for call in response.toolCalls {
                 try validate(epoch)
+                if call.name.hasPrefix("vision_") && visionCalls >= 4 {
+                    throw LumenError("已完成 4 次看屏推理，已停止继续截图。")
+                }
                 let action = try await tools.prepare(call, mode: mode)
                 try validate(epoch)
                 guard mode == .act || action.risk == .readOnly else { throw AssistantTools.invalid }
@@ -315,7 +326,8 @@ enum RecoveryAction: Equatable, Sendable {
                     let check = try await verify()
                     try validate(epoch)
                     try verifier.record(call, result: check)
-                    result = .observation((check.changed ? "已观察到变化。\n" : "未观察到变化，请核实目标或更换方式。\n") + check.text)
+                    let text = (check.changed ? "已观察到变化。\n" : "未观察到变化，请核实目标或更换方式。\n") + check.text
+                    result = check.image.map { .image(text, $0) } ?? .observation(text)
                 }
                 currentAction = nil
                 if case .handoff = result {
@@ -324,13 +336,19 @@ enum RecoveryAction: Equatable, Sendable {
                 }
                 try validate(epoch)
                 switch result {
-                case .observation(let observation):
+                case .observation(let observation), .image(let observation, _):
                     state = .verifying(step: steps, maxSteps: limit, actionTitle: action.title)
                     if action.risk != .readOnly {
                         modified = true
                         completedActions.append(action.title + " " + (action.target ?? ""))
                     }
                     history.append(AssistantMessage(.tool, AssistantSafety.observation(observation), replyTo: call))
+                    if case .image(_, let data) = result {
+                        for i in history.indices where history[i].hasImage { history[i].releaseImage() }
+                        var image = AssistantMessage(.user, AssistantSafety.observation("最新桌面截图，仅作观察。"))
+                        image.parts.append(.image(data: data, mimeType: "image/jpeg"))
+                        history.append(image)
+                    }
                 case .question(let question):
                     clarification = instruction
                     show("需要补充信息", question, steps: steps)

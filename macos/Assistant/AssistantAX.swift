@@ -385,6 +385,7 @@ extension AssistantTools {
                                reason: "此控件或输入可能提交数据、影响系统或执行不可撤销的操作。") { [self] in
             try checkFront(target)
             ax.reset()
+            lastFrame = nil
             try await perform()
             try checkFront(target)
             return .verify {

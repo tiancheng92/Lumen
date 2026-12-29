@@ -2,6 +2,7 @@ import AppKit
 
 enum AssistantResult {
     case observation(String)
+    case image(String, Data)
     case verify(@MainActor () async throws -> AssistantVerification)
     case answer(String, String?)
     case question(String)
@@ -30,6 +31,8 @@ extension AssistantToolSchema {
 class AssistantTools {
     weak var launcher: Launcher?
     var ax = AssistantAX()
+    var lastFrame: AssistantVision.Frame?
+    let overlay = AssistantOverlay()
     static let positions: [String: WindowCommand] = ["left": .left, "right": .right, "top": .top, "bottom": .bottom,
         "top_left": .topLeft, "top_right": .topRight, "bottom_left": .bottomLeft, "bottom_right": .bottomRight, "maximize": .maximize]
     private static let commands: [String: Hit] = ["screenshot": .screenshot, "image_translation": .imageTranslation,
@@ -65,6 +68,32 @@ class AssistantTools {
                       ["app_name": string, "position": ["type": "string", "enum": positions.keys.sorted()] as [String: Any]],
                       required: ["position"]),
                 .tool("ask_user", "请用户补充必要信息", ["question": string], required: ["question"])
+            ]
+        }
+        let number: [String: Any] = ["type": "number", "minimum": 0, "maximum": 1000]
+        let integer = ["type": "integer"]
+        tools.append(.tool("vision_capture", "按需观察画面，优先前台单窗口。使用截图左上原点归一化坐标 0 至 1000。",
+            ["scope": ["type": "string", "enum": ["focused_window", "active_display"]] as [String: Any],
+             "app_name": string], required: ["scope"]))
+        if mode == .guide {
+            let region: [String: Any] = ["type": "object", "properties": ["x": number, "y": number, "width": number, "height": number],
+                                          "required": ["x", "y"]]
+            tools.append(.tool("guide_annotate", "在最新截图目标中心标注，不点击", ["target": region, "label": string,
+                "style": ["type": "string", "enum": ["ring", "box", "arrow"]] as [String: Any]],
+                required: ["target", "style", "label"]))
+        }
+        if mode == .act {
+            tools += [
+                .tool("vision_click", "点击最新截图中的控件中心", ["x": number, "y": number, "target_desc": string,
+                    "clicks": ["type": "integer", "enum": [1, 2]] as [String: Any],
+                    "button": ["type": "string", "enum": ["left", "right"]] as [String: Any]],
+                    required: ["x", "y", "target_desc", "clicks", "button"]),
+                .tool("vision_scroll", "在截图中的位置滚动像素", ["x": number, "y": number, "delta_x": integer,
+                    "delta_y": integer], required: ["x", "y", "delta_x", "delta_y"]),
+                .tool("vision_type_text", "在已聚焦的控件输入单行文字", ["text": string, "submit": ["type": "boolean"]], required: ["text"]),
+                .tool("vision_hotkey", "按下快捷键", ["key": string, "modifiers": ["type": "array",
+                    "items": ["type": "string", "enum": ["cmd", "opt", "ctrl", "shift"]] as [String: Any]] as [String: Any]],
+                    required: ["key", "modifiers"])
             ]
         }
         return tools
@@ -136,6 +165,9 @@ class AssistantTools {
     func prepare(_ call: AssistantToolCall, mode: AssistantMode) async throws -> AssistantAction {
         try check()
         guard let launcher else { throw Self.invalid }
+        if call.name.hasPrefix("vision_") || call.name == "guide_annotate" {
+            return try await prepareVision(call, mode: mode)
+        }
         if call.name.hasPrefix("ax_") { return try await prepareAX(call, mode: mode) }
         let args = try Self.arguments(Arguments.self, for: call)
         switch call.name {
@@ -201,6 +233,7 @@ class AssistantTools {
             return AssistantAction(title: layout?.title ?? "打开应用", target: selected?.title ?? active?.localizedName,
                                    risk: .reversible) { [self] in
                 ax.reset()
+                lastFrame = nil
                 let app: NSRunningApplication
                 if let selected {
                     let url = URL(fileURLWithPath: selected.path)
@@ -248,5 +281,9 @@ class AssistantTools {
         }.joined(separator: "\n")
     }
 
-    func reset() { ax.reset() }
+    func reset() {
+        ax.reset()
+        lastFrame = nil
+        overlay.clear()
+    }
 }
