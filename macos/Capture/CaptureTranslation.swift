@@ -20,6 +20,7 @@ struct CaptureTranslation: Sendable {
         let cells: [Cell]
     }
     let target: String
+    let model: String
     private let client: ModelClient
 
     init(store: Store) throws {
@@ -27,7 +28,7 @@ struct CaptureTranslation: Sendable {
             throw LumenError("请在「设置 → 翻译」中保存常用语言。")
         }
         target = pair.first
-        client = try store.translationClient()
+        (client, model) = try store.translationModel()
     }
 
     static func recognize(_ image: CGImage) async throws -> [Block] {

@@ -28,6 +28,7 @@ struct AssistantSettings<ShortcutRow: View>: View {
             SettingsSection(title: "桌面助手", topSpacing: 0) {
                 Toggle(isOn: Binding(get: { engine.config.enabled }, set: enable)) {
                     settingsCaption("启用桌面助手", "按需唤起。按 Esc 停止操作，关闭悬浮条清空会话。")
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }.toggleStyle(.switch).frame(minHeight: 60)
                 Divider()
                 shortcut.disabled(!engine.config.enabled)
@@ -84,7 +85,9 @@ struct AssistantSettings<ShortcutRow: View>: View {
     private var speechCard: some View {
         SettingsSection(title: "语音识别") {
             if #available(macOS 26, *) {
-                Toggle("启用语音输入", isOn: setting(\.voiceEnabled)).toggleStyle(.switch).frame(minHeight: 48)
+                Toggle(isOn: setting(\.voiceEnabled)) {
+                    Text("启用语音输入").frame(maxWidth: .infinity, alignment: .leading)
+                }.toggleStyle(.switch).frame(minHeight: 48)
                 Picker("识别语言", selection: setting(\.speechLocale)) {
                     Text("简体中文 · 中英混说").tag("zh_CN")
                     Text("繁体中文").tag("zh_TW")

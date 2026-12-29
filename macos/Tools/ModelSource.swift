@@ -2,12 +2,10 @@ import Foundation
 
 struct ModelSource: Identifiable, Equatable, Sendable {
     static let original = "model"
-    var id: String
-    var title: String
-    var url: String
-    var model: String
-    var models: [String]
-    var hasKey: Bool
+    let id: String
+    let title: String
+    let url: String
+    let hasKey: Bool
 
     static func suggestedName(_ address: String) -> String {
         guard let url = URL(string: address), let host = url.host()?.lowercased() else { return "" }
@@ -24,21 +22,12 @@ struct ModelSource: Identifiable, Equatable, Sendable {
         default: return host
         }
     }
-
-    var choices: [ModelChoice] {
-        var seen = Set<String>()
-        return ([model] + models).compactMap { name in
-            guard !name.isEmpty, seen.insert(name).inserted else { return nil }
-            return ModelChoice(source: id, title: title, model: name)
-        }
-    }
 }
 
-struct ModelChoice: Hashable, Sendable {
-    let source: String
-    let title: String
+struct ModelChoice: Equatable, Sendable {
+    let source: ModelSource
     let model: String
-    var displayName: String { title + "/" + model }
+    var displayName: String { source.title + "/" + model }
 }
 
 enum ModelUsage { case translation, assistant }

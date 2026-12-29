@@ -48,8 +48,8 @@ enum SettingsPage: String, CaseIterable {
         case .clipboard: "记录上限、保留时间与浏览样式"
         case .capture: "截图、录屏与文字识别快捷键"
         case .translation: "画框翻译、目标语言与模型"
-        case .assistant: "语音输入、本机模型与桌面操作权限"
-        case .model: "管理 OpenAI 兼容来源与模型"
+        case .assistant: "语音输入、助手模型与桌面操作权限"
+        case .model: "管理 OpenAI 兼容来源和连接信息"
         case .passwords: "管理可用于搜索的 1Password 账户"
         case .cloudMusic: "账号登录、音质规格与桌面字幕"
         }

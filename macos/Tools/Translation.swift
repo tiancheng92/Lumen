@@ -236,10 +236,11 @@ struct TranslationView: View {
         reset()
         do {
             let store = panel.launcher.store
-            guard try store.selectedModel(.translation)?.displayName == model else {
+            let selection = try store.translationModel()
+            guard selection.displayName == model else {
                 throw LumenError("翻译模型已更改，请重新打开翻译。")
             }
-            let client = try store.translationClient()
+            let client = selection.client
             let instruction = TranslationLanguages.instruction(source: source, target: language)
             request = Task { [input] in
                 do {

@@ -15,6 +15,7 @@ final class PinText: ImageAnalysisOverlayViewDelegate {
     private var work: Task<Void, Never>?
     private var hiding: Task<Void, Never>?
     private(set) var status = ""
+    private(set) var translationModel = ""
     private(set) var text = ""
     private(set) var error: String?
     private(set) var showingOriginal = false
@@ -78,6 +79,7 @@ final class PinText: ImageAnalysisOverlayViewDelegate {
                     return
                 }
                 let translator = try CaptureTranslation(store: store)
+                translationModel = translator.model
                 let language = TranslationLanguages.name(translator.target)
                 let blocks = try await CaptureTranslation.recognize(original)
                 try Task.checkCancellation()
@@ -263,8 +265,12 @@ private struct PinTextBar: View {
                     .buttonStyle(LumenButton(.primary)).controlSize(.small)
             } else if model.ready {
                 Image(systemName: "character.bubble.fill").foregroundStyle(LumenStyle.accent)
-                Text(model.showingOriginal ? "原图" : model.hasSelection ? "⌘C 复制所选" : model.status)
-                    .fontWeight(.medium).lineLimit(1)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(model.showingOriginal ? "原图" : model.hasSelection ? "⌘C 复制所选" : model.status)
+                        .fontWeight(.medium).lineLimit(1)
+                    Text(verbatim: model.translationModel).font(.caption2).foregroundStyle(LumenStyle.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }.help(model.translationModel)
                 Spacer(minLength: 4)
                 Button(model.toggleTitle, action: model.toggle)
                     .buttonStyle(LumenButton(.secondary)).controlSize(.small).help("切换原图和译图  空格")
@@ -281,7 +287,8 @@ private struct PinTextBar: View {
                     }
             } else {
                 ProgressView().controlSize(.small)
-                Text(model.status).foregroundStyle(LumenStyle.secondary)
+                Text(model.translationModel.isEmpty ? model.status : model.status + " · " + model.translationModel)
+                    .foregroundStyle(LumenStyle.secondary).lineLimit(1).truncationMode(.middle).help(model.translationModel)
                 Spacer(minLength: 4)
             }
             Divider().frame(height: 16).opacity(0.6)

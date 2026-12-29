@@ -9,11 +9,14 @@ import AppKit
         _ = try CaptureTranslation(store: store)
         preconditionFailure("Missing translation model")
     } catch is LumenError {}
-    try store.saveModel(url: "http://127.0.0.1:1", name: "test", key: "")
+    try store.saveSource(id: nil, title: "本地", url: "http://127.0.0.1:1", key: "")
+    let source = try store.modelSources()[0]
+    try store.selectModel(ModelChoice(source: source, model: "test"), for: .translation)
     for pair in ["zh:en", "ja:fr", "en:zh"] {
         try store.set("translation_languages", pair)
         let translator = try CaptureTranslation(store: store)
         precondition(translator.target == String(pair.prefix(2)))
+        expectEqual(translator.model, "本地/test")
     }
 
     let ordered = try CaptureTranslation.decode("```json\n{\"1\":\"世界\", \"0\":\"你好\"}\n```", count: 2)

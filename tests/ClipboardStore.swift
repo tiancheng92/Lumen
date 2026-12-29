@@ -34,7 +34,7 @@ import SQLite3
 
     let url = "https://offline.invalid/v1"
     let token = UUID().uuidString
-    try store.saveModel(url: url, name: "local", key: token)
+    try store.saveSource(id: nil, title: "local", url: url, key: token)
     let modelKey = try reopen().modelKey()
     precondition(modelKey == token && requests.isEmpty)
     let path = root.appendingPathComponent("Lumen.sqlite3")
@@ -102,7 +102,7 @@ import SQLite3
     let legacyModel = try store.hasLegacyModelKey()
     precondition(pending.isEmpty && legacyFound && legacyModel)
     mustFail { _ = try store.modelKey() }
-    mustFail { try store.saveModel(url: url, name: "bad", key: "") }
+    mustFail { try store.saveSource(id: ModelSource.original, title: "bad", url: url, key: "") }
     precondition(requests.isEmpty && localKeys().isEmpty)
 
     var attributes = try JSONSerialization.jsonObject(with: JSONEncoder().encode(clip)) as! [String: Any]
@@ -219,23 +219,23 @@ import SQLite3
     mustFail { try store.saveClip(other, removing: [clip.id]) }
     let kept = try reopen().loadClips()
     precondition(kept.count == 1 && kept[0].id == clip.id)
-    mustFail { try store.saveModel(url: "https://other.invalid", name: "other", key: "") }
+    mustFail { try store.saveSource(id: ModelSource.original, title: "other", url: "https://other.invalid", key: "") }
     let oldURL = try store.get("model_url")
-    let oldName = try store.get("model_name")
+    let oldName = try store.get("model_source_name")
     let oldKey = try store.modelKey()
     precondition(oldURL == url && oldName == "local" && oldKey == token)
     precondition(sqlite3_exec(db, "DROP TRIGGER fail_model; DROP TRIGGER fail_clip", nil, nil, nil) == SQLITE_OK)
-    try store.saveModel(url: url, name: "local", key: "")
+    try store.saveSource(id: ModelSource.original, title: "local", url: url, key: "")
     try store.removeClips([UUID(), clip.id])
     let empty = try reopen().loadClips()
     let cleared = try store.modelKey()
     precondition(empty.isEmpty && cleared.isEmpty && requests.isEmpty)
 
-    try store.saveModel(url: url, name: "local", key: token)
+    try store.saveSource(id: ModelSource.original, title: "local", url: url, key: token)
     precondition(sqlite3_exec(db, "DELETE FROM local_keys WHERE account='model'", nil, nil, nil) == SQLITE_OK)
     let replacement = UUID().uuidString
-    try store.saveModel(url: url, name: "local", key: replacement, replacingLegacy: true)
+    try store.saveSource(id: ModelSource.original, title: "local", url: url, key: replacement, replacingLegacy: true)
     let replaced = try reopen().modelKey()
     precondition(replaced == replacement && requests.isEmpty)
-    mustFail { try store.saveModel(url: url, name: "stale", key: "", replacingLegacy: true) }
+    mustFail { try store.saveSource(id: ModelSource.original, title: "stale", url: url, key: "", replacingLegacy: true) }
 }
