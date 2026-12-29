@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Carbon.HIToolbox
 import SQLite3
 import os
@@ -174,6 +175,20 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
 }
 
 @MainActor private func testSpeechPreview(_ engine: AssistantEngine) async throws {
+    for response in [true, false] {
+        var prompts = 0
+        let allowed = await AssistantMicrophone.requestAccess(status: .notDetermined) {
+            prompts += 1
+            return response
+        }
+        precondition(prompts == 1 && allowed == response)
+    }
+    for status in [AVAuthorizationStatus.authorized, .denied, .restricted] {
+        let allowed = await AssistantMicrophone.requestAccess(status: status) {
+            preconditionFailure("Repeated an existing microphone authorization decision")
+        }
+        expectEqual(allowed, status == .authorized)
+    }
     let test = engine.speechTest
     let mic = AssistantTestSpeech()
     test.start(using: mic, locale: "zh_CN", microphoneUID: "airpods-fixture")

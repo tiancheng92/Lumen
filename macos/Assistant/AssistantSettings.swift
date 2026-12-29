@@ -20,7 +20,8 @@ struct AssistantSettings<ShortcutRow: View>: View {
     @State private var progress: Progress?
     @State private var download: Task<Void, Never>?
     @State private var microphones = [AssistantMicrophone]()
-    @State private var mic = false
+    @State private var mic = AVAuthorizationStatus.notDetermined
+    @State private var requestingMic = false
     @State private var ax = false
     @State private var screen = false
 
@@ -66,14 +67,14 @@ struct AssistantSettings<ShortcutRow: View>: View {
             vocab = config.customVocab.joined(separator: "\n")
             refreshPermissions()
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshPermissions() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            if note.object is SettingsWindow { refreshPermissions() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
             if note.object is SettingsWindow, engine.speechTest.phase == .listening { engine.speechTest.reset() }
         }
         .task(id: engine.config.speechLocale) { await refreshSpeech() }
-        .onChange(of: engine.speechTest.phase) { _, _ in
-            mic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-        }
+        .onChange(of: engine.speechTest.phase) { _, _ in refreshMicrophone() }
         .onDisappear { engine.speechTest.reset(); download?.cancel(); progress?.cancel() }
     }
 
@@ -107,6 +108,7 @@ struct AssistantSettings<ShortcutRow: View>: View {
                 Divider()
                 if case .available = speech {
                     AssistantSpeechTestRow(engine: engine, availability: speech)
+                        .disabled(requestingMic)
                 } else {
                     HStack {
                         Text(speech.message).font(.caption).foregroundStyle(LumenStyle.secondary)
@@ -126,7 +128,7 @@ struct AssistantSettings<ShortcutRow: View>: View {
                     }.frame(minHeight: 44)
                 }
                 Divider()
-                permission("麦克风", "仅收音时使用，录音不保存。", mic, "Privacy_Microphone")
+                microphonePermission
             } else { settingsNotice(speech.message, kind: .info).padding(.vertical, 14) }
         }
     }
@@ -156,6 +158,31 @@ struct AssistantSettings<ShortcutRow: View>: View {
         }
     }
 
+    private var microphonePermission: some View {
+        let needsRequest = mic == .notDetermined
+        let badge = switch mic {
+        case .notDetermined: "未申请"
+        case .denied: "已拒绝"
+        case .restricted: "受限制"
+        default: "未授权"
+        }
+        return settingsPermissionRow(
+            title: "麦克风",
+            detail: needsRequest ? "申请权限不会开始收音。" : "仅收音时使用，录音不保存。",
+            granted: mic == .authorized, deniedText: requestingMic ? "等待授权" : badge,
+            actionTitle: needsRequest ? "请求授权…" : "系统设置…"
+        ) {
+            guard needsRequest else { AssistantSettingsLinks.open("Privacy_Microphone"); return }
+            guard !requestingMic, SessionActivity.current.active else { return }
+            requestingMic = true
+            Task {
+                _ = await AssistantMicrophone.requestAccess()
+                requestingMic = false
+                refreshMicrophone()
+            }
+        }.disabled(requestingMic || engine.speechTest.active)
+    }
+
     private func permission(_ title: String, _ detail: String, _ granted: Bool, _ pane: String) -> some View {
         settingsPermissionRow(title: title, detail: detail, granted: granted, actionTitle: "系统设置…") {
             AssistantSettingsLinks.open(pane)
@@ -164,10 +191,19 @@ struct AssistantSettings<ShortcutRow: View>: View {
 
     private func refreshPermissions() {
         if #available(macOS 26, *) { microphones = AssistantMicrophone.inputs() }
-        mic = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
-        if mic, speech == .microphoneDenied { speech = .available(locale: engine.config.speechLocale) }
+        refreshMicrophone()
         ax = AXIsProcessTrusted()
         screen = CGPreflightScreenCaptureAccess()
+    }
+
+    private func refreshMicrophone() {
+        mic = AVCaptureDevice.authorizationStatus(for: .audio)
+        if mic == .denied || mic == .restricted {
+            if case .available = speech { speech = .microphoneDenied }
+        } else if speech == .microphoneDenied {
+            engine.speechTest.reset()
+            speech = .available(locale: engine.config.speechLocale)
+        }
     }
 
     private func refreshSpeech() async {

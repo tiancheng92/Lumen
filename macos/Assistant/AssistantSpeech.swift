@@ -8,6 +8,14 @@ struct AssistantMicrophone: Identifiable, Sendable {
     let name: String
     let deviceID: AudioDeviceID
 
+    @MainActor static func requestAccess(
+        status: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .audio),
+        request: () async -> Bool = { await AVCaptureDevice.requestAccess(for: .audio) }
+    ) async -> Bool {
+        guard status == .notDetermined else { return status == .authorized }
+        return await request()
+    }
+
     @available(macOS 26, *)
     static func inputs() -> [Self] {
         let devices = (try? AudioHardwareSystem.shared.devices) ?? []
@@ -203,10 +211,8 @@ enum AssistantSpeech {
         let ready = await availability(locale: locale)
         guard case .available(let identifier) = ready else { throw LumenError(ready.message) }
         try Task.checkCancellation()
-        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
-            guard await AVCaptureDevice.requestAccess(for: .audio) else {
-                throw LumenError(AssistantSpeechAvailability.microphoneDenied.message)
-            }
+        guard await AssistantMicrophone.requestAccess() else {
+            throw LumenError(AssistantSpeechAvailability.microphoneDenied.message)
         }
         try Task.checkCancellation()
         let selected = try AssistantMicrophone.preferred(microphoneUID, in: AssistantMicrophone.inputs())

@@ -9,8 +9,8 @@
     <key>CFBundleExecutable</key><string>Lumen</string>
     <key>CFBundleIconFile</key><string>Lumen.icns</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.49.0</string>
-    <key>CFBundleVersion</key><string>187</string>
+    <key>CFBundleShortVersionString</key><string>0.49.1</string>
+    <key>CFBundleVersion</key><string>188</string>
     <key>NSAudioCaptureUsageDescription</key><string>仅在开启动态壁纸音乐频谱时，实时分析系统播放的声音。只向壁纸提供频谱数据，不保存录音。</string>
     <key>NSMicrophoneUsageDescription</key><string>录屏开启麦克风时采集系统默认输入。桌面助手和语音测试使用所选麦克风，在本机转写，不保存录音。</string>
     <key>NSSpeechRecognitionUsageDescription</key><string>使用 macOS 设备端语音识别将语音指令转为文字，音频仅在本机处理。</string>
