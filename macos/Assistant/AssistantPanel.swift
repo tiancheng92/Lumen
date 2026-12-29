@@ -89,6 +89,7 @@ import Carbon.HIToolbox
 extension AssistantState {
     var panelSize: CGSize {
         switch self {
+        case .listening(_, let text, _) where !text.isEmpty: CGSize(width: 460, height: 112)
         case .awaitingConfirmation: CGSize(width: 520, height: 252)
         case .showingAnswer: CGSize(width: 520, height: 300)
         case .failed, .pausedByUser: CGSize(width: 520, height: 186)

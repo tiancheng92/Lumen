@@ -48,7 +48,10 @@ struct AssistantBarView: View {
 
     private var mark: some View {
         let busy = !canSwitch && engine.state != .idle
+        let level: Float = if case .listening(_, _, let level) = engine.state { level } else { 0 }
         return Image(nsImage: LumenMark.template(size: 23)).foregroundStyle(LumenStyle.spectrum)
+            .scaleEffect(reduceMotion ? 1 : 1 + CGFloat(level) * 0.15)
+            .animation(reduceMotion ? nil : .linear(duration: 0.06), value: level)
             .rotationEffect(.degrees(busy && !reduceMotion ? 360 : 0))
             .animation(busy && !reduceMotion ? .linear(duration: 2).repeatForever(autoreverses: false) : nil, value: busy)
             .accessibilityHidden(true)
@@ -74,7 +77,7 @@ struct AssistantBarView: View {
                         Capsule().fill(LumenStyle.spectrum).frame(width: 3, height: 4 + scale * CGFloat(level))
                     }
                 }.animation(reduceMotion ? nil : .linear(duration: 0.06), value: level).accessibilityHidden(true)
-                Text(verbatim: text.isEmpty ? "请说话…" : text).lineLimit(2).truncationMode(.head)
+                Text(text.isEmpty ? "请说话…" : "收音中").lineLimit(1)
                 Spacer(minLength: 1)
                 icon("keyboard", "改用文字") { engine.input(text) }
                 icon("checkmark.circle.fill", "结束收音并提交") { engine.finishSpeech() }
@@ -102,6 +105,11 @@ struct AssistantBarView: View {
 
     @ViewBuilder private var card: some View {
         switch engine.state {
+        case .listening(_, let text, _):
+            Text(verbatim: text).font(.system(size: 15, weight: .medium))
+                .lineLimit(2).truncationMode(.head)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 4)
         case .pausedByUser(_, _, let reason):
             VStack(alignment: .leading, spacing: 12) {
                 LumenStatusBanner(message: reason)

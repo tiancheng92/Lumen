@@ -326,8 +326,11 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     let speech = AssistantTestSpeech()
     AssistantStub.replies.withLock { $0 = [assistantReply(text: "已执行"), assistantReply([left, finish])] }
     engine.listen(using: speech)
-    speech.events.continuation.yield(.volatile("过渡"))
-    try await assistantWait { engine.state == .listening(mode: .act, transcript: "过渡", level: 0) }
+    let compact = engine.state.panelSize
+    let transcript = "把 Ghostty 放到右半屏，Chrome 放到左半屏"
+    speech.events.continuation.yield(.volatile(transcript))
+    try await assistantWait { engine.state == .listening(mode: .act, transcript: transcript, level: 0) }
+    precondition(engine.state.panelSize.height > compact.height && engine.state.panelSize.width == compact.width)
     precondition(tools.performed.isEmpty)
     speech.events.continuation.yield(.final("定稿"))
     engine.finishSpeech()
