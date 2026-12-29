@@ -326,22 +326,6 @@ struct AssistantAX: Sendable {
 }
 
 extension AssistantTools {
-    func target(named name: String?) throws -> AssistantAX.Target {
-        guard let launcher else { throw Self.invalid }
-        var app = front
-        if let name {
-            let choices = Self.matches(name, apps: launcher.apps, options: launcher.appSearchOptions)
-            guard choices.count == 1, let match = choices.first else { throw LumenError("无法唯一确定目标应用。") }
-            let url = URL(fileURLWithPath: match.path).resolvingSymlinksInPath()
-            app = NSWorkspace.shared.runningApplications.first { $0.bundleURL?.resolvingSymlinksInPath() == url }
-        }
-        guard let app, !app.isTerminated, app != .current, let bundle = app.bundleIdentifier else {
-            throw LumenError("请先打开目标应用。")
-        }
-        try check(bundle)
-        return AssistantAX.Target(pid: app.processIdentifier, bundle: bundle, name: app.localizedName ?? bundle)
-    }
-
     func readAX(_ target: AssistantAX.Target) async throws -> AssistantAX.Snapshot {
         let epoch = engine?.sessionEpoch
         try check(target.bundle)
@@ -358,7 +342,8 @@ extension AssistantTools {
             return AssistantAction(title: "读取窗口控件", target: target.name) { [self] in
                 ax.reset()
                 try check(target.bundle)
-                if case .desktop(_, let snapshot?) = takePrefetch(), snapshot.target == target, AXIsProcessTrusted() {
+                if let snapshot = try await takePrefetchedSnapshot(for: target) {
+                    try check(target.bundle)
                     return .observation(ax.replace(with: snapshot))
                 }
                 let snapshot = try await readAX(target)

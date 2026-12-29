@@ -35,12 +35,19 @@ class AssistantTools {
     var ax = AssistantAX()
     var lastFrame: AssistantVision.Frame?
     var displayFingerprints = [CGDirectDisplayID: AssistantFrameDiff]()
-    enum Sample {
+    enum Sample: Sendable {
         case guide(AssistantVision.Frame, Data)
-        case desktop(windows: String, snapshot: AssistantAX.Snapshot?)
+        case desktop(windows: String?, snapshot: AssistantAX.Snapshot?)
     }
-    private(set) var prefetched: (epoch: UInt64, focus: Focus, expires: ContinuousClock.Instant, sample: Sample)?
-    private var prefetchTask: Task<Void, Never>?
+    struct PrefetchContext: Equatable {
+        let epoch: UInt64
+        let mode: AssistantMode
+        let focus: Focus
+        let expires: ContinuousClock.Instant
+    }
+    private(set) var prefetched: (context: PrefetchContext, sample: Sample)?
+    private var prefetchJob: (context: PrefetchContext, task: Task<Sample?, Never>)?
+    private var prefetchExpiry: Task<Void, Never>?
     let overlay = AssistantOverlay()
     init(sink: any AssistantEventSink = LiveAssistantEventSink()) { self.sink = sink }
 
@@ -203,6 +210,22 @@ class AssistantTools {
         return current == .current ? launcher?.windowTarget : current
     }
 
+    func target(named name: String?) throws -> AssistantAX.Target {
+        guard let launcher else { throw Self.invalid }
+        var app = front
+        if let name {
+            let choices = Self.matches(name, apps: launcher.apps, options: launcher.appSearchOptions)
+            guard choices.count == 1, let match = choices.first else { throw LumenError("无法唯一确定目标应用。") }
+            let url = URL(fileURLWithPath: match.path).resolvingSymlinksInPath()
+            app = NSWorkspace.shared.runningApplications.first { $0.bundleURL?.resolvingSymlinksInPath() == url }
+        }
+        guard let app, !app.isTerminated, app != .current, let bundle = app.bundleIdentifier else {
+            throw LumenError("请先打开目标应用。")
+        }
+        try check(bundle)
+        return AssistantAX.Target(pid: app.processIdentifier, bundle: bundle, name: app.localizedName ?? bundle)
+    }
+
     func check(_ target: String? = nil) throws {
         try AssistantSafety.checkContextAllowed(targetBundleID: target ?? front?.bundleIdentifier, launcher: launcher)
     }
@@ -227,12 +250,10 @@ class AssistantTools {
         let screens = NSScreen.screens
         let height = screens.first?.frame.height ?? 0
         return rows.compactMap { row in
-            guard (row[kCGWindowLayer as String] as? Int) == 0,
+            guard let rect = AssistantVision.visibleRect(row, mainOnly: true),
                   let owner = row[kCGWindowOwnerPID as String] as? pid_t, owner != getpid(), pid == nil || pid == owner,
                   let app = NSRunningApplication(processIdentifier: owner), let bundle = app.bundleIdentifier,
-                  !AssistantSafety.sensitive.contains(bundle),
-                  let bounds = row[kCGWindowBounds as String] as? NSDictionary,
-                  let rect = CGRect(dictionaryRepresentation: bounds), !rect.isEmpty else { return nil }
+                  !AssistantSafety.sensitive.contains(bundle) else { return nil }
             let index = screens.firstIndex { $0.frame.contains(CGPoint(x: rect.midX, y: height - rect.midY)) }
             let title = (row[kCGWindowName as String] as? String ?? "").prefix(120)
             return "\(app.localizedName ?? "") \(bundle) \(title) 屏幕\((index ?? -1) + 1) \(rect.integral)"
@@ -270,8 +291,7 @@ class AssistantTools {
         case "list_windows" where mode != .guide:
             return AssistantAction(title: "查看窗口") { [self] in
                 try check()
-                if case .desktop(let rows, _) = takePrefetch() { return .observation(rows) }
-                return .observation(windowList())
+                return .observation(try await takePrefetchedWindows() ?? windowList())
             }
         case "run_lumen_command" where mode != .guide:
             let query = args.query ?? ""
@@ -398,17 +418,18 @@ class AssistantTools {
         guard launcher?.clipboard.sessionActive == true, let app = front else { return nil }
         let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
-        let first = rows.first { ($0[kCGWindowOwnerPID as String] as? pid_t) == app.processIdentifier
-            && ($0[kCGWindowLayer as String] as? Int) == 0 }
-        return Focus(pid: app.processIdentifier, window: first?[kCGWindowNumber as String] as? CGWindowID)
+        let first = AssistantVision.firstWindow(pid: app.processIdentifier, rows: rows)
+        return Focus(pid: app.processIdentifier, window: first?.id)
     }
 
     private func windowList() -> String { windows().prefix(40).joined(separator: "\n") }
 
+    var canReadAX: Bool { AXIsProcessTrusted() }
+
     func canSample(_ mode: AssistantMode) -> Bool {
         switch mode {
         case .guide: CGPreflightScreenCaptureAccess()
-        case .act: AXIsProcessTrusted() || CGPreflightScreenCaptureAccess()
+        case .act: canReadAX || CGPreflightScreenCaptureAccess()
         case .ask: false
         }
     }
@@ -435,42 +456,74 @@ class AssistantTools {
         guard mode == .act else { return nil }
         try checkFront(target)
         let rows = windowList()
-        let snapshot = AXIsProcessTrusted() ? try? await readAX(target) : nil
+        let snapshot = canReadAX ? try? await readAX(target) : nil
         try checkSession(epoch)
         try checkFront(target)
         return .desktop(windows: rows, snapshot: snapshot)
     }
 
-    func prefetch(mode: AssistantMode, epoch: UInt64) {
+    private func isPrefetchCurrent(_ context: PrefetchContext) -> Bool {
+        !Task.isCancelled && context.epoch == engine?.sessionEpoch && context.mode == engine?.mode && .now < context.expires
+            && canSample(context.mode) && context.focus == focus() && (try? check()) != nil
+    }
+
+    func prefetch(mode: AssistantMode, epoch: UInt64, now: ContinuousClock.Instant = .now) {
+        guard epoch == engine?.sessionEpoch, mode == engine?.mode else { return }
+        clearPrefetch()
         guard canSample(mode), let current = focus(), current.window != nil else { return }
-        let expires = ContinuousClock.now + .seconds(3)
-        prefetchTask = Task {
-            do {
-                try checkSession(epoch)
-                guard let sample = try await sample(mode) else { return }
-                try checkSession(epoch)
-                guard .now < expires, current == focus() else { return }
-                prefetched = (epoch, current, expires, sample)
-                while .now < expires, current == focus(), canSample(mode) {
-                    try await Task.sleep(until: min(expires, .now + .milliseconds(200)))
-                    try checkSession(epoch)
-                }
-            } catch {}
-            if !Task.isCancelled { prefetched = nil }
+        let context = PrefetchContext(epoch: epoch, mode: mode, focus: current, expires: now + .seconds(6))
+        let task = Task<Sample?, Never> {
+            let result = isPrefetchCurrent(context) ? try? await sample(mode) : nil
+            guard !Task.isCancelled else { return nil }
+            prefetchJob = nil
+            guard let result, isPrefetchCurrent(context) else { clearPrefetch(); return nil }
+            prefetched = (context, result)
+            return result
+        }
+        prefetchJob = (context, task)
+        prefetchExpiry = Task {
+            repeat {
+                try? await Task.sleep(until: min(context.expires, .now + .milliseconds(200)))
+            } while isPrefetchCurrent(context)
+            if !Task.isCancelled { clearPrefetch() }
         }
     }
 
     func clearPrefetch() {
-        prefetchTask?.cancel()
-        prefetchTask = nil
+        prefetchJob?.task.cancel()
+        prefetchJob = nil
+        prefetchExpiry?.cancel()
+        prefetchExpiry = nil
         prefetched = nil
     }
 
-    func takePrefetch(now: ContinuousClock.Instant = .now) -> Sample? {
-        defer { clearPrefetch() }
-        guard let prefetched, let engine, prefetched.epoch == engine.sessionEpoch, canSample(engine.mode),
-              now < prefetched.expires, prefetched.focus == focus() else { return nil }
+    private func awaitPrefetch(for mode: AssistantMode) async throws -> Sample? {
+        try Task.checkCancellation()
+        if let job = prefetchJob {
+            guard job.context.mode == mode, isPrefetchCurrent(job.context) else { clearPrefetch(); return nil }
+            _ = await job.task.value
+            try checkSession(job.context.epoch)
+            guard prefetched?.context == job.context else { return nil }
+        }
+        guard let prefetched else { return nil }
+        guard prefetched.context.mode == mode, isPrefetchCurrent(prefetched.context) else { clearPrefetch(); return nil }
         return prefetched.sample
+    }
+
+    func takePrefetchedWindows() async throws -> String? {
+        guard case .desktop(let rows?, let snapshot) = try await awaitPrefetch(for: .act) else { return nil }
+        if let snapshot { prefetched?.sample = .desktop(windows: nil, snapshot: snapshot) }
+        else { clearPrefetch() }
+        return rows
+    }
+
+    func takePrefetchedSnapshot(for target: AssistantAX.Target) async throws -> AssistantAX.Snapshot? {
+        guard case .desktop(let rows, let snapshot?) = try await awaitPrefetch(for: .act) else { return nil }
+        guard canReadAX else { clearPrefetch(); return nil }
+        guard snapshot.target == target else { return nil }
+        if let rows { prefetched?.sample = .desktop(windows: rows, snapshot: nil) }
+        else { clearPrefetch() }
+        return snapshot
     }
 
     func initialGuideFrame() async throws -> Data? {
@@ -478,8 +531,10 @@ class AssistantTools {
         try checkSession(epoch)
         guard canSample(.guide), let current = focus(), current.window != nil else { clearPrefetch(); return nil }
         let observation: Sample?
-        if let cached = takePrefetch() { observation = cached }
-        else { observation = try? await sample(.guide) }
+        if let cached = try await awaitPrefetch(for: .guide) {
+            observation = cached
+            clearPrefetch()
+        } else { observation = try? await sample(.guide) }
         try checkSession(epoch)
         guard case .guide(let frame, let data) = observation, canSample(.guide), current == focus(),
               frame.target.pid == current.pid, frame.windowID == current.window else { return nil }

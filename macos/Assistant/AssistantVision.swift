@@ -114,30 +114,43 @@ enum AssistantVision {
         return rows
     }
 
+    static func visibleRect(_ row: [String: Any], mainOnly: Bool = false) -> CGRect? {
+        guard !mainOnly || row[kCGWindowLayer as String] as? Int == 0,
+              (row[kCGWindowAlpha as String] as? CGFloat ?? 1) > 0,
+              let value = row[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: value), !rect.isEmpty else { return nil }
+        return rect
+    }
+
+    static func firstWindow(pid: pid_t, rows: [[String: Any]]) -> (id: CGWindowID, rect: CGRect)? {
+        for row in rows where row[kCGWindowOwnerPID as String] as? pid_t == pid {
+            guard let rect = visibleRect(row, mainOnly: true) else { continue }
+            guard let id = row[kCGWindowNumber as String] as? CGWindowID else { return nil }
+            return (id, rect)
+        }
+        return nil
+    }
+
     static func hit(scope: Scope, point: CGPoint?, bounds: CGRect, target: AssistantAX.Target,
                     windowID: CGWindowID?, rows: [[String: Any]], bundle: (pid_t) -> String?) throws -> Hit? {
-        func rect(_ row: [String: Any]) -> CGRect? {
-            guard let value = row[kCGWindowBounds as String] as? NSDictionary else { return nil }
-            return CGRect(dictionaryRepresentation: value)
-        }
         var expected = windowID
         if scope == .focused_window {
-            guard let first = rows.first(where: {
-                $0[kCGWindowOwnerPID as String] as? pid_t == target.pid && $0[kCGWindowLayer as String] as? Int == 0
-            }), let id = first[kCGWindowNumber as String] as? CGWindowID, expected == nil || id == expected,
-                let current = rect(first), AssistantCoordinateTransform.unchanged(bounds, current),
-                point.map(current.contains) != false else { throw AssistantAX.stale }
-            expected = id
+            guard let first = firstWindow(pid: target.pid, rows: rows), expected == nil || first.id == expected,
+                  AssistantCoordinateTransform.unchanged(bounds, first.rect),
+                  point.map(first.rect.contains) != false else { throw AssistantAX.stale }
+            expected = first.id
         }
         guard let point else { return nil }
         guard bounds.contains(point) else { throw AssistantAX.stale }
         for row in rows {
-            guard (row[kCGWindowAlpha as String] as? CGFloat ?? 1) > 0, rect(row)?.contains(point) == true else { continue }
+            guard visibleRect(row)?.contains(point) == true else { continue }
             guard let pid = row[kCGWindowOwnerPID as String] as? pid_t else { throw AssistantAX.stale }
             if pid == getpid() { continue }
+            let owner = bundle(pid)
+            if scope == .active_display, owner == nil, (row[kCGWindowLayer as String] as? Int ?? 0) < 0 { continue }
             guard let id = row[kCGWindowNumber as String] as? CGWindowID,
                   scope == .active_display || (id == expected && pid == target.pid),
-                  let owner = bundle(pid), !excluded(pid: pid, bundle: owner) else { throw AssistantAX.stale }
+                  let owner, !excluded(pid: pid, bundle: owner) else { throw AssistantAX.stale }
             return Hit(pid: pid, window: id, bundle: owner)
         }
         guard scope == .active_display else { throw AssistantAX.stale }
@@ -301,15 +314,26 @@ extension AssistantTools {
             try checkSession(epoch)
             if name == "vision_type_text", let text = step.text { typed += text }
         }
-        guard let first = actions.first, !AssistantSafety.secureNode([typed]) else { throw Self.invalid }
-        let high = actions.contains { $0.risk == .high } || AssistantSafety.highRisk(typed)
+        if sequence, actions.count > 1 {
+            func sameWindow(_ hit: AssistantVision.Hit?) -> Bool {
+                hit?.pid == target.pid && hit?.window == frame.windowID
+            }
+            for action in actions where action.point != nil {
+                guard sameWindow(action.hit), action.end == nil || sameWindow(action.destination) else {
+                    throw LumenError("跨窗口连续操作请拆分为单步执行，以便重新核对焦点与安全边界。")
+                }
+            }
+        }
+        guard let first = actions.first else { throw Self.invalid }
+        let sensitive = AssistantSafety.secureNode([typed])
+        let high = sensitive || actions.contains { $0.risk == .high } || AssistantSafety.highRisk(typed)
         let risk: RiskTier = high ? .high : (actions.contains { $0.risk == .reversible } ? .reversible : .readOnly)
         let title = sequence ? "连续操作 · \(actions.count) 步" : first.title
         let preview = steps.first?.0 == "vision_scroll" ? nil : first.point
         let detail = sequence ? actions.enumerated().map { "\($0.offset + 1). \($0.element.title) \($0.element.detail)" }
             .joined(separator: "\n") : first.detail
-        return AssistantAction(title: title, target: target.name, detail: detail, risk: risk,
-                               reason: "此操作可能涉及提交、终端输入或不可撤销的操作。") { [self] in
+        let reason = sensitive ? "输入内容包含可能敏感的关键词，请核对目标输入框后再确认" : "此操作可能涉及提交、终端输入或不可撤销的操作。"
+        return AssistantAction(title: title, target: target.name, detail: detail, risk: risk, reason: reason) { [self] in
             try checkSession(epoch)
             if let point = preview {
                 try await previewVision(transform.appKit(point))
@@ -406,9 +430,10 @@ extension AssistantTools {
         case "vision_type_text":
             _ = try inspect(frame, at: nil)
             guard let text = args.text, !text.isEmpty, text.utf8.count <= 4096,
-                  text.rangeOfCharacter(from: .controlCharacters) == nil, !AssistantSafety.secureNode([text]) else { throw Self.invalid }
+                  text.rangeOfCharacter(from: .controlCharacters) == nil else { throw Self.invalid }
             let submit = args.submit == true
-            let risk: RiskTier = submit || AssistantSafety.terminal(target.bundle) || AssistantSafety.highRisk(text) ? .high : .reversible
+            let risk: RiskTier = submit || AssistantSafety.terminal(target.bundle) || AssistantSafety.highRisk(text)
+                || AssistantSafety.secureNode([text]) ? .high : .reversible
             return VisualInput(title: submit ? "输入并提交" : "输入文字", detail: text, risk: risk) {
                 try await $0.type(text, submit: submit, to: target.pid)
             }

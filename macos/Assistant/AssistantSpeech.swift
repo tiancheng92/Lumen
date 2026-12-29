@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreAudio
 import Observation
+import os
 import Speech
 
 struct AssistantMicrophone: Identifiable, Sendable {
@@ -57,7 +58,7 @@ enum AssistantSpeechAvailability: Equatable, Sendable {
 
 enum AssistantSpeechEvent: Equatable, Sendable {
     case level(Float)
-    case speechActivity(Bool)
+    case speechActivity(Bool?)
     case volatile(String)
     case final(String)
     case endOfSpeech
@@ -91,7 +92,10 @@ struct AssistantUtterance {
         case .level(let value):
             level = value
             if speaking == nil, value > 0.22 { lastActivity = now }
-        case .speechActivity(let active):
+        case .speechActivity(nil):
+            speaking = nil
+            lastActivity = now
+        case .speechActivity(let active?):
             if active || speaking != active { lastActivity = now }
             speaking = active
         case .volatile(let text):
@@ -283,29 +287,44 @@ enum AssistantSpeech {
         guard selected == nil || selected?.id == activeUID else { throw unavailable }
         inputName = (try? device.name) ?? selected?.name
         let format = node.outputFormat(forBus: 0)
-        guard format.sampleRate > 0, format.channelCount > 0,
-              let target = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber, detector], considering: format),
-              let converter = AVAudioConverter(from: format, to: target) else { throw LumenError("麦克风格式不可用。") }
+        let invalidFormat = LumenError("麦克风格式不可用。")
+        guard format.sampleRate > 0, format.channelCount > 0 else { throw invalidFormat }
+        let shared = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber, detector], considering: format)
         try Task.checkCancellation()
+        let target: AVAudioFormat
+        if let shared {
+            target = shared
+        } else {
+            LumenLog.assistant.info("speech_detector_unavailable")
+            guard let fallback = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber], considering: format)
+            else { throw invalidFormat }
+            try Task.checkCancellation()
+            target = fallback
+        }
+        guard let converter = AVAudioConverter(from: format, to: target) else { throw invalidFormat }
         let events = AsyncStream<AssistantSpeechEvent>.makeStream()
         let input = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingNewest(48))
-        let analyzer = SpeechAnalyzer(modules: [transcriber, detector])
+        let analyzer = SpeechAnalyzer(modules: shared == nil ? [transcriber] : [transcriber, detector])
         self.input = input.continuation
         self.events = events.continuation
         self.analyzer = analyzer
         let output = events.continuation
-        detectorReader = Task {
-            var last: Bool?
-            do {
-                for try await result in detector.results {
-                    try Task.checkCancellation()
-                    if last != result.speechDetected {
-                        last = result.speechDetected
-                        output.yield(.speechActivity(result.speechDetected))
+        if shared != nil {
+            detectorReader = Task {
+                var last: Bool?
+                do {
+                    for try await result in detector.results {
+                        try Task.checkCancellation()
+                        if last != result.speechDetected {
+                            last = result.speechDetected
+                            output.yield(.speechActivity(result.speechDetected))
+                        }
                     }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    LumenLog.assistant.info("speech_detector_stopped")
                 }
-            } catch {
-                if !Task.isCancelled { output.yield(.failed("本机语音检测已中断。")) }
+                if !Task.isCancelled, last == true { output.yield(.speechActivity(nil)) }
             }
         }
         reader = Task {
@@ -353,6 +372,8 @@ enum AssistantSpeech {
     }
 
     private func stopAudio() {
+        detectorReader?.cancel()
+        detectorReader = nil
         observers.forEach(NotificationCenter.default.removeObserver)
         observers.removeAll()
         audio?.stop()
@@ -371,8 +392,6 @@ enum AssistantSpeech {
 
     func cancelListening() async {
         stopAudio()
-        detectorReader?.cancel()
-        detectorReader = nil
         reader?.cancel()
         reader = nil
         events?.finish()

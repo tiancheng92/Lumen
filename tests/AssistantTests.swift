@@ -222,6 +222,13 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     expectEqual(utterance.deadline, start + .milliseconds(2150))
     utterance.receive(.speechActivity(true), at: start + .seconds(2))
     expectEqual(utterance.deadline, start + .seconds(60))
+    var fallback = utterance
+    fallback.receive(.speechActivity(nil), at: start + .seconds(3))
+    expectEqual(fallback.deadline, start + .milliseconds(3750))
+    fallback.receive(.level(0.4), at: start + .milliseconds(3500))
+    expectEqual(fallback.deadline, start + .milliseconds(4250))
+    fallback.receive(.volatile("查天气预报"), at: start + .seconds(4))
+    expectEqual(fallback.deadline, start + .milliseconds(4750))
     utterance.receive(.speechActivity(false), at: start + .seconds(10))
     utterance.receive(.speechActivity(false), at: start + .milliseconds(10300))
     utterance.receive(.level(0.95), at: start + .milliseconds(10600))
@@ -362,6 +369,7 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     var frames = [AssistantVision.Frame]()
     var blocked = false
     var blockedArea: CGRect?
+    var displayHit: ((CGPoint) -> AssistantVision.Hit?)?
     override func checkFront(_ target: AssistantAX.Target) throws {
         try check(target.bundle)
         if blocked { throw AssistantAX.stale }
@@ -371,6 +379,8 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
         if let point {
             precondition(frame.transform.quartzRect.contains(point))
             if blockedArea?.contains(point) == true { throw AssistantAX.stale }
+            if frame.scope == .active_display { return displayHit?(point) }
+            return .init(pid: frame.target.pid, window: frame.windowID, bundle: frame.target.bundle)
         }
         return nil
     }
@@ -403,10 +413,22 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     override func check(_ target: String? = nil) throws { try Task.checkCancellation() }
     var sampleResult: Sample?
     var samples = [AssistantMode]()
+    var guideRequested = false
+    override func initialGuideFrame() async throws -> Data? {
+        guideRequested = true
+        return try await super.initialGuideFrame()
+    }
+    var axAllowed = true
+    override var canReadAX: Bool { axAllowed }
+    override func target(named name: String?) throws -> AssistantAX.Target {
+        guard case .desktop(_, let snapshot?) = sampleResult else { throw Self.invalid }
+        return snapshot.target
+    }
     var fronts = [String]()
     override func canSample(_ mode: AssistantMode) -> Bool { mode != .ask && sampleResult != nil }
     override func sample(_ mode: AssistantMode) async throws -> Sample? {
         samples.append(mode)
+        if hold { await withCheckedContinuation { delayed = $0 } }
         return sampleResult
     }
     override func annotate(_ mark: AssistantOverlay.Mark, frame: AssistantVision.Frame) throws {
@@ -422,7 +444,7 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
                 return .image("截图", Data([1, 2, 3]))
             }
         }
-        if call.name == "list_windows" {
+        if call.name == "list_windows", sampleResult == nil {
             return AssistantAction(title: "模拟窗口") { .observation("窗口") }
         }
         if call.name == "ax_press" {
@@ -640,13 +662,32 @@ private extension AssistantGuard {
     try await assistantWait { if case .pausedByUser = engine.state { return true }; return false }
     engine.abort(reason: .closed)
     tools.changingFocus = false
-    start([assistantReply([("list_windows", "{}")]), assistantReply([right])])
-    try await assistantWait { tools.delayed != nil }
-    precondition(engine.canTakeOver)
-    engine.pauseByUser()
-    if case .pausedByUser = engine.state {} else { preconditionFailure("Mouse takeover ignored") }
-    tools.delayed?.resume()
-    tools.delayed = nil
+    func takeOver(offset: CGFloat = 0, age: Duration = .zero, echoTag: Int64? = nil) async throws {
+        start([assistantReply([("list_windows", "{}")]), assistantReply([right])])
+        try await assistantWait { tools.delayed != nil }
+        precondition(engine.canTakeOver)
+        func click(_ tag: Int64, x: CGFloat = 0) -> CGEvent {
+            let event = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                                mouseCursorPosition: CGPoint(x: x, y: 0), mouseButton: .left)!
+            event.setIntegerValueField(.eventSourceUserData, value: tag)
+            expectEqual(event.getIntegerValueField(.eventSourceUserData), tag)
+            return event
+        }
+        AssistantGuard.echo = AssistantSyntheticEcho()
+        AssistantGuard.echo.record(.leftMouseDown, at: .zero, now: .now - age)
+        if let echoTag {
+            keys.receive(.leftMouseDown, click(echoTag))
+            precondition(engine.canTakeOver)
+        }
+        keys.receive(.leftMouseDown, click(0, x: offset))
+        if case .pausedByUser = engine.state {} else { preconditionFailure("Mouse takeover ignored") }
+        tools.delayed?.resume()
+        tools.delayed = nil
+    }
+    try await takeOver(offset: 3)
+    try await takeOver(age: .milliseconds(61))
+    try await takeOver(echoTag: AssistantGuard.marker)
+    try await takeOver(echoTag: 0)
     tools.hold = false
     AssistantStub.replies.withLock { $0 = [assistantReply([left, finish])] }
     engine.resume()
@@ -732,6 +773,46 @@ private extension AssistantGuard {
         let sent = try AssistantStub.messages().last!
         precondition((sent["content"] is String) == changeFocus && tools.prefetched == nil)
     }
+    engine.abort(reason: .closed)
+    tools.samples.removeAll()
+    tools.simulatedFocus = .init(pid: sample.target.pid, window: sample.windowID)
+    tools.hold = true
+    tools.guideRequested = false
+    let quick = AssistantTestSpeech()
+    engine.listen(using: quick)
+    quick.events.continuation.yield(.volatile("找"))
+    try await assistantWait { tools.delayed != nil }
+    tools.hold = false
+    AssistantStub.replies.withLock { $0 = [assistantReply([annotation])] }
+    quick.events.continuation.yield(.final("找设置"))
+    quick.events.continuation.yield(.endOfSpeech)
+    try await assistantWait { tools.guideRequested }
+    tools.delayed?.resume()
+    tools.delayed = nil
+    try await answer()
+    expectEqual(tools.samples, [.guide])
+    precondition(tools.prefetched == nil)
+    engine.abort(reason: .closed)
+    tools.samples.removeAll()
+    tools.prefetch(mode: .guide, epoch: engine.sessionEpoch, now: .now - .seconds(4))
+    try await assistantWait { tools.prefetched != nil }
+    expectEqual(try await tools.initialGuideFrame(), Data([1, 2, 3]))
+    expectEqual(tools.samples, [.guide])
+    tools.samples.removeAll()
+    tools.hold = true
+    tools.guideRequested = false
+    tools.prefetch(mode: .guide, epoch: engine.sessionEpoch)
+    try await assistantWait { tools.delayed != nil }
+    tools.hold = false
+    let pendingFrame = Task { try await tools.initialGuideFrame() }
+    try await assistantWait { tools.guideRequested }
+    engine.abort(reason: .sessionInactive)
+    tools.delayed?.resume()
+    tools.delayed = nil
+    do { _ = try await pendingFrame.value; preconditionFailure("Reused a cancelled sample") }
+    catch is CancellationError {}
+    expectEqual(tools.samples, [.guide])
+    precondition(tools.prefetched == nil && tools.lastFrame == nil)
     engine.select(.act)
     tools.sampleResult = .desktop(windows: "预热窗口", snapshot: nil)
     let warming = AssistantTestSpeech()
@@ -740,13 +821,32 @@ private extension AssistantGuard {
     try await assistantWait { tools.prefetched != nil }
     engine.abort(reason: .sessionInactive)
     precondition(tools.prefetched == nil)
+    tools.prefetch(mode: .act, epoch: engine.sessionEpoch, now: .now - .seconds(6))
+    expectEqual(try await tools.takePrefetchedWindows(), nil)
     tools.prefetch(mode: .act, epoch: engine.sessionEpoch)
-    try await assistantWait { tools.prefetched != nil }
-    precondition(tools.takePrefetch(now: tools.prefetched!.expires) == nil)
+    expectEqual(try await tools.takePrefetchedWindows(), "预热窗口")
+    expectEqual(try await tools.takePrefetchedWindows(), nil)
+    let snapshot = AssistantAX.Snapshot(target: sample.target, window: 42, title: "预热控件", bounds: sample.transform.quartzRect)
+    tools.sampleResult = .desktop(windows: "预热窗口", snapshot: snapshot)
+    for firstWindows in [true, false] {
+        tools.samples.removeAll()
+        tools.prefetch(mode: .act, epoch: engine.sessionEpoch)
+        let names = firstWindows ? ["list_windows", "ax_snapshot"] : ["ax_snapshot", "list_windows"]
+        for (index, name) in names.enumerated() {
+            let action = try await tools.prepare(.init(id: "a", name: name, argumentsJSON: "{}"), mode: .act, canObserve: true)
+            guard case .observation(let text) = try await action.perform() else { preconditionFailure() }
+            if name == "list_windows" { expectEqual(text, "预热窗口") }
+            else { precondition(text.contains("预热控件") && tools.ax.latest?.window == 42) }
+            precondition((tools.prefetched == nil) == (index == 1))
+        }
+        expectEqual(tools.samples, [.act])
+    }
     tools.prefetch(mode: .act, epoch: engine.sessionEpoch)
-    try await assistantWait { tools.prefetched != nil }
-    guard case .desktop("预热窗口", nil) = tools.takePrefetch() else { preconditionFailure() }
-    precondition(tools.takePrefetch() == nil)
+    expectEqual(try await tools.takePrefetchedWindows(), "预热窗口")
+    tools.axAllowed = false
+    let revoked = try await tools.takePrefetchedSnapshot(for: sample.target)
+    precondition(revoked == nil && tools.prefetched == nil)
+    tools.axAllowed = true
     tools.sampleResult = nil
     engine.select(.ask)
     tools.performed.removeAll()
@@ -824,16 +924,17 @@ private extension AssistantGuard {
     let type = #"{"action":"type_text","text":"你好"}"#
     let submit = #"{"action":"type_text","text":"发送通知","submit":true}"#
     let changed = try assistantFrame(gray: 1)
-    func start(_ steps: [String]) throws {
+    func start(_ steps: [String], single: Bool = false) throws {
         engine.abort(reason: .closed)
         sink.events.removeAll()
         tools.fixture = try assistantFrame(display: tools.blockedArea == nil ? nil : 9)
         tools.recaptures = 0
         tools.frames = [changed, changed]
         let sequence = #"{"steps":[\#(steps.joined(separator: ","))]}"#
+        let call = single ? ("vision_type_text", steps[0]) : ("vision_sequence", sequence)
         AssistantStub.bodies.withLock { $0.removeAll() }
         AssistantStub.replies.withLock {
-            $0 = [assistantReply([capture]), assistantReply([("vision_sequence", sequence)]), assistantReply([finish])]
+            $0 = [assistantReply([capture]), assistantReply([call]), assistantReply([finish])]
         }
         engine.submit("连续操作")
     }
@@ -855,7 +956,6 @@ private extension AssistantGuard {
         [], Array(repeating: click, count: 9), [click, #"{"action":"wait","ms":49}"#],
         [click, #"{"action":"wait","ms":501}"#], [click, #"{"action":"drag","x":1,"y":0,"to_x":1,"to_y":1001,"target_desc":"滑块"}"#],
         [click, #"{"action":"click","x":0,"y":0,"target_desc":"密码"}"#], [click, #"{"action":"hotkey","key":"k","modifiers":["bad"]}"#],
-        [click, #"{"action":"type_text","text":"密"}"#, #"{"action":"type_text","text":"码"}"#],
         [click, #"{"action":"wait","ms":100,"submit":true}"#], [click, #"{"action":"sequence","steps":[]}"#]
     ]
     for steps in invalid {
@@ -872,6 +972,25 @@ private extension AssistantGuard {
     try await assistantWait { if case .failed = engine.state { return true }; return false }
     precondition(sink.events.isEmpty)
     tools.blockedArea = nil
+    let split = [#"{"action":"type_text","text":"密"}"#, #"{"action":"type_text","text":"码"}"#]
+    for input in [[#"{"text":"password reset"}"#], split] {
+        for allow in [false, true] {
+            try start(input, single: input.count == 1)
+            try await assistantWait { if case .awaitingConfirmation = engine.state { return true }; return false }
+            guard case .awaitingConfirmation(let pending) = engine.state else { preconditionFailure() }
+            expectEqual(pending.riskReason, "输入内容包含可能敏感的关键词，请核对目标输入框后再确认")
+            precondition(sink.events.isEmpty)
+            if allow {
+                engine.confirm(pending)
+                try await finished()
+                expectEqual(sink.events.filter { $0.type == .keyDown }.count, input.count)
+            } else {
+                engine.abort(reason: .escape)
+                engine.confirm(pending)
+                precondition(sink.events.isEmpty)
+            }
+        }
+    }
     try start(Array(repeating: click, count: 6))
     try await finished()
     expectEqual(sink.events.filter { $0.type == .leftMouseDown }.count, 6)
@@ -1206,6 +1325,18 @@ private func testAssistantTraversal() throws {
 }
 
 @MainActor private func testAssistantInputs() async throws {
+    var echo = AssistantSyntheticEcho()
+    let now = ContinuousClock.now
+    echo.record(.leftMouseDown, at: .zero, now: now)
+    precondition(!echo.consume(.leftMouseDown, at: .zero, tag: 1, now: now))
+    precondition(!echo.consume(.rightMouseDown, at: .zero, tag: 0, now: now))
+    precondition(!echo.consume(.leftMouseDown, at: .init(x: 2, y: 1), tag: 0, now: now))
+    precondition(echo.consume(.leftMouseDown, at: .init(x: 2, y: 0), tag: 0, now: now + .milliseconds(59)))
+    precondition(!echo.consume(.leftMouseDown, at: .zero, tag: 0, now: now + .milliseconds(59)))
+    for i in 0...16 { echo.record(.mouseMoved, at: .init(x: i * 10, y: 0), now: now) }
+    precondition(!echo.consume(.mouseMoved, at: .zero, tag: 0, now: now))
+    precondition(echo.consume(.mouseMoved, at: .init(x: 10, y: 0), tag: 0, now: now))
+    precondition(!echo.consume(.mouseMoved, at: .init(x: 160, y: 0), tag: 0, now: now + .milliseconds(61)))
     let frame = try assistantFrame(display: 9)
     let bounds = frame.transform.quartzRect
     let second = bounds.offsetBy(dx: -200, dy: 0)
@@ -1223,6 +1354,23 @@ private func testAssistantTraversal() throws {
     }
     let point = CGPoint(x: 175, y: 10)
     let rows = [row(getpid(), 9, bounds), row(80001, 8, bounds), row(99, 7, bounds)]
+    var transparent = row(99, 10, bounds)
+    transparent[kCGWindowAlpha as String] = CGFloat.zero
+    let visible = [transparent, row(99, 11, .zero), row(99, 7, bounds)]
+    expectEqual(AssistantVision.firstWindow(pid: 99, rows: visible)?.id, 7)
+    expectEqual(try AssistantVision.hit(scope: .focused_window, point: point, bounds: bounds,
+        target: frame.target, windowID: 7, rows: visible) { _ in "example" }?.window, 7)
+    func layerHit(_ layer: Int, _ owner: String?) throws -> AssistantVision.Hit? {
+        var layerRow = row(80001, 8, bounds)
+        layerRow[kCGWindowLayer as String] = layer
+        return try AssistantVision.hit(scope: .active_display, point: point, bounds: bounds, target: frame.target,
+                                       windowID: 7, rows: [layerRow]) { _ in owner }
+    }
+    expectEqual(try layerHit(-1, nil), nil)
+    for layer in [-1, 0, 5] {
+        if layer >= 0 { assistantRejects { _ = try layerHit(layer, nil) } }
+        assistantRejects { _ = try layerHit(layer, "com.apple.Passwords") }
+    }
     func hit(_ scope: AssistantVision.Scope, _ bundle: String, at location: CGPoint) throws -> AssistantVision.Hit? {
         try AssistantVision.hit(scope: scope, point: location, bounds: bounds, target: frame.target, windowID: 7,
                                 rows: rows) { $0 == 99 ? "example" : bundle }
@@ -1242,6 +1390,36 @@ private func testAssistantTraversal() throws {
     let sink = AssistantTestSink()
     let tools = AssistantTestTools(sink: sink)
     expectEqual(tools.displayNote(frame), "")
+    let here = AssistantVision.Hit(pid: 99, window: 7, bundle: "example")
+    let other = AssistantVision.Hit(pid: 123, window: 8, bundle: "com.mitchellh.ghostty")
+    let click = #"{"action":"click","x":900,"y":400,"target_desc":"输入框"}"#
+    let scroll = #"{"action":"scroll","x":900,"y":400,"delta_y":20}"#
+    let dragAcross = #"{"action":"drag","x":100,"y":100,"to_x":900,"to_y":400,"target_desc":"滑块"}"#
+    func onDisplay(_ steps: String, name: String = "vision_sequence") async throws -> AssistantAction {
+        tools.lastFrame = frame
+        let json = name == "vision_sequence" ? #"{"steps":[\#(steps)]}"# : steps
+        return try await tools.prepareVision(.init(id: "a", name: name, argumentsJSON: json), mode: .act, canObserve: false)
+    }
+    let type = #",{"action":"type_text","text":"hello"}"#
+    for hit in [other, .init(pid: 99, window: 8, bundle: "example"), nil] {
+        tools.displayHit = { $0.x > 100 ? hit : here }
+        for action in [click, scroll, dragAcross] {
+            do { _ = try await onDisplay(action + type); preconditionFailure("Unsafe sequence accepted") }
+            catch let error as LumenError {
+                expectEqual(error.message, "跨窗口连续操作请拆分为单步执行，以便重新核对焦点与安全边界。")
+            }
+            precondition(sink.events.isEmpty)
+        }
+    }
+    tools.displayHit = { _ in other }
+    _ = try await onDisplay(click).perform()
+    _ = try await onDisplay(#"{"x":900,"y":400,"clicks":1,"button":"left","target_desc":"输入框"}"#, name: "vision_click").perform()
+    tools.displayHit = { _ in here }
+    _ = try await onDisplay(click + type).perform()
+    expectEqual(sink.events.filter { $0.type == .leftMouseDown }.count, 3)
+    expectEqual(sink.events.filter { $0.type == .keyDown }.count, 1)
+    tools.displayHit = nil
+    sink.events.removeAll()
     expectEqual(tools.displayNote(try assistantFrame(display: 3)), "")
     precondition(tools.displayNote(frame).contains("无明显变化"))
     expectEqual(tools.displayNote(try assistantFrame(display: 9, gray: 1)), "")

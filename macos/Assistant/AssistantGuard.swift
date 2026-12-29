@@ -1,8 +1,26 @@
 import AppKit
 import Carbon.HIToolbox
 
+struct AssistantSyntheticEcho {
+    private var recent: [(type: CGEventType, point: CGPoint, expires: ContinuousClock.Instant)] = []
+
+    mutating func record(_ type: CGEventType, at point: CGPoint, now: ContinuousClock.Instant = .now) {
+        if recent.count == 16 { recent.removeFirst() }
+        recent.append((type, point, now + .milliseconds(60)))
+    }
+
+    mutating func consume(_ type: CGEventType, at point: CGPoint, tag: Int64, now: ContinuousClock.Instant = .now) -> Bool {
+        guard tag == 0 || tag == AssistantGuard.marker, let index = recent.firstIndex(where: {
+            $0.type == type && now < $0.expires && hypot($0.point.x - point.x, $0.point.y - point.y) <= 2
+        }) else { return false }
+        recent.remove(at: index)
+        return true
+    }
+}
+
 @MainActor final class AssistantGuard {
     nonisolated static let marker: Int64 = 0x4C554D4E
+    static var echo = AssistantSyntheticEcho()
     static let interruptID: UInt32 = 0 // LauncherKey starts at 1.
     private let engine: AssistantEngine
     private var port: CFMachPort?
@@ -54,8 +72,9 @@ import Carbon.HIToolbox
             if let port { CGEvent.tapEnable(tap: port, enable: true) }
             return
         }
-        guard event.getIntegerValueField(.eventSourceUserData) != Self.marker else { return }
+        let tag = event.getIntegerValueField(.eventSourceUserData)
         if type == .keyDown || type == .keyUp || type == .flagsChanged {
+            guard tag != Self.marker else { return }
             guard interruptKey == nil, engine.state != .idle, !ShortcutRecorder.isRecording,
                   event.getIntegerValueField(.keyboardEventKeycode) == kVK_Escape,
                   event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift, .maskSecondaryFn]).isEmpty,
@@ -68,16 +87,20 @@ import Carbon.HIToolbox
             } else { firstEscape = (now, false) }
             return
         }
+        // Retire even a tagged echo so the next physical click at that point cannot consume its slot.
+        if port == nil, Self.echo.consume(type, at: event.location, tag: tag) { return }
+        guard tag != Self.marker else { return }
         let down = type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown
         if down { firstEscape = nil }
         guard engine.canTakeOver else { movement = AssistantMouseMovement(); return }
         if movement.accept(dx: event.getDoubleValueField(.mouseEventDeltaX), dy: event.getDoubleValueField(.mouseEventDeltaY),
-                           click: down, time: Double(event.timestamp) / 1e9, tag: event.getIntegerValueField(.eventSourceUserData)) {
+                           click: down, time: Double(event.timestamp) / 1e9, tag: tag) {
             engine.pauseByUser()
         }
     }
 
     func stop() {
+        Self.echo = AssistantSyntheticEcho()
         if let port { CFMachPortInvalidate(port) }
         if let monitor { NSEvent.removeMonitor(monitor) }
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }

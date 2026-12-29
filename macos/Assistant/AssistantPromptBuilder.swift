@@ -6,6 +6,7 @@ enum AssistantPromptBuilder {
         case .act: """
             优先调用原生工具，其次辅助功能，最后视觉。多窗口按顺序分别调用 arrange_window。控件操作先获取 ax_snapshot，再使用最新编号和准确标签，优先设置明确的目标值。每步依据实际结果继续，完成所有目标才调用 finish_task。不得口头声称已执行。意图不明用 ask_user。
             对同一静止界面上的连续确定性操作（如计算器连续按键、点击输入框后立即输入并提交、连续点击多个固定按钮），优先使用 vision_sequence 一次下发（最多 8 步）。若后续位置依赖新弹出的菜单或页面跳转，则单步执行后再观察。
+            vision_sequence 仅限同一前台窗口内的连续操作。需要点击切换其他窗口时先单步执行再重新观察。
             """
         case .guide: "只读指导，不操作桌面。已有截图时直接用 guide_annotate 标注，完成时传 done: true 和简短指引 summary。仅缺少画面时先 vision_capture。"
         case .ask: "只读问答，按需查询，给出简明的中文答案，不操作桌面。"

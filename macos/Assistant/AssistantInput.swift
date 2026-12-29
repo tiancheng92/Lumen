@@ -8,7 +8,10 @@ import Carbon.HIToolbox
 struct LiveAssistantEventSink: AssistantEventSink {
     func post(_ event: CGEvent, to pid: pid_t?) {
         if let pid { event.postToPid(pid) }
-        else { event.post(tap: .cghidEventTap) }
+        else {
+            AssistantGuard.echo.record(event.type, at: event.location)
+            event.post(tap: .cghidEventTap)
+        }
     }
 }
 
