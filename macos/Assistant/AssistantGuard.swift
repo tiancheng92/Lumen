@@ -54,9 +54,9 @@ import Carbon.HIToolbox
             if let port { CGEvent.tapEnable(tap: port, enable: true) }
             return
         }
+        guard event.getIntegerValueField(.eventSourceUserData) != Self.marker else { return }
         if type == .keyDown || type == .keyUp || type == .flagsChanged {
             guard interruptKey == nil, engine.state != .idle, !ShortcutRecorder.isRecording,
-                  event.getIntegerValueField(.eventSourceUserData) != Self.marker,
                   event.getIntegerValueField(.keyboardEventKeycode) == kVK_Escape,
                   event.flags.intersection([.maskCommand, .maskAlternate, .maskControl, .maskShift, .maskSecondaryFn]).isEmpty,
                   event.getIntegerValueField(.keyboardEventAutorepeat) == 0 else { firstEscape = nil; return }

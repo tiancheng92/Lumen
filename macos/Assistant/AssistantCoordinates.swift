@@ -36,10 +36,12 @@ struct AssistantCoordinateTransform: Sendable {
     }
 
     func checkedPoint(_ normalized: CGPoint) throws -> CGPoint {
-        let point = quartz(normalized)
-        guard (0...1000).contains(normalized.x), (0...1000).contains(normalized.y), quartzRect.contains(point)
+        guard (0...1000).contains(normalized.x), (0...1000).contains(normalized.y), !quartzRect.isEmpty
         else { throw LumenError("定位点超出截图范围，已取消操作。") }
-        return point
+        let point = quartz(normalized)
+        // A normalized 1000 is the final pixel, never the adjacent display.
+        return CGPoint(x: min(point.x, quartzRect.maxX - min(1, quartzRect.width)),
+                       y: min(point.y, quartzRect.maxY - min(1, quartzRect.height)))
     }
 
     static func unchanged(_ before: CGRect, _ after: CGRect) -> Bool {

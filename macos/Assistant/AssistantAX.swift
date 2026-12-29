@@ -92,7 +92,7 @@ struct AssistantAX: Sendable {
         latest = snapshot
         func rect(_ f: CGRect) -> String { String(format: "(%.0f,%.0f,%.0f,%.0f)", f.minX, f.minY, f.width, f.height) }
         var lines = ["App: \(snapshot.target.name) | Window: \(snapshot.title) \(rect(snapshot.bounds))"]
-        for (offset, node) in snapshot.nodes.prefix(250).enumerated() {
+        for (offset, node) in snapshot.nodes.prefix(Self.maxNodes).enumerated() {
             let id = (observationVersion - 1) * 1000 + offset + 1
             handles[id] = node
             let value = node.value.isEmpty ? "" : " value=\(node.value)"
@@ -116,7 +116,7 @@ struct AssistantAX: Sendable {
         try await background { try Reader(target).snapshot() }
     }
 
-    static func perform(_ node: Node, in snapshot: Snapshot, value: Value?) async throws {
+    static func perform(_ node: Node, in snapshot: Snapshot, value: Value?) async throws -> CGPoint? {
         try await background { try Reader(snapshot.target).perform(node, in: snapshot, value: value) }
     }
 
@@ -124,14 +124,62 @@ struct AssistantAX: Sendable {
         try await background { try Reader(target).menu(path) }
     }
 
+    private static let roles: Set<String> = ["AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXTextField",
+            "AXTextArea", "AXSlider", "AXTab", "AXMenuItem", "AXRow", "AXLink", "AXDisclosureTriangle", "AXStaticText"]
+
+    static let maxPhysicalDepth = 24
+    static let maxSemanticDepth = 10
+    static let maxNodes = 250
+    static let metadataKeys = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+                               kAXHelpAttribute, kAXPlaceholderValueAttribute, kAXIdentifierAttribute, "AXHidden"]
+    static func metadata(_ values: [AnyObject]) -> (role: String, label: String)? {
+        guard values.count == metadataKeys.count, let role = values[0] as? String, values[7] as? Bool != true,
+              !AssistantSafety.secureNode(values.prefix(7).compactMap { $0 as? String }) else { return nil }
+        let label = values[2...5].compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? ""
+        return (role, String(label.prefix(120)))
+    }
+
+    static func timeout(_ remaining: Duration) -> Float {
+        let parts = remaining.components
+        let seconds = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
+        return max(0.02, min(0.15, Float(seconds)))
+    }
+
+    static func scan<Element>(_ root: Element, into result: inout Snapshot, deadline: ContinuousClock.Instant,
+                              metadata: (Element) -> (role: String, label: String)?, frame: (Element) -> CGRect?,
+                              children: (Element) -> [Element], state: (Element, String) -> (Bool, String)) {
+        func walk(_ element: Element, path: [Int], depth: Int, context: String) {
+            guard path.count <= maxPhysicalDepth, result.nodes.count < maxNodes, .now < deadline, !Task.isCancelled
+            else { result.truncated = true; return }
+            guard let info = metadata(element) else { return }
+            let box = frame(element)
+            if let box, !box.isEmpty, !box.intersects(result.bounds) { return }
+            let interactive = roles.contains(info.role)
+            let nextDepth = depth + (!path.isEmpty && (interactive || !info.label.isEmpty) ? 1 : 0)
+            guard nextDepth <= maxSemanticDepth else { result.truncated = true; return }
+            if interactive, let box, !box.isEmpty {
+                let (enabled, value) = state(element, info.role)
+                if !info.label.isEmpty || info.role != "AXStaticText" || !value.isEmpty {
+                    result.nodes.append(Node(path: path, role: info.role, label: info.label, context: context,
+                                             frame: box, enabled: enabled, value: value))
+                }
+            }
+            if info.role == "AXStaticText" { return }
+            let parent = info.label.isEmpty ? context : String((context + " " + info.label).suffix(240))
+            for (i, child) in children(element).enumerated() {
+                if .now >= deadline || result.nodes.count >= maxNodes || Task.isCancelled { result.truncated = true; break }
+                walk(child, path: path + [i], depth: nextDepth, context: parent)
+            }
+        }
+        walk(root, path: [], depth: 0, context: "")
+    }
+
     // AX objects stay on the worker. Only a path and the observed identity cross the actor boundary.
     private struct Reader {
         let target: Target
         let app: AXUIElement
-        let deadline = ContinuousClock.now + .milliseconds(400)
-        static let roles: Set<String> = ["AXButton", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXTextField",
-            "AXTextArea", "AXSlider", "AXTab", "AXMenuItem", "AXRow", "AXLink", "AXDisclosureTriangle", "AXStaticText"]
-
+        let deadline = ContinuousClock.now + .milliseconds(450)
         init(_ target: Target) throws {
             self.target = target
             app = AXUIElementCreateApplication(target.pid)
@@ -147,7 +195,7 @@ struct AssistantAX: Sendable {
         func ready(_ element: AXUIElement) -> Bool {
             let remaining = ContinuousClock.now.duration(to: deadline)
             guard remaining > .zero, !Task.isCancelled, !IsSecureEventInputEnabled() else { return false }
-            AXUIElementSetMessagingTimeout(element, min(0.15, Float(remaining.components.attoseconds) / 1e18))
+            AXUIElementSetMessagingTimeout(element, AssistantAX.timeout(remaining))
             return true
         }
 
@@ -186,16 +234,10 @@ struct AssistantAX: Sendable {
 
         func metadata(_ element: AXUIElement) -> (role: String, label: String)? {
             guard ready(element) else { return nil }
-            let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
-                        kAXHelpAttribute, kAXIdentifierAttribute, "AXHidden"]
             var result: CFArray?
-            guard AXUIElementCopyMultipleAttributeValues(element, keys as CFArray, [], &result) == .success,
-                  let values = result as? [AnyObject], values.count == keys.count,
-                  let role = values[0] as? String, values[6] as? Bool != true else { return nil }
-            let fields = values.prefix(6).compactMap { $0 as? String }
-            guard !AssistantSafety.secureNode(fields) else { return nil }
-            let label = [values[2], values[3], values[4]].compactMap { $0 as? String }.first { !$0.isEmpty } ?? ""
-            return (role, String(label.prefix(120)))
+            guard AXUIElementCopyMultipleAttributeValues(element, metadataKeys as CFArray, [], &result) == .success,
+                  let values = result as? [AnyObject] else { return nil }
+            return AssistantAX.metadata(values)
         }
 
         func nodeValue(_ element: AXUIElement, role: String) -> String {
@@ -212,29 +254,9 @@ struct AssistantAX: Sendable {
             let focused = try window()
             guard let bounds = frame(focused), let info = metadata(focused) else { throw Self.noWindow }
             var result = Snapshot(target: target, window: CFHash(focused), title: info.label, bounds: bounds)
-            func walk(_ el: AXUIElement, path: [Int], context: String) {
-                guard path.count <= 10, result.nodes.count < 250, .now < deadline, !Task.isCancelled else {
-                    result.truncated = true
-                    return
-                }
-                guard let info = metadata(el), let box = frame(el), box.intersects(bounds) else { return }
-                let label = info.label
-                if Self.roles.contains(info.role) {
-                    let value = nodeValue(el, role: info.role)
-                    let enabled = attribute(el, kAXEnabledAttribute) as? Bool ?? false
-                    if !label.isEmpty || info.role != "AXStaticText" || !value.isEmpty {
-                        result.nodes.append(Node(path: path, role: info.role, label: label, context: context, frame: box,
-                                                 enabled: enabled, value: value))
-                    }
-                }
-                if info.role == "AXStaticText" { return }
-                let parent = label.isEmpty ? context : String((context + " " + label).suffix(240))
-                for (i, child) in children(el).enumerated() {
-                    walk(child, path: path + [i], context: parent)
-                    if .now >= deadline || result.nodes.count >= 250 || Task.isCancelled { result.truncated = true; break }
-                }
+            AssistantAX.scan(focused, into: &result, deadline: deadline, metadata: metadata, frame: frame, children: children) {
+                (attribute($0, kAXEnabledAttribute) as? Bool ?? false, nodeValue($0, role: $1))
             }
-            walk(focused, path: [], context: "")
             try check()
             return result
         }
@@ -244,9 +266,10 @@ struct AssistantAX: Sendable {
             guard attribute(app, kAXFrontmostAttribute) as? Bool == true else { throw stale }
         }
 
-        func perform(_ node: Node, in snapshot: Snapshot, value: Value?) throws {
+        func perform(_ node: Node, in snapshot: Snapshot, value: Value?) throws -> CGPoint? {
             let focused = try window()
-            guard CFHash(focused) == snapshot.window, frame(focused) == snapshot.bounds,
+            guard CFHash(focused) == snapshot.window, let bounds = frame(focused),
+                  AssistantCoordinateTransform.unchanged(snapshot.bounds, bounds),
                   metadata(focused)?.label == snapshot.title else { throw stale }
             var element = focused
             for index in node.path {
@@ -256,7 +279,8 @@ struct AssistantAX: Sendable {
                 element = next[index]
             }
             guard let info = metadata(element), info.role == node.role, info.label == node.label,
-                  frame(element) == node.frame, attribute(element, kAXEnabledAttribute) as? Bool == true,
+                  let box = frame(element), AssistantCoordinateTransform.unchanged(node.frame, box),
+                  attribute(element, kAXEnabledAttribute) as? Bool == true,
                   nodeValue(element, role: node.role) == node.value else { throw stale }
             try checkFront()
             if let value {
@@ -264,31 +288,24 @@ struct AssistantAX: Sendable {
                 var writable = DarwinBoolean(false)
                 guard ready(element), AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &writable) == .success,
                       writable.boolValue else { throw LumenError("此控件的值不可写。") }
-                try check()
+                try checkFront()
                 guard ready(element), AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, object) == .success
                 else { throw LumenError("未能更改控件的值。") }
             } else {
                 guard ready(element) else { throw stale }
                 let status = AXUIElementPerformAction(element, kAXPressAction as CFString)
-                if status == .actionUnsupported { try click(element, in: focused, node: node, bounds: snapshot.bounds) }
-                else if status != .success { throw LumenError("无法按下目标控件。") }
+                if status == .actionUnsupported {
+                    let point = CGPoint(x: box.midX, y: box.midY)
+                    var hit: AXUIElement?
+                    guard bounds.contains(box), !node.label.isEmpty, ready(focused),
+                          AXUIElementCopyElementAtPosition(focused, Float(point.x), Float(point.y), &hit) == .success,
+                          hit == element else { throw stale }
+                    try checkFront()
+                    return point
+                }
+                guard status == .success else { throw LumenError("无法按下目标控件。") }
             }
-        }
-
-        func click(_ element: AXUIElement, in window: AXUIElement, node: Node, bounds: CGRect) throws {
-            let point = CGPoint(x: node.frame.midX, y: node.frame.midY)
-            var hit: AXUIElement?
-            guard bounds.contains(node.frame), ready(window),
-                  AXUIElementCopyElementAtPosition(window, Float(point.x), Float(point.y), &hit) == .success,
-                  hit == element, !node.label.isEmpty,
-                  let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
-                  let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)
-            else { throw stale }
-            try checkFront()
-            for event in [down, up] {
-                event.setIntegerValueField(.eventSourceUserData, value: AssistantGuard.marker)
-                event.postToPid(target.pid)
-            }
+            return nil
         }
 
         func menu(_ titles: [String]) throws {
@@ -325,16 +342,11 @@ extension AssistantTools {
         return AssistantAX.Target(pid: app.processIdentifier, bundle: bundle, name: app.localizedName ?? bundle)
     }
 
-    func checkFront(_ target: AssistantAX.Target) throws {
-        try check(target.bundle)
-        guard let app = front, app.processIdentifier == target.pid, app.bundleIdentifier == target.bundle else {
-            throw AssistantAX.stale
-        }
-    }
-
     func readAX(_ target: AssistantAX.Target) async throws -> AssistantAX.Snapshot {
+        let epoch = engine?.sessionEpoch
         try check(target.bundle)
         let snapshot = try await AssistantAX.snapshot(target)
+        try checkSession(epoch)
         try check(target.bundle)
         return snapshot
     }
@@ -354,6 +366,7 @@ extension AssistantTools {
         let detail: String
         let title: String
         let risk: RiskTier
+        let epoch = engine?.sessionEpoch
         let perform: @MainActor () async throws -> Void
         if call.name == "ax_menu_click" {
             guard let path = args.menu_path, (2...6).contains(path.count),
@@ -377,7 +390,17 @@ extension AssistantTools {
             detail = (label.isEmpty ? "\(node.role) #\(id)" : label) + (args.value.map { " → " + $0.text } ?? "")
             risk = try AssistantSafety.controlRisk(bundle: snapshot.target.bundle, label: label,
                 context: snapshot.title + " " + node.context, input: args.value?.text)
-            perform = { try await AssistantAX.perform(node, in: latest, value: args.value) }
+            perform = { [self] in
+                if let point = try await AssistantAX.perform(node, in: latest, value: args.value) {
+                    let input = AssistantInput(sink: sink) { [self] _ in
+                        try checkSession(epoch)
+                        try checkFront(latest.target)
+                        guard AXIsProcessTrusted() else { throw WindowAccess.PermissionDenied() }
+                        try AssistantVision.checkAXPoint(point, in: latest)
+                    }
+                    try await input.click(point)
+                }
+            }
         }
         let target = snapshot.target
         try checkFront(target)
@@ -386,12 +409,16 @@ extension AssistantTools {
             try checkFront(target)
             ax.reset()
             lastFrame = nil
+            try checkSession(epoch)
             try await perform()
+            try checkSession(epoch)
             try checkFront(target)
             return .verify {
                 try await Task.sleep(for: .milliseconds(150))
+                try self.checkSession(epoch)
                 try self.checkFront(target)
                 let after = try await self.readAX(target)
+                try self.checkSession(epoch)
                 return AssistantVerification(text: self.ax.replace(with: after), before: snapshot.fingerprint, after: after.fingerprint)
             }
         }

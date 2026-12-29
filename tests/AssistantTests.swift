@@ -239,12 +239,47 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     expectEqual(engine.state, .idle)
 }
 
+@MainActor private final class AssistantTestSink: AssistantEventSink {
+    var events = [CGEvent]()
+    var onEvent: ((CGEventType) -> Void)?
+    func post(_ event: CGEvent, to pid: pid_t?) {
+        precondition(event.getIntegerValueField(.eventSourceUserData) == AssistantGuard.marker)
+        precondition((pid != nil) == (event.type == .keyDown || event.type == .keyUp))
+        events.append(event)
+        onEvent?(event.type)
+    }
+}
+
 @MainActor private final class AssistantTestTools: AssistantTools {
+    var fixture: AssistantVision.Frame?
+    var ocr = ""
+    var recaptures = 0
+    var blocked = false
+    override func checkFront(_ target: AssistantAX.Target) throws {
+        try check(target.bundle)
+        if blocked { throw AssistantAX.stale }
+    }
+    override func inspect(_ frame: AssistantVision.Frame, at point: CGPoint?) throws -> AssistantVision.Hit? {
+        try checkFront(frame.target)
+        if let point { precondition(frame.transform.quartzRect.contains(point)) }
+        return nil
+    }
+    override func localText(_ frame: AssistantVision.Frame, at point: CGPoint) async throws -> String { ocr }
+    override func recapture(_ frame: AssistantVision.Frame) async throws -> AssistantVision.Frame {
+        recaptures += 1
+        return fixture ?? frame
+    }
+    override func previewVision(_ point: CGPoint) async throws {}
     var performed = [String]()
     var canFallback = false
     var fallbackCount = 0
     var simulatedFocus: Focus?
-    override func focus() -> Focus? { simulatedFocus }
+    var changingFocus = false
+    private var window: CGWindowID = 0
+    override func focus() -> Focus? {
+        if changingFocus { window += 1; return .init(pid: 7, window: window) }
+        return simulatedFocus
+    }
     override func fallback() async throws -> Data? {
         guard canFallback else { return nil }
         fallbackCount += 1
@@ -254,10 +289,11 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     var delayed: CheckedContinuation<Void, Never>?
     override func check(_ target: String? = nil) throws { try Task.checkCancellation() }
     override func context() throws -> String { "测试" }
-    override func prepare(_ call: AssistantToolCall, mode: AssistantMode) async throws -> AssistantAction {
-        if hold { await withCheckedContinuation { delayed = $0 } }
+    override func prepare(_ call: AssistantToolCall, mode: AssistantMode, canObserve: Bool) async throws -> AssistantAction {
+        if hold && call.name != "list_windows" { await withCheckedContinuation { delayed = $0 } }
         if call.name == "vision_capture" {
             return AssistantAction(title: "模拟看屏") {
+                self.lastFrame = self.fixture
                 self.performed.append("capture")
                 return .image("截图", Data([1, 2, 3]))
             }
@@ -284,7 +320,7 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
                 return .observation("测试完成")
             }
         }
-        return try await super.prepare(call, mode: mode)
+        return try await super.prepare(call, mode: mode, canObserve: canObserve)
     }
 }
 
@@ -313,16 +349,24 @@ private extension AssistantGuard {
     keys.press(700, flags: .maskCommand)
     keys.press(800)
     keys.press(900, tag: AssistantGuard.marker)
+    let click = CGEvent(source: nil)!
+    click.setIntegerValueField(.eventSourceUserData, value: AssistantGuard.marker)
+    keys.receive(.leftMouseDown, click)
+    expectEqual(engine.sessionEpoch, epoch)
+    keys.press(930)
+    expectEqual(engine.state, .idle)
+    engine.input("尚未提交")
+    let restarted = engine.sessionEpoch
     keys.press(950, release: false)
     keys.press(970, repeating: true)
     keys.press(1000)
     keys.stop()
     keys.press(1100)
     expectEqual(engine.state, .inputText(mode: .act, draft: "尚未提交"))
-    expectEqual(engine.sessionEpoch, epoch)
+    expectEqual(engine.sessionEpoch, restarted)
     keys.press(1500)
     expectEqual(engine.state, .idle)
-    expectEqual(engine.sessionEpoch, epoch + 1)
+    expectEqual(engine.sessionEpoch, restarted + 1)
 
     let mic = AssistantTestSpeech()
     engine.listen(using: mic)
@@ -346,7 +390,8 @@ private extension AssistantGuard {
 }
 
 @MainActor private func testAssistantEngine(_ launcher: Launcher, session: URLSession) async throws {
-    let tools = AssistantTestTools()
+    let sink = AssistantTestSink()
+    let tools = AssistantTestTools(sink: sink)
     tools.launcher = launcher
     let engine = AssistantEngine(store: launcher.store, tools: tools, session: session)
     let keys = AssistantGuard(engine)
@@ -358,6 +403,15 @@ private extension AssistantGuard {
     launcher.lockScreen = { locked += 1 }
     try await testSpeechPreview(engine)
     try await testAssistantInterrupt(engine)
+    var takeovers = Set<String>()
+    engine.onStateChange = { [weak engine] state in
+        guard let engine, engine.mode == .act else { return }
+        switch state {
+        case .acting: precondition(engine.canTakeOver); takeovers.insert("acting")
+        case .verifying: precondition(engine.canTakeOver); takeovers.insert("verifying")
+        default: break
+        }
+    }
     precondition(locked == 0 && tools.performed.isEmpty)
     func start(_ replies: [AssistantStub.Reply]) {
         AssistantStub.replies.withLock { $0 = replies }
@@ -433,6 +487,9 @@ private extension AssistantGuard {
         start([assistantReply([right])])
         try await assistantWait { tools.delayed != nil }
         let epoch = engine.sessionEpoch
+        precondition(!engine.canTakeOver)
+        engine.pauseByUser()
+        expectEqual(engine.sessionEpoch, epoch)
         if reason == .escape {
             keys.press(1000)
             keys.press(1200)
@@ -442,8 +499,19 @@ private extension AssistantGuard {
         await Task.yield()
         precondition(engine.sessionEpoch > epoch && engine.state == .idle && tools.performed.isEmpty)
     }
-    start([assistantReply([right])])
+    tools.changingFocus = true
+    start([assistantReply([finish])])
     try await assistantWait { tools.delayed != nil }
+    tools.delayed?.resume()
+    tools.delayed = nil
+    try await answer()
+    start([assistantReply([("list_windows", "{}")]), assistantReply([right])])
+    try await assistantWait { if case .pausedByUser = engine.state { return true }; return false }
+    engine.abort(reason: .closed)
+    tools.changingFocus = false
+    start([assistantReply([("list_windows", "{}")]), assistantReply([right])])
+    try await assistantWait { tools.delayed != nil }
+    precondition(engine.canTakeOver)
     engine.pauseByUser()
     if case .pausedByUser = engine.state {} else { preconditionFailure("Mouse takeover ignored") }
     tools.delayed?.resume()
@@ -505,9 +573,26 @@ private extension AssistantGuard {
     try await answer()
     expectEqual(try AssistantStub.messages().count, 2)
     tools.performed.removeAll()
-    start(Array(repeating: assistantReply([capture]), count: 5))
+    start(Array(repeating: assistantReply([capture]), count: 7))
     try await assistantWait { if case .failed = engine.state { return true }; return false }
-    expectEqual(tools.performed, Array(repeating: "capture", count: 4))
+    expectEqual(tools.performed, Array(repeating: "capture", count: 6))
+    engine.abort(reason: .closed)
+    engine.select(.act)
+    tools.fixture = try assistantFrame()
+    for input in [("vision_type_text", #"{"text":"你好"}"#), ("vision_hotkey", #"{"key":"a","modifiers":["cmd"]}"#),
+                  ("vision_click", #"{"x":500,"y":500,"clicks":1,"button":"left","target_desc":"新建"}"#)] {
+        engine.abort(reason: .closed)
+        tools.performed.removeAll()
+        sink.events.removeAll()
+        start(Array(repeating: assistantReply([capture]), count: 6) + [assistantReply([input]), assistantReply([finish])])
+        try await answer()
+        expectEqual(tools.performed, Array(repeating: "capture", count: 6))
+        precondition(!sink.events.isEmpty && tools.recaptures == 0)
+        let messages = try AssistantStub.messages()
+        precondition(messages.allSatisfy { $0["content"] is String })
+    }
+    expectEqual(takeovers, Set(["acting", "verifying"]))
+    engine.onStateChange = nil
     engine.abort(reason: .closed)
     var config = engine.config
     config.maxSteps = 1
@@ -590,6 +675,8 @@ private extension AssistantGuard {
     }
     try testModelSources(directory.appendingPathComponent("sources"))
     try testAssistantVision()
+    try testAssistantTraversal()
+    try await testAssistantInputs()
     try testAssistantAX()
     try testAssistantParser()
     let connection = URLSessionConfiguration.ephemeral
@@ -680,6 +767,144 @@ private func testAssistantAX() throws {
     precondition(motion.accept(dx: 0, dy: 0, click: true, time: 1, tag: 0))
 }
 
+private func assistantFrame(display: CGDirectDisplayID? = nil, gray: CGFloat = 0) throws -> AssistantVision.Frame {
+    let context = CGContext(data: nil, width: 200, height: 100, bitsPerComponent: 8, bytesPerRow: 200,
+        space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)!
+    let rect = CGRect(x: 0, y: 0, width: 200, height: 100)
+    context.setFillColor(gray: gray, alpha: 1)
+    context.fill(rect)
+    let image = context.makeImage()!
+    return try AssistantVision.Frame(target: .init(pid: 99, bundle: "example", name: "测试"), scope: display == nil ? .focused_window : .active_display,
+        windowID: 7, transform: .init(quartzRect: rect, pixels: rect.size, primaryHeight: 100),
+        image: image, diff: AssistantFrameDiff(image), displayID: display)
+}
+
+private func testAssistantTraversal() throws {
+    let box = CGRect(x: 0, y: 0, width: 300, height: 200)
+    func scan(_ depth: Int, labeled: Int = 0, outside: Bool = false) -> AssistantAX.Snapshot {
+        var snapshot = AssistantAX.Snapshot(target: .init(pid: 1, bundle: "app", name: "应用"), window: 2, title: "", bounds: box)
+        AssistantAX.scan(0, into: &snapshot, deadline: .now + .seconds(1), metadata: {
+            $0 == depth ? ("AXButton", "按钮") : ($0 % 2 == 0 ? "AXGroup" : "AXWebArea", $0 <= labeled ? "标题" : "")
+        }, frame: {
+            if $0 == depth { return box }
+            if outside && $0 == 1 { return box.offsetBy(dx: 301, dy: 0) }
+            return $0 % 2 == 0 ? nil : .zero
+        }, children: { $0 < depth ? [$0 + 1] : [] }, state: { _, _ in (true, "") })
+        return snapshot
+    }
+    expectEqual(scan(24, labeled: 9).nodes.first?.path.count, 24)
+    precondition(scan(25).truncated && scan(25).nodes.isEmpty)
+    precondition(scan(18, labeled: 10).truncated && scan(18, labeled: 10).nodes.isEmpty)
+    precondition(scan(4, outside: true).nodes.isEmpty)
+    var values: [AnyObject] = ["AXTextField", "", "", "", "", "搜索", "id", false] as [AnyObject]
+    expectEqual(AssistantAX.metadataKeys[5], kAXPlaceholderValueAttribute)
+    expectEqual(AssistantAX.metadata(values)?.label, "搜索")
+    values[4] = "帮助" as NSString
+    expectEqual(AssistantAX.metadata(values)?.label, "帮助")
+    values[5] = "密码" as NSString
+    precondition(AssistantAX.metadata(values) == nil)
+    expectEqual(AssistantAX.timeout(.seconds(1)), 0.15)
+    expectEqual(AssistantAX.timeout(.milliseconds(1001)), 0.15)
+    expectEqual(AssistantAX.timeout(.milliseconds(1)), 0.02)
+}
+
+@MainActor private func testAssistantInputs() async throws {
+    let frame = try assistantFrame(display: 9)
+    let bounds = frame.transform.quartzRect
+    let second = bounds.offsetBy(dx: -200, dy: 0)
+    func display(_ index: Int?, window: CGRect) throws -> CGDirectDisplayID {
+        try AssistantVision.selectDisplay(index: index, screens: [9, 3], displays: [(3, second), (9, bounds)],
+            window: window, pointer: CGPoint(x: -50, y: 50))
+    }
+    expectEqual(try display(nil, window: bounds), 9)
+    expectEqual(try display(nil, window: bounds.offsetBy(dx: 800, dy: 0)), 3)
+    expectEqual(try display(2, window: bounds), 3)
+    for bad in [0, 3, Int.min] { assistantRejects { _ = try display(bad, window: bounds) } }
+    func row(_ pid: pid_t, _ id: CGWindowID, _ box: CGRect) -> [String: Any] {
+        [kCGWindowOwnerPID as String: pid, kCGWindowNumber as String: id, kCGWindowLayer as String: 0,
+         kCGWindowBounds as String: box.dictionaryRepresentation]
+    }
+    let point = CGPoint(x: 175, y: 10)
+    let rows = [row(getpid(), 9, bounds), row(80001, 8, bounds), row(99, 7, bounds)]
+    func hit(_ scope: AssistantVision.Scope, _ bundle: String, at location: CGPoint) throws -> AssistantVision.Hit? {
+        try AssistantVision.hit(scope: scope, point: location, bounds: bounds, target: frame.target, windowID: 7,
+                                rows: rows) { $0 == 99 ? "example" : bundle }
+    }
+    expectEqual(try hit(.active_display, "other", at: point)?.pid, 80001)
+    assistantRejects { _ = try hit(.active_display, "com.apple.Passwords", at: point) }
+    assistantRejects { _ = try hit(.active_display, "other", at: CGPoint(x: -1, y: 10)) }
+    assistantRejects { _ = try hit(.focused_window, "other", at: point) }
+    let icon = try AssistantVision.pointerRisk(bundle: "browser", label: "新标签", text: "")
+    precondition(icon == .reversible && !icon.requiresConfirmation(.balanced) && icon.requiresConfirmation(.strict))
+    expectEqual(try AssistantVision.pointerRisk(bundle: "app", label: "图标", text: "删除"), .high)
+    expectEqual(try AssistantVision.pointerRisk(bundle: "app", label: "支付", text: ""), .high)
+    for (label, text) in [(" ", ""), ("图标", "验证码"), ("密码", "")] {
+        assistantRejects { _ = try AssistantVision.pointerRisk(bundle: "app", label: label, text: text) }
+    }
+    assistantRejects { _ = try AssistantVision.pointerRisk(bundle: "com.apple.systempreferences", label: "显示器", text: "") }
+    let sink = AssistantTestSink()
+    let tools = AssistantTestTools(sink: sink)
+    expectEqual(tools.displayNote(frame), "")
+    expectEqual(tools.displayNote(try assistantFrame(display: 3)), "")
+    precondition(tools.displayNote(frame).contains("无明显变化"))
+    expectEqual(tools.displayNote(try assistantFrame(display: 9, gray: 1)), "")
+    tools.reset()
+    precondition(tools.displayFingerprints.isEmpty)
+    func drag(_ x: Int, _ y: Int) async throws -> AssistantAction {
+        tools.lastFrame = frame
+        let call = AssistantToolCall(id: "d", name: "vision_drag",
+            argumentsJSON: #"{"from_x":\#(x),"from_y":0,"to_x":1000,"to_y":\#(y),"target_desc":"滑块"}"#)
+        return try await tools.prepareVision(call, mode: .act, canObserve: false)
+    }
+    precondition(AssistantTools.schemas(for: .act).contains { $0.name == "vision_drag" })
+    for (x, y) in [(-1, 5), (5, 1001)] {
+        do { _ = try await drag(x, y); preconditionFailure("Out of bounds drag accepted") } catch {}
+    }
+    let action = try await drag(0, 1000)
+    _ = try await action.perform()
+    expectEqual(sink.events.map(\.type), [.mouseMoved, .leftMouseDown] + Array(repeating: .leftMouseDragged, count: 10) + [.leftMouseUp])
+    expectEqual(sink.events.last?.location, CGPoint(x: 199, y: 99))
+    precondition(sink.events.map(\.timestamp) == sink.events.map(\.timestamp).sorted())
+    for loseFocus in [true, false] {
+        tools.blocked = false
+        sink.events.removeAll()
+        sink.onEvent = { type in
+            if type == .leftMouseDragged {
+                if loseFocus { tools.blocked = true } else { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        let interrupted = Task { try await action.perform() }
+        do { _ = try await interrupted.value; preconditionFailure("Interrupted drag continued") } catch {}
+        expectEqual(sink.events.map(\.type), [.mouseMoved, .leftMouseDown, .leftMouseDragged, .leftMouseUp])
+        expectEqual(sink.events.last?.location, sink.events[2].location)
+    }
+    sink.onEvent = nil
+    sink.events.removeAll()
+    let input = AssistantInput(sink: sink) { _ in try Task.checkCancellation() }
+    try await input.click(point, count: 2)
+    expectEqual(sink.events.map(\.type), [.mouseMoved, .leftMouseDown, .leftMouseUp, .leftMouseDown, .leftMouseUp])
+    expectEqual(sink.events.dropFirst().map { $0.getIntegerValueField(.mouseEventClickState) }, [1, 1, 2, 2])
+    precondition(sink.events[1] !== sink.events[3] && sink.events[2] !== sink.events[4])
+    try await input.scroll(point, dx: 4, dy: -9)
+    expectEqual(sink.events.suffix(2).map(\.type), [.mouseMoved, .scrollWheel])
+    sink.events.removeAll()
+    let text = String(repeating: "字", count: 19) + "😀" + String(repeating: "\u{301}", count: 30)
+    try await input.type(text, submit: false, to: 99)
+    var received = ""
+    for key in sink.events where key.type == .keyDown {
+        var units = [UInt16](repeating: 0, count: 64)
+        var n = 0
+        key.keyboardGetUnicodeString(maxStringLength: units.count, actualStringLength: &n, unicodeString: &units)
+        precondition((1...20).contains(n))
+        received += String(decoding: units.prefix(n), as: UTF16.self)
+    }
+    expectEqual(received, text)
+    var calls = 0
+    let ready = try await AssistantTools.waitForActivation { calls += 1; return (calls > 1, "其他应用") }
+    expectEqual(ready, "已打开应用")
+    expectEqual(try await AssistantTools.waitForActivation(timeout: .zero) { (false, "其他应用") }, "应用已启动，当前前台为 其他应用")
+}
+
 @MainActor private func testAssistantVision() throws {
     for scale in [CGFloat(1), 2] {
         for origin in [CGPoint.zero, CGPoint(x: -1280, y: -800), CGPoint(x: 1280, y: 150)] {
@@ -709,7 +934,7 @@ private func testAssistantAX() throws {
     let second = try AssistantFrameDiff(context.makeImage()!)
     precondition(first.mad(second) > 120)
     let readOnly = ["open_app", "arrange_window", "ax_set_value", "ax_press", "ax_menu_click", "vision_click",
-                    "vision_hotkey", "vision_scroll", "vision_type_text"]
+                    "vision_hotkey", "vision_scroll", "vision_drag", "vision_type_text"]
     for mode in [AssistantMode.guide, .ask] {
         let schemas = AssistantTools.schemas(for: mode)
         precondition(Set(schemas.map(\.name)).isDisjoint(with: readOnly))

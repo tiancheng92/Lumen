@@ -30,16 +30,53 @@ extension AssistantToolSchema {
 @MainActor
 class AssistantTools {
     weak var launcher: Launcher?
+    weak var engine: AssistantEngine?
+    let sink: any AssistantEventSink
     var ax = AssistantAX()
     var lastFrame: AssistantVision.Frame?
+    var displayFingerprints = [CGDirectDisplayID: AssistantFrameDiff]()
     let overlay = AssistantOverlay()
+    init(sink: any AssistantEventSink = LiveAssistantEventSink()) { self.sink = sink }
+
+    func checkSession(_ epoch: UInt64?) throws {
+        guard epoch == engine?.sessionEpoch else { throw CancellationError() }
+        try check()
+    }
+
+    func checkFront(_ target: AssistantAX.Target) throws {
+        try check(target.bundle)
+        guard let app = front, app.processIdentifier == target.pid, app.bundleIdentifier == target.bundle else {
+            throw AssistantAX.stale
+        }
+    }
+
+    func inspect(_ frame: AssistantVision.Frame, at point: CGPoint?) throws -> AssistantVision.Hit? {
+        try checkFront(frame.target)
+        guard AXIsProcessTrusted() else { throw WindowAccess.PermissionDenied() }
+        let hit = try frame.checkWindow(at: point)
+        if let hit { try check(hit.bundle) }
+        if frame.target.bundle == "com.apple.systempreferences" || hit?.bundle == "com.apple.systempreferences" {
+            throw LumenError("请使用辅助功能控件操作系统设置，权限变更须手动完成。")
+        }
+        return hit
+    }
+
+    func localText(_ frame: AssistantVision.Frame, at point: CGPoint) async throws -> String {
+        try await frame.localText(at: point)
+    }
+
+    func recapture(_ frame: AssistantVision.Frame) async throws -> AssistantVision.Frame {
+        try await AssistantVision.capture(frame.target, scope: frame.scope, launcher: launcher, displayID: frame.displayID)
+    }
+
+    func previewVision(_ point: CGPoint) async throws { try await overlay.preview(point) }
     static let positions: [String: WindowCommand] = ["left": .left, "right": .right, "top": .top, "bottom": .bottom,
         "top_left": .topLeft, "top_right": .topRight, "bottom_left": .bottomLeft, "bottom_right": .bottomRight, "maximize": .maximize]
     private static let commands: [String: Hit] = ["screenshot": .screenshot, "image_translation": .imageTranslation,
         "ocr": .ocr, "document": .document, "recording": .recording, "brew_services": .brew, "translate": .translate,
         "ip_lookup": .ipLookup, "tls_inspect": .tlsInspect, "whois_lookup": .whoisLookup, "yunshu": .yunshu,
         "cloud_music": .cloudMusic, "screen_annotate": .screenAnnotate, "lock_screen": .lockScreen]
-    static let invalid = LumenError("助手收到无效或不允许的工具参数，已停止执行。")
+    nonisolated static let invalid = LumenError("助手收到无效或不允许的工具参数，已停止执行。")
 
     static func schemas(for mode: AssistantMode) -> [AssistantToolSchema] {
         let string = ["type": "string"]
@@ -72,8 +109,9 @@ class AssistantTools {
         }
         let number: [String: Any] = ["type": "number", "minimum": 0, "maximum": 1000]
         let integer = ["type": "integer"]
-        tools.append(.tool("vision_capture", "按需观察画面，优先前台单窗口。使用截图左上原点归一化坐标 0 至 1000。",
+        tools.append(.tool("vision_capture", "优先前台窗口。active_display 可按 list_windows 的屏幕编号单独截屏，默认目标窗口所在屏。",
             ["scope": ["type": "string", "enum": ["focused_window", "active_display"]] as [String: Any],
+             "display_index": ["type": "integer", "minimum": 1] as [String: Any],
              "app_name": string], required: ["scope"]))
         if mode == .guide {
             let region: [String: Any] = ["type": "object", "properties": ["x": number, "y": number, "width": number, "height": number],
@@ -88,6 +126,9 @@ class AssistantTools {
                     "clicks": ["type": "integer", "enum": [1, 2]] as [String: Any],
                     "button": ["type": "string", "enum": ["left", "right"]] as [String: Any]],
                     required: ["x", "y", "target_desc", "clicks", "button"]),
+                .tool("vision_drag", "在最新截图内从起点拖到终点", ["from_x": number, "from_y": number,
+                    "to_x": number, "to_y": number, "target_desc": string],
+                    required: ["from_x", "from_y", "to_x", "to_y", "target_desc"]),
                 .tool("vision_scroll", "在截图中的位置滚动像素", ["x": number, "y": number, "delta_x": integer,
                     "delta_y": integer], required: ["x", "y", "delta_x", "delta_y"]),
                 .tool("vision_type_text", "在已聚焦的控件输入单行文字", ["text": string, "submit": ["type": "boolean"]], required: ["text"]),
@@ -162,11 +203,24 @@ class AssistantTools {
         }
     }
 
-    func prepare(_ call: AssistantToolCall, mode: AssistantMode) async throws -> AssistantAction {
+    static func waitForActivation(timeout: Duration = .milliseconds(1500),
+                                  status: () throws -> (ready: Bool, front: String)) async throws -> String {
+        let deadline = ContinuousClock.now + timeout
+        while true {
+            try Task.checkCancellation()
+            let state = try status()
+            if state.ready { return "已打开应用" }
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            if remaining <= .zero { return "应用已启动，当前前台为 " + state.front }
+            try await Task.sleep(for: min(.milliseconds(80), remaining))
+        }
+    }
+
+    func prepare(_ call: AssistantToolCall, mode: AssistantMode, canObserve: Bool) async throws -> AssistantAction {
         try check()
         guard let launcher else { throw Self.invalid }
         if call.name.hasPrefix("vision_") || call.name == "guide_annotate" {
-            return try await prepareVision(call, mode: mode)
+            return try await prepareVision(call, mode: mode, canObserve: canObserve)
         }
         if call.name.hasPrefix("ax_") { return try await prepareAX(call, mode: mode) }
         let args = try Self.arguments(Arguments.self, for: call)
@@ -229,11 +283,13 @@ class AssistantTools {
                 try check(Bundle(url: URL(fileURLWithPath: matches[0].path))?.bundleIdentifier)
             }
             let active = front
+            let epoch = engine?.sessionEpoch
             if arrange && !AXIsProcessTrusted() { throw WindowAccess.PermissionDenied() }
             return AssistantAction(title: layout?.title ?? "打开应用", target: selected?.title ?? active?.localizedName,
                                    risk: .reversible) { [self] in
                 ax.reset()
                 lastFrame = nil
+                try checkSession(epoch)
                 let app: NSRunningApplication
                 if let selected {
                     let url = URL(fileURLWithPath: selected.path)
@@ -243,11 +299,23 @@ class AssistantTools {
                 } else if let active, active == front { app = active }
                 else { throw LumenError("目标窗口已切换，请重新选择。") }
                 try check(app.bundleIdentifier)
-                guard let layout else { return .observation("已打开应用") }
+                try checkSession(epoch)
+                guard let layout else {
+                    let status = try await Self.waitForActivation {
+                        try self.checkSession(epoch)
+                        try self.check(app.bundleIdentifier)
+                        let front = self.front
+                        let ready = app == front && (app.activationPolicy != .regular || self.focus()?.window != nil)
+                        return (ready, front?.localizedName ?? "未知应用")
+                    }
+                    try checkSession(epoch)
+                    return .observation(status)
+                }
                 let deadline = ContinuousClock.now + .milliseconds(2500)
                 while app != front || (try? WindowAccess(pid: app.processIdentifier)) == nil {
                     guard !app.isTerminated, .now < deadline else { throw LumenError("目标应用没有可排列的窗口。") }
                     try await Task.sleep(for: .milliseconds(100))
+                    try checkSession(epoch)
                     try check(app.bundleIdentifier)
                 }
                 try check(app.bundleIdentifier)
@@ -255,9 +323,11 @@ class AssistantTools {
                 let before = try WindowAccess(pid: pid).frame
                 try check(app.bundleIdentifier)
                 guard app == front else { throw AssistantAX.stale }
+                try checkSession(epoch)
                 try launcher.windows.run(layout, pid: pid, cycleOnRepeat: false)
                 return .verify {
                     try await Task.sleep(for: .milliseconds(220))
+                    try self.checkSession(epoch)
                     try self.check(app.bundleIdentifier)
                     guard !app.isTerminated else { throw AssistantAX.stale }
                     let after = try WindowAccess(pid: pid).frame
@@ -298,9 +368,12 @@ class AssistantTools {
 
     func fallback() async throws -> Data? {
         guard let target = ax.latest?.target, CGPreflightScreenCaptureAccess() else { return nil }
+        let epoch = engine?.sessionEpoch
         try checkFront(target)
         let frame = try await AssistantVision.capture(target, scope: .focused_window, launcher: launcher)
+        try checkSession(epoch)
         let data = try await frame.encode()
+        try checkSession(epoch)
         try checkFront(target)
         ax.reset()
         lastFrame = frame
@@ -310,6 +383,7 @@ class AssistantTools {
     func releaseObservation() {
         ax.reset()
         lastFrame = nil
+        displayFingerprints.removeAll()
     }
 
     func reset() {

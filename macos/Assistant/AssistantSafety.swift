@@ -54,7 +54,7 @@ enum AssistantSafety {
     }
 
     static func controlRisk(bundle: String, label: String, context: String, input: String? = nil) throws -> RiskTier {
-        if sensitive.contains(bundle) || secureNode([label]) { throw LumenError("助手已避让敏感控件。") }
+        if sensitive.contains(bundle) || secureNode([label, context]) { throw LumenError("助手已避让敏感控件。") }
         let words = (label + " " + context).lowercased()
         if bundle == "com.apple.systempreferences" {
             let protected = ["隐私", "安全性", "辅助功能", "屏幕录制", "输入监控", "完全磁盘", "麦克风", "自动化", "授权",

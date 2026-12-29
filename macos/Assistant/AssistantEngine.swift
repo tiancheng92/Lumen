@@ -40,6 +40,7 @@ enum RecoveryAction: Equatable, Sendable {
 }
 
 @MainActor @Observable final class AssistantEngine {
+    static let maxVisionInferences = 6
     enum StopReason { case escape, closed, sessionInactive, appTerminating, disabled }
     private let store: Store
     let tools: AssistantTools
@@ -71,6 +72,7 @@ enum RecoveryAction: Equatable, Sendable {
         self.tools = tools
         self.session = session
         config = (try? store.assistantConfig()) ?? AssistantConfig()
+        tools.engine = self
     }
 
     func reloadSettings() throws {
@@ -109,7 +111,8 @@ enum RecoveryAction: Equatable, Sendable {
     var canTakeOver: Bool {
         guard mode == .act else { return false }
         switch state {
-        case .acting, .verifying, .thinking: return true
+        case .acting, .verifying: return true
+        case .thinking: return steps > 0
         default: return false
         }
     }
@@ -292,15 +295,16 @@ enum RecoveryAction: Equatable, Sendable {
             state = .thinking(mode: mode, step: min(steps + 1, limit), maxSteps: limit,
                               summary: reporting ? "汇总结果" : steps == 0 ? "理解指令" : "核对下一步")
             if history.contains(where: \.hasImage) {
-                guard visionCalls < 4 else { throw LumenError("已达到 4 次看屏推理上限，已停止。") }
+                guard visionCalls < Self.maxVisionInferences else { throw LumenError("已达看屏推理上限。") }
                 visionCalls += 1
             }
-            let focus = mode == .act ? tools.focus() : nil
+            let trackFocus = mode == .act && steps > 0
+            let focus = trackFocus ? tools.focus() : nil
             let start = ContinuousClock.now
             let response = try await client.complete([AssistantMessage(.system, prompt)] + history,
                 mode: mode, tools: available, choice: mode == .act ? .required : .auto)
             try validate(epoch)
-            if mode == .act && focus != tools.focus() {
+            if trackFocus && focus != tools.focus() {
                 pauseByUser("前台窗口发生变化，已暂停。请检查弹窗或切回目标后继续。")
                 return
             }
@@ -329,11 +333,12 @@ enum RecoveryAction: Equatable, Sendable {
             var latestImage: Data?
             for call in response.toolCalls {
                 try validate(epoch)
-                if call.name.hasPrefix("vision_") && visionCalls >= 4 {
-                    throw LumenError("已完成 4 次看屏推理，已停止继续截图。")
+                let canObserve = visionCalls < Self.maxVisionInferences
+                if call.name == "vision_capture" && !canObserve {
+                    throw LumenError("已达看屏推理上限，已停止继续截图。")
                 }
                 let before = mode == .act ? tools.focus() : nil
-                let action = try await tools.prepare(call, mode: mode)
+                let action = try await tools.prepare(call, mode: mode, canObserve: canObserve)
                 try validate(epoch)
                 guard mode == .act || action.risk == .readOnly else { throw AssistantTools.invalid }
                 if action.risk.requiresConfirmation(config.confirmPolicy) {
@@ -358,10 +363,10 @@ enum RecoveryAction: Equatable, Sendable {
                 }
                 currentAction = action.title
                 var result = try await action.perform()
-                guard epoch == sessionEpoch else { return }
+                try validate(epoch)
                 if case .verify(let verify) = result {
-                    try validate(epoch)
                     state = .verifying(step: steps, maxSteps: limit, actionTitle: action.title)
+                    try validate(epoch)
                     let check = try await verify()
                     try validate(epoch)
                     do {
@@ -369,7 +374,7 @@ enum RecoveryAction: Equatable, Sendable {
                         let text = (check.changed ? "已观察到变化。\n" : "未观察到变化，请核实目标或更换方式。\n") + check.text
                         result = check.image.map { .image(text, $0) } ?? .observation(text)
                     } catch {
-                        guard call.name.hasPrefix("ax_"), !fallbackUsed, visionCalls < 4, steps < limit,
+                        guard call.name.hasPrefix("ax_"), !fallbackUsed, canObserve, steps < limit,
                               let data = try await tools.fallback() else { throw error }
                         try validate(epoch)
                         fallbackUsed = true
