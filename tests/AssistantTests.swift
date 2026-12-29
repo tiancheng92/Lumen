@@ -9,9 +9,11 @@ private final class AssistantStub: URLProtocol {
         var status = 200
         var mime = "application/json"
         var data: Data?
-        init(_ body: String? = nil, code: Int = 200, stream: Bool = false) {
+        let keepOpen: Bool
+        init(_ body: String? = nil, code: Int = 200, stream: Bool = false, keepOpen: Bool = false) {
             data = body.map { Data($0.utf8) }
             status = code
+            self.keepOpen = keepOpen
             if stream { mime = "text/event-stream" }
         }
     }
@@ -57,7 +59,7 @@ private final class AssistantStub: URLProtocol {
         let middle = data.count / 2
         client?.urlProtocol(self, didLoad: data.prefix(middle))
         client?.urlProtocol(self, didLoad: data.suffix(from: middle))
-        client?.urlProtocolDidFinishLoading(self)
+        if !reply.keepOpen { client?.urlProtocolDidFinishLoading(self) }
     }
 
     override func stopLoading() { Self.stopped.withLock { $0 += 1 } }
@@ -263,20 +265,26 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
 
 @MainActor private final class AssistantTestTools: AssistantTools {
     var fixture: AssistantVision.Frame?
-    var ocr = ""
+    var ocr = [String]()
     var recaptures = 0
     var frames = [AssistantVision.Frame]()
     var blocked = false
+    var blockedArea: CGRect?
     override func checkFront(_ target: AssistantAX.Target) throws {
         try check(target.bundle)
         if blocked { throw AssistantAX.stale }
     }
     override func inspect(_ frame: AssistantVision.Frame, at point: CGPoint?) throws -> AssistantVision.Hit? {
         try checkFront(frame.target)
-        if let point { precondition(frame.transform.quartzRect.contains(point)) }
+        if let point {
+            precondition(frame.transform.quartzRect.contains(point))
+            if blockedArea?.contains(point) == true { throw AssistantAX.stale }
+        }
         return nil
     }
-    override func localText(_ frame: AssistantVision.Frame, at point: CGPoint) async throws -> String { ocr }
+    override func localText(_ frame: AssistantVision.Frame, at point: CGPoint) async throws -> String {
+        ocr.isEmpty ? "" : ocr.removeFirst()
+    }
     override func recapture(_ frame: AssistantVision.Frame) async throws -> AssistantVision.Frame {
         recaptures += 1
         if !frames.isEmpty { return frames.removeFirst() }
@@ -709,6 +717,188 @@ private extension AssistantGuard {
     engine.abort(reason: .closed)
 }
 
+@MainActor private func testAssistantSequence(_ launcher: Launcher, session: URLSession) async throws {
+    let sink = AssistantTestSink()
+    let tools = AssistantTestTools(sink: sink)
+    tools.launcher = launcher
+    let engine = AssistantEngine(store: launcher.store, tools: tools, session: session)
+    let capture = ("vision_capture", #"{"scope":"focused_window"}"#)
+    let finish = ("finish_task", #"{"summary":"完成"}"#)
+    let click = #"{"action":"click","x":200,"y":400,"target_desc":"4"}"#
+    let drag = #"{"action":"drag","x":0,"y":10,"to_x":1000,"to_y":800,"target_desc":"滑块"}"#
+    let wait = #"{"action":"wait","ms":50}"#
+    let hotkey = #"{"action":"hotkey","key":"a","modifiers":["cmd"]}"#
+    let scroll = #"{"action":"scroll","x":300,"y":500,"delta_y":25}"#
+    let type = #"{"action":"type_text","text":"你好"}"#
+    let submit = #"{"action":"type_text","text":"发送通知","submit":true}"#
+    let changed = try assistantFrame(gray: 1)
+    func start(_ steps: [String]) throws {
+        engine.abort(reason: .closed)
+        sink.events.removeAll()
+        tools.fixture = try assistantFrame(display: tools.blockedArea == nil ? nil : 9)
+        tools.recaptures = 0
+        tools.frames = [changed, changed]
+        let sequence = #"{"steps":[\#(steps.joined(separator: ","))]}"#
+        AssistantStub.bodies.withLock { $0.removeAll() }
+        AssistantStub.replies.withLock {
+            $0 = [assistantReply([capture]), assistantReply([("vision_sequence", sequence)]), assistantReply([finish])]
+        }
+        engine.submit("连续操作")
+    }
+    func finished() async throws {
+        try await assistantWait { if case .showingAnswer = engine.state { return true }; return false }
+        guard case .showingAnswer(let result) = engine.state else { preconditionFailure() }
+        expectEqual(result.stepsExecuted, 2) // one capture and one sequence
+        expectEqual(tools.recaptures, 2) // one change followed by a stable frame
+        expectEqual(try AssistantStub.efforts(), ["none", "none", "none"])
+    }
+    let schemas = AssistantTools.schemas(for: .act)
+    precondition(schemas.allSatisfy { AssistantTools.progressTitles[$0.name] != nil })
+    let schema = schemas.first { $0.name == "vision_sequence" }!
+    let object = try JSONSerialization.jsonObject(with: schema.parametersJSON) as! [String: Any]
+    let steps = (object["properties"] as! [String: [String: Any]])["steps"]!
+    expectEqual(steps["maxItems"] as? Int, 8)
+    expectEqual(steps["minItems"] as? Int, 1)
+    let invalid = [
+        [], Array(repeating: click, count: 9), [click, #"{"action":"wait","ms":49}"#],
+        [click, #"{"action":"wait","ms":501}"#], [click, #"{"action":"drag","x":1,"y":0,"to_x":1,"to_y":1001,"target_desc":"滑块"}"#],
+        [click, #"{"action":"click","x":0,"y":0,"target_desc":"密码"}"#], [click, #"{"action":"hotkey","key":"k","modifiers":["bad"]}"#],
+        [click, #"{"action":"type_text","text":"密"}"#, #"{"action":"type_text","text":"码"}"#],
+        [click, #"{"action":"wait","ms":100,"submit":true}"#], [click, #"{"action":"sequence","steps":[]}"#]
+    ]
+    for steps in invalid {
+        try start(steps)
+        try await assistantWait { if case .failed = engine.state { return true }; return false }
+        precondition(sink.events.isEmpty && tools.recaptures == 0)
+    }
+    tools.ocr = ["", "", "验证码"]
+    try start([click, drag])
+    try await assistantWait { if case .failed = engine.state { return true }; return false }
+    precondition(tools.ocr.isEmpty && sink.events.isEmpty)
+    tools.blockedArea = CGRect(x: 91, y: 0, width: 18, height: 100)
+    try start([submit, drag])
+    try await assistantWait { if case .failed = engine.state { return true }; return false }
+    precondition(sink.events.isEmpty)
+    tools.blockedArea = nil
+    try start(Array(repeating: click, count: 6))
+    try await finished()
+    expectEqual(sink.events.filter { $0.type == .leftMouseDown }.count, 6)
+    try start([click, type, hotkey, wait, drag, scroll, click, click])
+    try await finished()
+    expectEqual(sink.events.filter { $0.type == .leftMouseDragged }.count, 10)
+    expectEqual(sink.events.filter { $0.type == .keyDown }.count, 2)
+    expectEqual(sink.events.last?.type, .leftMouseUp)
+    var confirmations = 0
+    engine.onStateChange = { if case .awaitingConfirmation = $0 { confirmations += 1 } }
+    for steps in [[click, submit], [click, scroll]] {
+        if steps.last == scroll { tools.ocr = ["", "清空"] }
+        try start(steps)
+        try await assistantWait { if case .awaitingConfirmation = engine.state { return true }; return false }
+        guard case .awaitingConfirmation(let pending) = engine.state else { preconditionFailure() }
+        precondition(pending.detail.hasPrefix("1. 点击 4") && pending.detail.contains("2. "))
+        precondition(sink.events.isEmpty && tools.recaptures == 0)
+        if steps.last == submit {
+            engine.abort(reason: .escape)
+            engine.confirm(pending)
+            precondition(sink.events.isEmpty)
+        } else {
+            engine.confirm(pending)
+            try await finished()
+            expectEqual(sink.events.last?.type, .scrollWheel)
+        }
+    }
+    var config = engine.config
+    config.confirmPolicy = .strict
+    try launcher.store.saveAssistantConfig(config)
+    try engine.reloadSettings()
+    try start([click, click])
+    try await assistantWait { if case .awaitingConfirmation = engine.state { return true }; return false }
+    expectEqual(confirmations, 3)
+    precondition(sink.events.isEmpty)
+    engine.abort(reason: .escape)
+    config.confirmPolicy = .balanced
+    try launcher.store.saveAssistantConfig(config)
+    try engine.reloadSettings()
+    for event in [CGEventType.leftMouseDragged, .leftMouseUp, .keyDown] {
+        sink.onEvent = { type in
+            guard type == event else { return }
+            if event == .leftMouseDragged { engine.pauseByUser() }
+            else if event == .leftMouseUp { engine.abort(reason: .escape) }
+            else { tools.blocked = true }
+        }
+        try start([event == .leftMouseDragged ? drag : event == .leftMouseUp ? click : type, click])
+        try await assistantWait {
+            switch engine.state {
+            case .pausedByUser: return sink.events.last?.type == .leftMouseUp
+            case .idle, .failed: return true
+            default: return false
+            }
+        }
+        expectEqual(sink.events.filter { $0.type == .leftMouseDown }.count, event == .keyDown ? 0 : 1)
+        expectEqual(tools.recaptures, 0)
+        if event == .leftMouseDragged { expectEqual(sink.events.last?.type, .leftMouseUp) }
+        if event == .leftMouseUp { expectEqual(engine.state, .idle) }
+        tools.blocked = false
+    }
+    sink.onEvent = nil
+    engine.abort(reason: .closed)
+}
+
+@MainActor private func testAssistantStream(_ launcher: Launcher, session: URLSession) async throws {
+    let tools = AssistantTestTools(sink: AssistantTestSink())
+    tools.launcher = launcher
+    let engine = AssistantEngine(store: launcher.store, tools: tools, session: session)
+    func stream(_ body: String, open: Bool = false) {
+        AssistantStub.replies.withLock { $0 = [.init(body, stream: true, keepOpen: open)] }
+        engine.submit("流式测试")
+    }
+    let first = #"data: {"choices":[{"delta":{"content":"你好"}}]}"# + "\n\n"
+    let second = #"data: {"choices":[{"delta":{"content":"，世界"}}]}"# + "\n\n"
+    for (mode, tool, summary) in [(AssistantMode.act, "arrange_window", "准备排列窗口…"),
+                                  (.guide, "vision_capture", "准备观察画面…")] {
+        engine.select(mode)
+        let start = #"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"\#(tool)","arguments":"{"}}]}}]}"#
+        stream(start + "\n\n", open: true)
+        try await assistantWait {
+            if case .thinking(_, _, _, let title) = engine.state { return title == summary }
+            return false
+        }
+        precondition(tools.performed.isEmpty)
+        let calls = AssistantStub.stopped.withLock { $0 }
+        engine.abort(reason: .escape)
+        try await assistantWait { AssistantStub.stopped.withLock { $0 > calls } }
+        expectEqual(engine.state, .idle)
+    }
+    engine.select(.ask)
+    stream(first, open: true)
+    try await assistantWait { engine.state == .streamingAnswer(mode: .ask, text: "你好") }
+    expectEqual(engine.state.panelSize, CGSize(width: 520, height: 300))
+    let keys = AssistantGuard(engine)
+    keys.press(100)
+    keys.press(300)
+    expectEqual(engine.state, .idle)
+    var interrupted = false
+    engine.onStateChange = { [weak engine] state in
+        if case .streamingAnswer = state {
+            precondition(!interrupted, "Late delta replaced a new session")
+            interrupted = true
+            engine?.input("新指令")
+        }
+    }
+    stream(first + second + "data: [DONE]\n\n")
+    try await assistantWait { engine.state == .inputText(mode: .ask, draft: "新指令") }
+    await Task.yield()
+    expectEqual(engine.state, .inputText(mode: .ask, draft: "新指令"))
+    engine.onStateChange = nil
+    stream(first + second + "data: [DONE]\n\n")
+    try await assistantWait { if case .showingAnswer = engine.state { return true }; return false }
+    guard case .showingAnswer(let result) = engine.state else { preconditionFailure() }
+    expectEqual(result.body, "你好，世界")
+    stream(first + "data: not-json\n\n")
+    try await assistantWait { if case .failed = engine.state { return true }; return false }
+    engine.abort(reason: .closed)
+}
+
 @MainActor func testAssistant(directory: URL) async throws {
     let store = try Store(directory: directory)
     expectEqual(try store.assistantConfig(), AssistantConfig())
@@ -801,6 +991,8 @@ private extension AssistantGuard {
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
     let launcher = try Launcher(store: store, board: board, sessionActive: false)
+    try await testAssistantSequence(launcher, session: session)
+    try await testAssistantStream(launcher, session: session)
     try await testAssistantEngine(launcher, session: session)
     expectEqual(LauncherKey.assistant.rawValue, 9)
     precondition(LauncherKey(rawValue: AssistantGuard.interruptID) == nil)
@@ -962,17 +1154,18 @@ private func testAssistantTraversal() throws {
     expectEqual(tools.displayNote(try assistantFrame(display: 9, gray: 1)), "")
     tools.reset()
     precondition(tools.displayFingerprints.isEmpty)
+    let tap = AssistantTools.VisualInput(title: "点击", detail: "", risk: .reversible, point: point) { _ in }
     var fresh = frame
     fresh.capturedAt = .now
-    try await tools.validateFrame(fresh, points: [point], epoch: nil, canObserve: true)
+    try await tools.validateFrame(fresh, actions: [tap], epoch: nil, canObserve: true)
     expectEqual(tools.recaptures, 0)
     fresh.capturedAt = .now - .seconds(2)
-    try await tools.validateFrame(fresh, points: [point], epoch: nil, canObserve: true)
+    try await tools.validateFrame(fresh, actions: [tap], epoch: nil, canObserve: true)
     expectEqual(tools.recaptures, 1)
     let changed = try assistantFrame(display: 9, gray: 1)
     tools.fixture = changed
     do {
-        try await tools.validateFrame(fresh, points: [point], epoch: nil, canObserve: true)
+        try await tools.validateFrame(fresh, actions: [tap], epoch: nil, canObserve: true)
         preconditionFailure("Stale crop accepted")
     } catch {}
     for beforeChange in [0, 1] {
@@ -1068,7 +1261,7 @@ private func testAssistantTraversal() throws {
     let second = try AssistantFrameDiff(context.makeImage()!)
     precondition(first.mad(second) > 120)
     let readOnly = ["open_app", "arrange_window", "ax_set_value", "ax_press", "ax_menu_click", "vision_click",
-                    "vision_hotkey", "vision_scroll", "vision_drag", "vision_type_text"]
+                    "vision_hotkey", "vision_scroll", "vision_drag", "vision_type_text", "vision_sequence"]
     for mode in [AssistantMode.guide, .ask] {
         let schemas = AssistantTools.schemas(for: mode)
         precondition(Set(schemas.map(\.name)).isDisjoint(with: readOnly))

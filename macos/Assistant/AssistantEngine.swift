@@ -7,6 +7,7 @@ enum AssistantState: Equatable {
     case listening(mode: AssistantMode, transcript: String, level: Float)
     case inputText(mode: AssistantMode, draft: String)
     case thinking(mode: AssistantMode, step: Int, maxSteps: Int, summary: String)
+    case streamingAnswer(mode: AssistantMode, text: String)
     case awaitingConfirmation(PendingConfirmation)
     case acting(step: Int, maxSteps: Int, actionTitle: String)
     case verifying(step: Int, maxSteps: Int, actionTitle: String)
@@ -294,6 +295,28 @@ enum RecoveryAction: Equatable, Sendable {
         }
     }
 
+    private func preview(_ events: AsyncStream<AssistantStreamEvent>, epoch: UInt64) async throws {
+        var text = ""
+        var lastUpdate: ContinuousClock.Instant?
+        for await event in events {
+            guard !Task.isCancelled, sessionEpoch == epoch else { return }
+            switch event {
+            case .textDelta(let delta) where mode == .ask:
+                text += delta
+                if let lastUpdate, lastUpdate.duration(to: .now) < .milliseconds(40) { continue }
+                try validate(epoch)
+                lastUpdate = .now
+                state = .streamingAnswer(mode: mode, text: text)
+            case .toolCallStarted(_, _, let name) where mode != .ask:
+                guard case .thinking(_, let step, let limit, _) = state,
+                      let title = AssistantTools.progressTitles[name] else { continue }
+                try validate(epoch)
+                state = .thinking(mode: mode, step: step, maxSteps: limit, summary: "准备\(title)…")
+            default: break
+            }
+        }
+    }
+
     private func run(_ instruction: String, client: AssistantModelClient, epoch: UInt64) async throws {
         let schemas = AssistantTools.schemas(for: mode)
         let system = AssistantPromptBuilder.systemPrompt(mode: mode, catalog: try tools.catalog(), vocab: config.customVocab)
@@ -327,7 +350,13 @@ enum RecoveryAction: Equatable, Sendable {
             let effort = config.reasoningEffort.resolvedEffort(mode: mode, recovering: recovering)
             let choice: AssistantToolChoice = mode != .act ? .auto : (reporting ? .function("finish_task") : .required)
             let start = ContinuousClock.now
-            let response = try await client.complete(history, mode: mode, tools: schemas, choice: choice, effort: effort)
+            let events = AsyncStream<AssistantStreamEvent>.makeStream()
+            async let progress: Void = preview(events.stream, epoch: epoch)
+            let response = try await client.complete(history, mode: mode, tools: schemas, choice: choice, effort: effort) {
+                events.continuation.yield($0)
+            }
+            events.continuation.finish()
+            try await progress
             try validate(epoch)
             recovering = false
             if trackFocus && focus != tools.focus() {

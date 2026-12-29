@@ -93,6 +93,7 @@ struct AssistantBarView: View {
                 }
                 ProgressView(value: Double(step), total: Double(limit)).controlSize(.small)
             }
+        case .streamingAnswer: Text("正在回答…").foregroundStyle(LumenStyle.secondary)
         case .showingAnswer, .failed:
             Button {
                 if case .failed(_, .switchToTextInput(let draft)) = engine.state { engine.input(draft) }
@@ -137,6 +138,16 @@ struct AssistantBarView: View {
                 }
             }.padding(12).background(LumenStyle.amber.opacity(0.08), in: LumenStyle.card)
                 .overlay(LumenStyle.card.strokeBorder(LumenStyle.amber, lineWidth: 1))
+        case .streamingAnswer(let mode, let text):
+            VStack(alignment: .leading, spacing: 10) {
+                Label(mode.title, systemImage: "sparkles").font(.headline)
+                ScrollViewReader { reader in
+                    ScrollView {
+                        Text(verbatim: text).lineSpacing(4).frame(maxWidth: .infinity, alignment: .leading).id("answer")
+                    }
+                    .onChange(of: text) { reader.scrollTo("answer", anchor: .bottom) }
+                }
+            }.padding(12).lumenCard()
         case .showingAnswer(let result):
             VStack(alignment: .leading, spacing: 10) {
                 HStack {

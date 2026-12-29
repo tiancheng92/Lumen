@@ -89,6 +89,13 @@ class AssistantTools {
         "ip_lookup": .ipLookup, "tls_inspect": .tlsInspect, "whois_lookup": .whoisLookup, "yunshu": .yunshu,
         "cloud_music": .cloudMusic, "screen_annotate": .screenAnnotate, "lock_screen": .lockScreen]
     nonisolated static let invalid = LumenError("助手收到无效或不允许的工具参数，已停止执行。")
+    static let progressTitles = [
+        "finish_task": "汇总结果", "ask_user": "核对指令", "list_windows": "查看窗口", "run_lumen_command": "调用 Lumen",
+        "open_app": "打开应用", "arrange_window": "排列窗口", "ax_snapshot": "读取控件", "ax_press": "按下控件",
+        "ax_set_value": "修改控件", "ax_menu_click": "选择菜单项", "guide_annotate": "标注位置",
+        "vision_capture": "观察画面", "vision_click": "点击", "vision_scroll": "滚动画面", "vision_drag": "拖拽",
+        "vision_type_text": "输入文字", "vision_hotkey": "发送快捷键", "vision_sequence": "连续操作"
+    ]
 
     static func schemas(for mode: AssistantMode) -> [AssistantToolSchema] {
         let string = ["type": "string"]
@@ -134,10 +141,23 @@ class AssistantTools {
                 required: ["target", "style", "label"]))
         }
         if mode == .act {
+            let clicks: [String: Any] = ["type": "integer", "enum": [1, 2]]
+            let button: [String: Any] = ["type": "string", "enum": ["left", "right"]]
+            let modifiers: [String: Any] = ["type": "array",
+                "items": ["type": "string", "enum": ["cmd", "opt", "ctrl", "shift"]] as [String: Any]]
+            let step: [String: Any] = [
+                "action": ["type": "string", "enum": AssistantVision.stepFields.keys.sorted()] as [String: Any],
+                "x": number, "y": number, "to_x": number, "to_y": number, "button": button, "clicks": clicks,
+                "target_desc": string, "delta_x": integer, "delta_y": integer, "text": string, "submit": ["type": "boolean"],
+                "key": string, "modifiers": modifiers, "ms": ["type": "integer", "minimum": 50, "maximum": 500] as [String: Any]
+            ]
+            let item: [String: Any] = ["type": "object", "properties": step, "required": ["action"], "additionalProperties": false]
+            let steps: [String: Any] = ["type": "array", "minItems": 1, "maxItems": 8, "items": item]
             tools += [
+                .tool("vision_sequence", "同一静止画面上连续操作，最多 8 步。点击和拖拽需 target_desc，拖拽从 x,y 到 to_x,to_y。",
+                    ["steps": steps], required: ["steps"]),
                 .tool("vision_click", "点击最新截图中的控件中心", ["x": number, "y": number, "target_desc": string,
-                    "clicks": ["type": "integer", "enum": [1, 2]] as [String: Any],
-                    "button": ["type": "string", "enum": ["left", "right"]] as [String: Any]],
+                    "clicks": clicks, "button": button],
                     required: ["x", "y", "target_desc", "clicks", "button"]),
                 .tool("vision_drag", "在最新截图内从起点拖到终点", ["from_x": number, "from_y": number,
                     "to_x": number, "to_y": number, "target_desc": string],
@@ -145,8 +165,7 @@ class AssistantTools {
                 .tool("vision_scroll", "在截图中的位置滚动像素", ["x": number, "y": number, "delta_x": integer,
                     "delta_y": integer], required: ["x", "y", "delta_x", "delta_y"]),
                 .tool("vision_type_text", "在已聚焦的控件输入单行文字", ["text": string, "submit": ["type": "boolean"]], required: ["text"]),
-                .tool("vision_hotkey", "按下快捷键", ["key": string, "modifiers": ["type": "array",
-                    "items": ["type": "string", "enum": ["cmd", "opt", "ctrl", "shift"]] as [String: Any]] as [String: Any]],
+                .tool("vision_hotkey", "按下快捷键", ["key": string, "modifiers": modifiers],
                     required: ["key", "modifiers"])
             ]
         }

@@ -15,10 +15,45 @@ enum AssistantVision {
         let target: Region?
         let x, y, from_x, from_y, to_x, to_y: CGFloat?
         let display_index: Int?
-        let clicks, delta_x, delta_y: Int?
+        let clicks, delta_x, delta_y, ms: Int?
         let submit, done: Bool?
         let summary: String?
         let modifiers: [String]?
+    }
+
+    static let stepFields: [String: Set<String>] = [
+        "click": ["x", "y", "button", "clicks", "target_desc"],
+        "drag": ["x", "y", "to_x", "to_y", "target_desc"],
+        "scroll": ["x", "y", "delta_x", "delta_y", "target_desc"],
+        "type_text": ["text", "submit"], "hotkey": ["key", "modifiers"], "wait": ["ms"]
+    ]
+
+    static func sequenceSteps(_ call: AssistantToolCall) throws -> [(String, Arguments)] {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(call.argumentsJSON.utf8)) as? [String: Any],
+              object.count == 1, let steps = object["steps"] as? [[String: Any]], (1...8).contains(steps.count)
+        else { throw AssistantTools.invalid }
+        return try steps.map { raw in
+            var step = raw
+            guard let name = step.removeValue(forKey: "action") as? String, let allowed = stepFields[name],
+                  allowed.isSuperset(of: step.keys), !step.values.contains(where: { $0 is NSNull })
+            else { throw AssistantTools.invalid }
+            switch name {
+            case "drag":
+                step["from_x"] = step.removeValue(forKey: "x")
+                step["from_y"] = step.removeValue(forKey: "y")
+            case "click":
+                step["button"] = step["button"] ?? "left"
+                step["clicks"] = step["clicks"] ?? 1
+            case "scroll":
+                step["delta_x"] = step["delta_x"] ?? 0
+                step["delta_y"] = step["delta_y"] ?? 0
+            case "hotkey": step["modifiers"] = step["modifiers"] ?? [String]()
+            default: break
+            }
+            let data = try JSONSerialization.data(withJSONObject: step)
+            guard let args = try? JSONDecoder().decode(Arguments.self, from: data) else { throw AssistantTools.invalid }
+            return ("vision_" + name, args)
+        }
     }
 
     struct PermissionDenied: Error {}
@@ -256,19 +291,38 @@ extension AssistantTools {
             }
         }
         guard mode == .act else { throw Self.invalid }
-        let action = try await prepareInput(call.name, args: args, frame: frame)
-        try checkSession(epoch)
-        return AssistantAction(title: action.title, target: target.name, detail: action.detail, risk: action.risk,
+        let sequence = call.name == "vision_sequence"
+        let steps = try sequence ? AssistantVision.sequenceSteps(call) : [(call.name, args)]
+        var actions = [VisualInput]()
+        var typed = ""
+        for (name, step) in steps {
+            try checkSession(epoch)
+            actions.append(try await prepareInput(name, args: step, frame: frame))
+            try checkSession(epoch)
+            if name == "vision_type_text", let text = step.text { typed += text }
+        }
+        guard let first = actions.first, !AssistantSafety.secureNode([typed]) else { throw Self.invalid }
+        let high = actions.contains { $0.risk == .high } || AssistantSafety.highRisk(typed)
+        let risk: RiskTier = high ? .high : (actions.contains { $0.risk == .reversible } ? .reversible : .readOnly)
+        let title = sequence ? "连续操作 · \(actions.count) 步" : first.title
+        let preview = steps.first?.0 == "vision_scroll" ? nil : first.point
+        let detail = sequence ? actions.enumerated().map { "\($0.offset + 1). \($0.element.title) \($0.element.detail)" }
+            .joined(separator: "\n") : first.detail
+        return AssistantAction(title: title, target: target.name, detail: detail, risk: risk,
                                reason: "此操作可能涉及提交、终端输入或不可撤销的操作。") { [self] in
             try checkSession(epoch)
-            if let point = action.point, call.name != "vision_scroll" {
+            if let point = preview {
                 try await previewVision(transform.appKit(point))
                 try checkSession(epoch)
             }
-            try await validateFrame(frame, points: action.points, epoch: epoch, canObserve: canObserve)
-            try await send(action, frame: frame, epoch: epoch)
-            if overlay.cursor != nil && action.point != nil && call.name != "vision_scroll" { overlay.clicked() }
-            return finishVision(frame, canObserve: canObserve, hit: action.hit)
+            try await validateFrame(frame, actions: actions, epoch: epoch, canObserve: canObserve)
+            for (index, action) in actions.enumerated() {
+                if index > 0, !action.isWait, !actions[index - 1].isWait { try await Task.sleep(for: .milliseconds(60)) }
+                try checkSession(epoch)
+                try await send(action, frame: frame, epoch: epoch)
+                if index == 0, overlay.cursor != nil, preview != nil { overlay.clicked() }
+            }
+            return finishVision(frame, canObserve: canObserve, hit: actions.last?.destination ?? actions.last?.hit)
         }
     }
 
@@ -286,6 +340,7 @@ extension AssistantTools {
         var end: CGPoint?
         var hit: AssistantVision.Hit?
         var destination: AssistantVision.Hit?
+        var isWait = false
         var points: [CGPoint] { [point, end].compactMap { $0 } }
         let send: @MainActor (AssistantInput) async throws -> Void
     }
@@ -298,32 +353,53 @@ extension AssistantTools {
             return try frame.transform.checkedPoint(CGPoint(x: x, y: y))
         }
         switch name {
+        case "vision_wait":
+            _ = try inspect(frame, at: nil)
+            guard let ms = args.ms, (50...500).contains(ms) else { throw Self.invalid }
+            return VisualInput(title: "等待", detail: "\(ms) 毫秒", risk: .readOnly, isWait: true) { input in
+                try input.validate(nil)
+                try await Task.sleep(for: .milliseconds(ms))
+            }
         case "vision_click", "vision_drag", "vision_scroll":
             let drag = name == "vision_drag"
             let start = try drag ? point(args.from_x, args.from_y) : point(args.x, args.y)
             let end = try drag ? point(args.to_x, args.to_y) : nil
             let hit = try inspect(frame, at: start)
             let destination = try end.flatMap { try inspect(frame, at: $0) }
+            if frame.scope == .active_display, let end {
+                for point in AssistantInput.dragPoints(from: start, to: end).dropLast() {
+                    _ = try inspect(frame, at: point)
+                }
+            }
+            let label = args.target_desc ?? (name == "vision_scroll" ? "滚动" : "")
+            var text = try await localText(frame, at: start)
+            try checkSession(epoch)
+            if let end {
+                let drop = try await localText(frame, at: end)
+                try checkSession(epoch)
+                if !drop.isEmpty { text += " " + drop }
+            }
+            let risk = try AssistantVision.pointerRisk(bundle: hit?.bundle ?? target.bundle, label: label, text: text)
+            var detail = "\(label) · (\(Int(start.x)), \(Int(start.y)))"
+            if let hit, hit.pid != target.pid { detail += " · " + hit.bundle }
+            if !text.isEmpty { detail += "\n附近文字 · " + text }
             if name == "vision_scroll" {
                 guard let dx = args.delta_x, let dy = args.delta_y, (-2000...2000).contains(dx), (-2000...2000).contains(dy),
                       dx != 0 || dy != 0 else { throw Self.invalid }
-                return VisualInput(title: "滚动画面", detail: "横向 \(dx) · 纵向 \(dy) 像素", risk: .reversible,
+                return VisualInput(title: "滚动画面", detail: "横向 \(dx) · 纵向 \(dy) 像素 · " + detail, risk: risk,
                                    point: start, hit: hit) { try await $0.scroll(start, dx: dx, dy: dy) }
             }
-            guard let label = args.target_desc else { throw Self.invalid }
-            let text = try await localText(frame, at: start)
-            try checkSession(epoch)
-            let risk = try AssistantVision.pointerRisk(bundle: hit?.bundle ?? target.bundle, label: label, text: text)
-            let detail = "\(label) · (\(Int(start.x)), \(Int(start.y)))" + (text.isEmpty ? "" : "\n附近文字 · " + text)
             if let end {
-                return VisualInput(title: "拖拽", detail: detail + " → (\(Int(end.x)), \(Int(end.y)))", risk: risk,
+                detail += " → (\(Int(end.x)), \(Int(end.y)))"
+                if let destination, destination.pid != target.pid { detail += " · " + destination.bundle }
+                return VisualInput(title: "拖拽", detail: detail, risk: risk,
                                    point: start, end: end, hit: hit, destination: destination) {
                     try await $0.drag(from: start, to: end)
                 }
             }
             guard let button = args.button, ["left", "right"].contains(button),
                   let clicks = args.clicks, (1...2).contains(clicks) else { throw Self.invalid }
-            let title = clicks == 2 ? "双击" : button == "right" ? "右键点击" : "点击"
+            let title = (button == "right" ? "右键" : "") + (clicks == 2 ? "双击" : "点击")
             return VisualInput(title: title, detail: detail, risk: risk, point: start, hit: hit) {
                 try await $0.click(start, right: button == "right", count: clicks)
             }
@@ -348,10 +424,20 @@ extension AssistantTools {
         }
     }
 
-    func validateFrame(_ frame: AssistantVision.Frame, points: [CGPoint], epoch: UInt64?, canObserve: Bool) async throws {
+    private func validateHit(_ point: CGPoint?, action: VisualInput, frame: AssistantVision.Frame) throws {
+        let current = try inspect(frame, at: point)
+        if let point, point == action.point && current != action.hit || point == action.end && current != action.destination {
+            throw AssistantAX.stale
+        }
+    }
+
+    func validateFrame(_ frame: AssistantVision.Frame, actions: [VisualInput], epoch: UInt64?, canObserve: Bool) async throws {
         try checkSession(epoch)
         _ = try inspect(frame, at: nil)
-        for point in points { _ = try inspect(frame, at: point) }
+        for action in actions {
+            for point in action.points { try validateHit(point, action: action, frame: frame) }
+        }
+        let points = actions.flatMap(\.points)
         guard canObserve, !points.isEmpty, frame.capturedAt.duration(to: .now) > .milliseconds(1500) else { return }
         let fresh = try await recapture(frame)
         try checkSession(epoch)
@@ -368,10 +454,7 @@ extension AssistantTools {
     func send(_ action: VisualInput, frame: AssistantVision.Frame, epoch: UInt64?) async throws {
         let input = AssistantInput(sink: sink) { [self] point in
             try checkSession(epoch)
-            let current = try inspect(frame, at: point)
-            if let point, point == action.point && current != action.hit || point == action.end && current != action.destination {
-                throw AssistantAX.stale
-            }
+            try validateHit(point, action: action, frame: frame)
         }
         try await action.send(input)
         try checkSession(epoch)

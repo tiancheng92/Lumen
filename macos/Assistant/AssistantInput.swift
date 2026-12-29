@@ -62,6 +62,13 @@ struct LiveAssistantEventSink: AssistantEventSink {
         post(event)
     }
 
+    static func dragPoints(from start: CGPoint, to end: CGPoint) -> [CGPoint] {
+        (1...9).map { i in
+            let t = CGFloat(i) / 10
+            return CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+        } + [end]
+    }
+
     func drag(from start: CGPoint, to end: CGPoint) async throws {
         try await move(start)
         try validate(start)
@@ -69,10 +76,8 @@ struct LiveAssistantEventSink: AssistantEventSink {
         post(try mouse(.leftMouseDown, at: start))
         // Release at the last validated point even if focus or the session changes.
         defer { post(up) }
-        for i in 1...10 {
+        for point in Self.dragPoints(from: start, to: end) {
             try await Task.sleep(for: .milliseconds(18))
-            let t = CGFloat(i) / 10
-            let point = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
             try validate(point)
             let event = try mouse(.leftMouseDragged, at: point)
             up.location = point
