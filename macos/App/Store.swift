@@ -210,6 +210,7 @@ final class Store {
             "translation_model_name": "",
             "assistant_model_source": "",
             "assistant_enabled": "0",
+            "assistant_interrupt_hotkey": "doubleEsc",
             "assistant_model_url": AssistantConfig().modelURL,
             "assistant_model_name": "",
             "assistant_model_key": "",
@@ -1192,7 +1193,8 @@ final class Store {
               let policy = try AssistantConfirmPolicy(rawValue: get("assistant_confirm_policy")) else {
             throw LumenError("桌面助手设置无效。")
         }
-        let config = try AssistantConfig(enabled: get("assistant_enabled") == "1", modelURL: get("assistant_model_url"),
+        let config = try AssistantConfig(enabled: get("assistant_enabled") == "1",
+            interruptShortcut: Shortcut(rawValue: get("assistant_interrupt_hotkey")), modelURL: get("assistant_model_url"),
             modelName: get("assistant_model_name"), sourceName: selectedModel(.assistant)?.source.title ?? "",
             reasoningEffort: effort, voiceEnabled: get("assistant_voice_enabled") == "1",
             speechLocale: get("assistant_speech_locale"), microphoneUID: get("assistant_microphone_uid"),
@@ -1210,6 +1212,7 @@ final class Store {
                 throw LumenError("请单独保存桌面助手模型配置。")
             }
             try set("assistant_enabled", config.enabled ? "1" : "0")
+            try set("assistant_interrupt_hotkey", config.interruptShortcut?.rawValue ?? "doubleEsc")
             try set("assistant_reasoning_effort", config.reasoningEffort.rawValue)
             try set("assistant_voice_enabled", config.voiceEnabled ? "1" : "0")
             try set("assistant_speech_locale", config.speechLocale)

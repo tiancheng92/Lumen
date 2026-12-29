@@ -2,6 +2,7 @@ import SwiftUI
 
 struct AssistantBarView: View {
     let launcher: Launcher
+    let interruptTitle: String
     private var engine: AssistantEngine { launcher.assistant }
     @State private var draft = ""
     @FocusState private var focused: Bool
@@ -27,7 +28,7 @@ struct AssistantBarView: View {
                 Button { engine.abort(reason: .closed) } label: {
                     Image(systemName: "stop.fill").foregroundStyle(LumenStyle.coral)
                         .frame(width: 28, height: 28).background(LumenStyle.coral.opacity(0.13), in: Circle())
-                }.help("停止并关闭 (Esc)").accessibilityLabel("停止并关闭")
+                }.help("停止并关闭（\(interruptTitle)）").accessibilityLabel("停止并关闭").accessibilityHint(interruptTitle)
             }
             .buttonStyle(.plain)
             .padding(.horizontal, 14)
@@ -131,7 +132,7 @@ struct AssistantBarView: View {
                 }
                 HStack {
                     Spacer()
-                    Button("取消 (Esc)") { engine.abort(reason: .escape) }.buttonStyle(LumenButton(.secondary))
+                    Button("取消（\(interruptTitle)）") { engine.abort(reason: .escape) }.buttonStyle(LumenButton(.secondary))
                     Button("确认执行 (↩)") { engine.confirm(pending) }.buttonStyle(LumenButton(.primary))
                 }
             }.padding(12).background(LumenStyle.amber.opacity(0.08), in: LumenStyle.card)

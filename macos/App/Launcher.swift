@@ -242,6 +242,9 @@ final class Launcher {
     func shortcutOwner(for key: Shortcut, excludingAction: LauncherKey? = nil,
                        excludingCommand: String? = nil, excludingWindow: WindowCommand? = nil,
                        excludingApp: String? = nil, registeredOnly: Bool = false) -> String? {
+        if !registeredOnly, assistant.config.enabled, assistant.config.interruptShortcut == key {
+            return "桌面助手快速中断"
+        }
         for action in LauncherKey.allCases where action != excludingAction {
             if binding(for: action) == key { return action.displayTitle }
             if !registeredOnly, hotkeys[action]?.error != nil, (try? action.saved(in: store)) == key {

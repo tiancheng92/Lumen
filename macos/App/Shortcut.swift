@@ -250,8 +250,8 @@ struct ShortcutRecorder: View {
     private static var current: ShortcutRecorder?
     static var isRecording: Bool { current != nil }
 
-    init(shortcut: Shortcut?, onChange: @escaping (Shortcut) -> Void, label: String = "唤起快捷键") {
-        title = shortcut?.title
+    init(shortcut: Shortcut?, onChange: @escaping (Shortcut) -> Void, label: String = "唤起快捷键", defaultTitle: String? = nil) {
+        title = shortcut?.title ?? defaultTitle
         self.onChange = onChange
         self.label = label
         onDoubleTap = nil

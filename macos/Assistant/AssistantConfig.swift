@@ -17,6 +17,8 @@ enum AssistantConfirmPolicy: String, Sendable { case balanced, strict }
 
 struct AssistantConfig: Equatable, Sendable {
     var enabled = false
+    var interruptShortcut: Shortcut?
+    static let defaultInterruptTitle = "双按 Esc"
     var modelURL = "http://127.0.0.1:10086/v1"
     var modelName = ""
     var sourceName = ""

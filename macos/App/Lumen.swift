@@ -128,6 +128,10 @@ final class Lumen: NSObject, NSApplicationDelegate {
                     // Carbon can consume a chord before the event monitors see its keyDown.
                     delegate.panel.launcher.appShortcuts.resetTap()
                     guard !ShortcutRecorder.reportConflictIfRecording() else { return }
+                    if id.id == AssistantGuard.interruptID {
+                        delegate.assistantPanel?.interrupt()
+                        return
+                    }
                     if id.id == LauncherKey.lockScreen.rawValue {
                         delegate.lockScreen()
                         return

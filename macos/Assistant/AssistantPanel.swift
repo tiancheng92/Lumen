@@ -3,7 +3,7 @@ import Carbon.HIToolbox
 
 @MainActor final class AssistantPanel: NSPanel {
     private let launcher: Launcher
-    private let guarder = AssistantGuard()
+    private let guarder: AssistantGuard
     private var offset = CGPoint.zero
     private var base = CGPoint.zero
     private var engine: AssistantEngine { launcher.assistant }
@@ -12,6 +12,7 @@ import Carbon.HIToolbox
 
     init(launcher: Launcher) {
         self.launcher = launcher
+        guarder = AssistantGuard(launcher.assistant)
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
@@ -32,10 +33,11 @@ import Carbon.HIToolbox
         launcher.panel?.dismiss(restoreFocus: true)
         let area = screen.visibleFrame
         base = CGPoint(x: area.midX, y: area.minY + 72)
-        let host = NSHostingView(rootView: AssistantBarView(launcher: launcher))
+        guarder.start()
+        let title = guarder.interruptShortcut?.title ?? AssistantConfig.defaultInterruptTitle
+        let host = NSHostingView(rootView: AssistantBarView(launcher: launcher, interruptTitle: title))
         host.sizingOptions = []
         contentView = host
-        guarder.start(engine)
         engine.wake()
     }
 
@@ -67,16 +69,22 @@ import Carbon.HIToolbox
         }
     }
 
-    override func cancelOperation(_ sender: Any?) { engine.abort(reason: .escape) }
+    func interrupt() {
+        guard guarder.interruptShortcut != nil, engine.state != .idle else { return }
+        engine.abort(reason: .escape)
+    }
+
     override func close() { engine.abort(reason: .closed) }
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, (firstResponder as? NSTextView)?.hasMarkedText() != true {
-            if event.keyCode == kVK_Escape { engine.abort(reason: .escape); return }
+            // AssistantGuard sees Esc before AppKit dispatches it to the field editor.
+            if event.keyCode == kVK_Escape { return }
             if event.keyCode == kVK_Return, !event.isARepeat,
                event.modifierFlags.intersection([.command, .shift, .control, .option]).isEmpty,
                case .awaitingConfirmation(let pending) = engine.state { engine.confirm(pending); return }
-            if let shortcut = Shortcut(event: event), shortcut == launcher.binding(for: .assistant) {
+            if let shortcut = Shortcut(event: event),
+               shortcut == guarder.interruptShortcut || shortcut == launcher.binding(for: .assistant) {
                 if !event.isARepeat { engine.abort(reason: .closed) }
                 return
             }

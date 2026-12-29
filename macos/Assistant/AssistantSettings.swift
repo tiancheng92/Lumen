@@ -1,4 +1,5 @@
 import AVFoundation
+import Carbon.HIToolbox
 import SwiftUI
 
 enum AssistantSettingsLinks {
@@ -29,11 +30,13 @@ struct AssistantSettings<ShortcutRow: View>: View {
         VStack(alignment: .leading, spacing: 16) {
             SettingsSection(title: "桌面助手", topSpacing: 0) {
                 Toggle(isOn: Binding(get: { engine.config.enabled }, set: enable)) {
-                    settingsCaption("启用桌面助手", "按需唤起。按 Esc 停止操作，关闭悬浮条清空会话。")
+                    settingsCaption("启用桌面助手", "按需唤起，关闭悬浮条后清空会话。")
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }.toggleStyle(.switch).frame(minHeight: 60)
                 Divider()
                 shortcut.disabled(!engine.config.enabled)
+                Divider()
+                interruptRow.disabled(!engine.config.enabled)
                 if let error { settingsNotice(error, kind: .error).padding(.bottom, 10) }
             }
             modelCard
@@ -76,6 +79,36 @@ struct AssistantSettings<ShortcutRow: View>: View {
         .task(id: engine.config.speechLocale) { await refreshSpeech() }
         .onChange(of: engine.speechTest.phase) { _, _ in refreshMicrophone() }
         .onDisappear { engine.speechTest.reset(); download?.cancel(); progress?.cancel() }
+    }
+
+    private var interruptRow: some View {
+        let key = engine.config.interruptShortcut
+        func apply(_ choice: Shortcut?) {
+            guard choice != key else { error = nil; return }
+            do {
+                if let choice {
+                    if let owner = launcher.shortcutOwner(for: choice) {
+                        throw LumenError("\(choice.title) 已被「\(owner)」占用。")
+                    }
+                    UnregisterEventHotKey(try choice.register(id: AssistantGuard.interruptID))
+                }
+                try update(\.interruptShortcut, choice)
+            } catch { self.error = error.localizedDescription }
+        }
+        return HStack(spacing: 8) {
+            settingsCaption("快速中断", key == nil ? "在 0.4 秒内连按两次 Esc，停止助手并收起悬浮条。"
+                : "仅在悬浮条打开时生效。快捷键被占用时改用双按 Esc。")
+            Spacer(minLength: 8)
+            ShortcutRecorder(shortcut: key, onChange: { apply($0) }, label: "快速中断快捷键",
+                             defaultTitle: AssistantConfig.defaultInterruptTitle)
+            if launcher.hotkeys[.assistant] != nil { Color.clear.frame(width: 30, height: 1) }
+            Button { apply(nil) } label: {
+                Image(systemName: "arrow.counterclockwise").frame(width: 30, height: 30)
+            }.buttonStyle(LumenButton(.icon)).disabled(key == nil)
+                .accessibilityLabel("恢复默认快速中断快捷键").help("恢复为双按 Esc")
+        }
+        .padding(.vertical, 8)
+        .frame(minHeight: SettingsLayout.rowHeight)
     }
 
     private var modelCard: some View {

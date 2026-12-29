@@ -288,10 +288,68 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     }
 }
 
+private extension AssistantGuard {
+    func press(_ ms: UInt64, key: Int = kVK_Escape, flags: CGEventFlags = [], repeating: Bool = false,
+               release: Bool = true, tag: Int64 = 0) {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(key), keyDown: true)!
+        event.timestamp = ms * 1_000_000
+        event.flags = flags
+        event.setIntegerValueField(.keyboardEventAutorepeat, value: repeating ? 1 : 0)
+        event.setIntegerValueField(.eventSourceUserData, value: tag)
+        receive(.keyDown, event)
+        if release { receive(.keyUp, event) }
+    }
+}
+
+@MainActor private func testAssistantInterrupt(_ engine: AssistantEngine) async throws {
+    let keys = AssistantGuard(engine)
+    keys.press(10) // Idle keystrokes must not count towards a new session.
+    engine.input("尚未提交")
+    let epoch = engine.sessionEpoch
+    keys.press(100)
+    keys.press(501)
+    keys.press(550, key: kVK_ANSI_A)
+    keys.press(620)
+    keys.press(700, flags: .maskCommand)
+    keys.press(800)
+    keys.press(900, tag: AssistantGuard.marker)
+    keys.press(950, release: false)
+    keys.press(970, repeating: true)
+    keys.press(1000)
+    keys.stop()
+    keys.press(1100)
+    expectEqual(engine.state, .inputText(mode: .act, draft: "尚未提交"))
+    expectEqual(engine.sessionEpoch, epoch)
+    keys.press(1500)
+    expectEqual(engine.state, .idle)
+    expectEqual(engine.sessionEpoch, epoch + 1)
+
+    let mic = AssistantTestSpeech()
+    engine.listen(using: mic)
+    mic.events.continuation.yield(.volatile("取消收音"))
+    try await assistantWait { engine.state == .listening(mode: .act, transcript: "取消收音", level: 0) }
+    keys.press(2000)
+    precondition(!mic.cancelled)
+    keys.press(2150)
+    mic.events.continuation.yield(.endOfSpeech)
+    try await assistantWait { mic.cancelled }
+    expectEqual(engine.state, .idle)
+
+    AssistantStub.replies.withLock { $0 = [.init()] }
+    engine.submit("等待响应")
+    try await assistantWait { AssistantStub.replies.withLock { $0.isEmpty } }
+    let stopped = AssistantStub.stopped.withLock { $0 }
+    keys.press(3000)
+    keys.press(3100)
+    expectEqual(engine.state, .idle)
+    try await assistantWait { AssistantStub.stopped.withLock { $0 > stopped } }
+}
+
 @MainActor private func testAssistantEngine(_ launcher: Launcher, session: URLSession) async throws {
     let tools = AssistantTestTools()
     tools.launcher = launcher
     let engine = AssistantEngine(store: launcher.store, tools: tools, session: session)
+    let keys = AssistantGuard(engine)
     let left = ("arrange_window", #"{"app_name":"Chrome","position":"left"}"#)
     let right = ("arrange_window", #"{"app_name":"Ghostty","position":"right"}"#)
     let lock = ("run_lumen_command", #"{"command":"lock_screen"}"#)
@@ -299,6 +357,7 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     var locked = 0
     launcher.lockScreen = { locked += 1 }
     try await testSpeechPreview(engine)
+    try await testAssistantInterrupt(engine)
     precondition(locked == 0 && tools.performed.isEmpty)
     func start(_ replies: [AssistantStub.Reply]) {
         AssistantStub.replies.withLock { $0 = replies }
@@ -359,7 +418,12 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
         guard case .awaitingConfirmation(let pending) = engine.state else { preconditionFailure() }
         if let stale { engine.confirm(stale) }
         precondition(locked == 0)
-        if permit { engine.confirm(pending) } else { stale = pending; engine.abort(reason: .escape) }
+        if permit { engine.confirm(pending) } else {
+            stale = pending
+            keys.press(100)
+            expectEqual(engine.state, .awaitingConfirmation(pending))
+            keys.press(300)
+        }
         try await assistantWait { engine.state == .idle }
     }
     precondition(locked == 1)
@@ -369,7 +433,10 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
         start([assistantReply([right])])
         try await assistantWait { tools.delayed != nil }
         let epoch = engine.sessionEpoch
-        engine.abort(reason: reason)
+        if reason == .escape {
+            keys.press(1000)
+            keys.press(1200)
+        } else { engine.abort(reason: reason) }
         tools.delayed?.resume()
         tools.delayed = nil
         await Task.yield()
@@ -461,6 +528,7 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     let store = try Store(directory: directory)
     expectEqual(try store.assistantConfig(), AssistantConfig())
     expectEqual(try store.get("assistant_hotkey"), "")
+    expectEqual(try store.get("assistant_interrupt_hotkey"), "doubleEsc")
     try store.saveSource(id: nil, title: "translation", url: "https://translation.invalid", key: "translation-secret")
     let sourceID = try store.saveSource(id: nil, title: "oMLX", url: AssistantConfig().modelURL, key: "assistant-secret")
     let local = try store.modelSources().first { $0.id == sourceID }!
@@ -494,8 +562,15 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     assistantRejects { try store.saveAssistantConfig(config) }
     config.microphoneUID = headphones.id
     config.enabled = true
+    let interrupt = Shortcut(key: kVK_ANSI_J, flags: controlKey | optionKey | shiftKey)!
+    config.interruptShortcut = interrupt
     try store.saveAssistantConfig(config)
-    expectEqual(try Store(directory: directory).assistantConfig().microphoneUID, headphones.id)
+    expectEqual(try Store(directory: directory).assistantConfig(), config)
+    try store.set("assistant_interrupt_hotkey", "broken")
+    expectEqual(try store.assistantConfig().interruptShortcut, nil)
+    config.interruptShortcut = nil
+    try store.saveAssistantConfig(config)
+    expectEqual(try store.get("assistant_interrupt_hotkey"), "doubleEsc")
     expectEqual(try store.assistantConfig(), config)
     for bundle in AssistantSafety.sensitive {
         assistantRejects { try AssistantSafety.validate(targetBundleID: bundle, secureInput: false, active: true, protectedField: false) }
@@ -529,13 +604,18 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     let launcher = try Launcher(store: store, board: board, sessionActive: false)
     try await testAssistantEngine(launcher, session: session)
     expectEqual(LauncherKey.assistant.rawValue, 9)
+    precondition(LauncherKey(rawValue: AssistantGuard.interruptID) == nil)
+    precondition(!WindowCommand.allCases.contains { $0.hotKeyID == AssistantGuard.interruptID })
+    precondition(CommandCatalog.hit(forHotKeyID: AssistantGuard.interruptID) == nil)
     precondition(!CommandCatalog.customHotkeyCommands.contains(.assistant))
     precondition(!WindowCommand.allCases.contains { $0.hotKeyID == 9 })
     try store.set("assistant_hotkey", LauncherKey.assistant.fallback.rawValue)
     for enabled in [true, false] {
         config.enabled = enabled
+        config.interruptShortcut = interrupt
         try store.saveAssistantConfig(config)
         try launcher.assistant.reloadSettings()
+        expectEqual(launcher.shortcutOwner(for: interrupt), enabled ? "桌面助手快速中断" : nil)
         var registered = false
         try launcher.restoreShortcuts { _, action in if action == .assistant { registered = true } }
         expectEqual(registered, enabled)
