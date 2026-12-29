@@ -13,6 +13,7 @@ enum SettingsPage: String, CaseIterable {
     case clipboard = "剪贴板"
     case capture = "截图与录屏"
     case translation = "翻译"
+    case assistant = "桌面助手"
     case model = "大模型"
     case passwords = "1Password"
     case cloudMusic = "网易云音乐"
@@ -21,12 +22,12 @@ enum SettingsPage: String, CaseIterable {
         ("启动与界面", [.general, .appearance, .widgets]),
         ("命令与应用", [.commands, .applications, .switcher, .windows]),
         ("内容工具", [.files, .clipboard, .capture, .translation]),
-        ("服务与集成", [.model, .passwords, .cloudMusic])
+        ("服务与集成", [.assistant, .model, .passwords, .cloudMusic])
     ]
 
     var tint: Color {
         switch self {
-        case .general, .appearance, .widgets: LumenStyle.accent
+        case .general, .appearance, .widgets, .assistant: LumenStyle.accent
         case .commands, .applications, .switcher, .windows: LumenStyle.sky
         case .files, .clipboard, .capture, .translation: LumenStyle.mint
         case .model, .passwords: LumenStyle.amber
@@ -47,6 +48,7 @@ enum SettingsPage: String, CaseIterable {
         case .clipboard: "记录上限、保留时间与浏览样式"
         case .capture: "截图、录屏与文字识别快捷键"
         case .translation: "画框翻译、目标语言与模型"
+        case .assistant: "语音输入、本机模型与桌面操作权限"
         case .model: "配置模型服务和连接信息"
         case .passwords: "管理可用于搜索的 1Password 账户"
         case .cloudMusic: "账号登录、音质规格与桌面字幕"
@@ -65,6 +67,7 @@ enum SettingsPage: String, CaseIterable {
         case .capture: "viewfinder"
         case .files: "folder.badge.gearshape"
         case .clipboard: "clipboard"
+        case .assistant: "sparkles"
         case .model: "cpu"
         case .translation: "character.bubble"
         case .passwords: "lock.shield"
@@ -124,6 +127,10 @@ final class SettingsWindow: NSWindow {
            let shortcut = Shortcut(event: event) {
             if shortcut == launcher.binding(for: .search) {
                 if !event.isARepeat { launcher.show() }
+                return
+            }
+            if shortcut == launcher.binding(for: .assistant) {
+                if !event.isARepeat { launcher.toggleAssistant() }
                 return
             }
             if shortcut == launcher.binding(for: .clipboard) {
@@ -260,6 +267,8 @@ struct SettingsView: View {
                         case .clipboard:
                             ClipboardSettings(history: launcher.clipboard, window: window,
                                               shortcut: shortcutRow("剪贴板快捷键", for: .clipboard))
+                        case .assistant:
+                            AssistantSettings(launcher: launcher, register: register, shortcut: shortcutRow("唤起快捷键", for: .assistant))
                         case .model:
                             ModelSettings(store: launcher.store)
                         case .translation:

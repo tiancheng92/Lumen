@@ -7,6 +7,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
     private var panel: SearchPanel!
     private var statusItem: NSStatusItem!
     private var settings: SettingsWindow?
+    private var assistantPanel: AssistantPanel?
     private var clipboardTimer: Timer?
     private var session = SessionActivity.current
     private var keys: [UInt32: EventHotKeyRef] = [:]
@@ -71,6 +72,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
                 button.sendAction(on: [.leftMouseUp, .rightMouseUp])
                 updateStatusItem()
             }
+            launcher.toggleAssistant = { [weak self] in self?.toggleAssistant() }
             launcher.showClipboard = { [weak self] in self?.toggleClipboard() }
             launcher.lockScreen = { [weak self] in self?.lockScreen() }
             launcher.restartApp = { [weak self] in self?.restartApp() }
@@ -84,6 +86,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
             ScreenshotController.shared.startRecording = { [weak self] in self?.startRecording($0, target: $1, audio: $2, showKeys: $3) }
             launcher.takeScreenshot = { [weak launcher] mode in
                 guard !ScreenshotController.shared.isActive else { return }
+                launcher?.assistant.abort(reason: .closed)
                 let target = launcher?.panel?.focusReturnTarget
                 // Close the menu or launcher before capturing, without activating another app in between.
                 DispatchQueue.main.async { ScreenshotController.shared.start(mode, returningTo: target) }
@@ -140,6 +143,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
                     }
                     guard !ScreenshotController.shared.isActive else { return }
                     switch id.id {
+                    case LauncherKey.assistant.rawValue: delegate.toggleAssistant()
                     case LauncherKey.search.rawValue: delegate.toggle()
                     case LauncherKey.clipboard.rawValue: delegate.toggleClipboard()
                     default:
@@ -221,6 +225,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        panel?.launcher.assistant.abort(reason: .appTerminating)
         clipboardTimer?.invalidate()
         for key in keys.values { UnregisterEventHotKey(key) }
         keys.removeAll()
@@ -239,6 +244,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
     }
 
     private func prepareForTermination() {
+        panel?.launcher.assistant.abort(reason: .appTerminating)
         preparingRecording?.cancel()
         if ScreenshotController.shared.isActive { ScreenshotController.shared.cancel() }
         if ScreenAnnotateController.shared.isActive { ScreenAnnotateController.shared.stop() }
@@ -288,6 +294,15 @@ final class Lumen: NSObject, NSApplicationDelegate {
             settings = SettingsWindow(launcher: panel.launcher) { [unowned self] in try register($0, for: $1) }
         }
         settings?.show(page)
+    }
+
+    @objc private func toggleAssistant() {
+        guard session.active, !terminating, !ScreenshotController.shared.isActive else { return }
+        let assistant = panel.launcher.assistant
+        if assistant.state != .idle { assistant.abort(reason: .closed); return }
+        guard assistant.config.enabled else { openSettings(.assistant); return }
+        if assistantPanel == nil { assistantPanel = AssistantPanel(launcher: panel.launcher) }
+        assistantPanel?.showAssistant()
     }
 
     @objc private func toggleClipboard() { panel.toggleClipboard() }
@@ -408,6 +423,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
 
     @objc private func sessionChanged(_ notification: Notification) {
         let active = session.update(notification.name)
+        if !active { panel.launcher.assistant.abort(reason: .sessionInactive) }
         guard !terminating else { return }
         if notification.name == SessionActivity.locked || notification.name == SessionActivity.unlocked {
             panel.launcher.wallpapers.output.session(locked: notification.name == SessionActivity.locked)
@@ -532,12 +548,13 @@ final class Lumen: NSObject, NSApplicationDelegate {
         let id = action.rawValue
         guard let choice else {
             guard action != .search else { throw LumenError("搜索快捷键不能清除。") }
-            try launcher.store.set(action.setting, "")
+            if action != .assistant || launcher.assistant.config.enabled { try launcher.store.set(action.setting, "") }
             if let old = keys.removeValue(forKey: id) { UnregisterEventHotKey(old) }
             launcher.hotkeys[action] = nil
             if action == .recording { updateStatusItem() }
             return
         }
+        if action == .assistant && !launcher.assistant.config.enabled { throw LumenError("请先在设置中启用桌面助手。") }
         guard choice != launcher.binding(for: action) else { return }
         if let owner = launcher.shortcutOwner(for: choice, excludingAction: action, registeredOnly: startup) {
             throw LumenError("\(choice.title) 已被「\(owner)」占用。")
@@ -570,6 +587,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
         func menuTitle(_ title: String, _ shortcut: Shortcut?) -> String {
             shortcut.map { title + "    " + $0.title } ?? title
         }
+        menu.addItem(withTitle: menuTitle("桌面助手", panel.launcher.binding(for: .assistant)), action: #selector(toggleAssistant), keyEquivalent: "").target = self
         menu.addItem(withTitle: menuTitle("剪贴板历史", panel.launcher.binding(for: .clipboard)), action: #selector(toggleClipboard), keyEquivalent: "").target = self
         menu.addItem(withTitle: menuTitle("截图…", panel.launcher.binding(for: .capture)), action: #selector(capture), keyEquivalent: "").target = self
         let recordingItem = menu.addItem(withTitle: menuTitle(panel.launcher.recordingAction, panel.launcher.binding(for: .recording)),

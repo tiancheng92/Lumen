@@ -4,6 +4,8 @@ import SwiftUI
 @MainActor @Observable
 final class Launcher {
     let store: Store
+    let assistant: AssistantEngine
+    var toggleAssistant: () -> Void = {}
     let clipboard: ClipboardHistory
     let attendance: AttendanceReminder
     let widgets: Widgets
@@ -28,6 +30,7 @@ final class Launcher {
     private let limit: Int
     let appRoots: [String]
     private var catalog: Search.Catalog?
+    var appUsage: [String: Int] { catalog?.usage ?? [:] }
     var apps: [AppEntry] { catalog?.apps ?? [] }
     private(set) var runningPaths = Set<String>()
     private(set) var favoritePaths = Set<String>()
@@ -78,6 +81,7 @@ final class Launcher {
 
     init(store: Store, board: NSPasteboard = .general, sessionActive: Bool = true) throws {
         self.store = store
+        assistant = AssistantEngine(store: store)
         attendance = AttendanceReminder(store: store)
         music = CloudMusicPlayer(store: store)
         widgets = try Widgets(store: store)
@@ -105,6 +109,7 @@ final class Launcher {
         appRoots = try store.roots("application_roots")
         folders = try store.indexFolders()
         try Search.start(folders, in: store)
+        assistant.tools.launcher = self
     }
 
     func setAppearance(_ next: PanelAppearance) throws {
@@ -187,6 +192,7 @@ final class Launcher {
     func restoreShortcuts(_ register: (Shortcut, LauncherKey) throws -> Void,
                           restoreCommands: ((Shortcut, Hit) throws -> Void)? = nil) throws {
         func restore(_ action: LauncherKey) {
+            if action == .assistant && !assistant.config.enabled { return }
             do {
                 if let choice = try action.saved(in: store) { try register(choice, action) }
             } catch { hotkeys[action] = .failed(error.localizedDescription) }
@@ -854,7 +860,8 @@ final class Launcher {
 
     private func open(_ hit: Hit, reveal: Bool = false, fromHotkey: Bool = false) {
         if hit.kind == .command {
-            if hit == .translate, let panel { panel.present(TranslationView(panel: panel, input: "")) }
+            if hit == .assistant { toggleAssistant() }
+            else if hit == .translate, let panel { panel.present(TranslationView(panel: panel, input: "")) }
             else if hit == .google { beginInline(hit, command: text) }
             else if hit == .ipLookup, let panel { panel.present(IPLookupView(panel: panel, flow: ipLookup, input: "")) }
             else if hit == .tlsInspect, let panel { panel.present(TLSInspectorView(panel: panel, input: "")) }

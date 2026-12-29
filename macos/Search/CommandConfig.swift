@@ -121,6 +121,7 @@ enum CommandCatalog {
             (.processes, .networkDev, "ps", "ps <进程> / port <端口>", ["ps", "port", "kill", "进程", "端口"]),
             (.brew, .networkDev, nil, nil, ["brew", "homebrew", "services", "服务"]),
             // 效率与媒体
+            (.assistant, .productivity, nil, nil, Search.assistantAliases),
             (.translate, .productivity, "tr", "tr <原文>", ["tr", "fy", "translate", "翻译"]),
             (.redactClipboard, .productivity, nil, nil, ["redact", "sanitize", "脱敏", "打码"]),
             (.subjectCutout, .productivity, nil, nil, ["cutout", "rmbg", "抠图", "去背景"]),

@@ -665,7 +665,7 @@ enum Integration {
     }
 
     @MainActor static func main() async throws {
-        let suites = ["launcher", "search", "widgets", "window", "tools", "capture", "clipboard", "passwords", "pipes", "attendance", "wallpaper"]
+        let suites = ["assistant", "launcher", "search", "widgets", "window", "tools", "capture", "clipboard", "passwords", "pipes", "attendance", "wallpaper"]
         let selected = CommandLine.arguments.dropFirst()
         if selected.elementsEqual(["--list"]) { print(suites.joined(separator: " ")); return }
         for suite in selected.isEmpty ? suites : Array(selected) {
@@ -684,6 +684,8 @@ enum Integration {
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: base) }
         switch suite {
+        case "assistant":
+            try await testAssistant(directory: base)
         case "wallpaper":
             try await testWallpapers(base)
             try await wallpaperVideoTests()

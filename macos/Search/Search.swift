@@ -30,6 +30,7 @@ struct Hit: Decodable, Sendable, Equatable {
     var detectedInput: String?
     var url: URL { URL(fileURLWithPath: path, isDirectory: kind != .file) }
 
+    static let assistant = Hit(title: "桌面助手", path: "lumen:assistant", kind: .command)
     static let uninstall = Hit(title: "卸载应用", path: "lumen:uninstall", kind: .command)
     static let translate = Hit(title: "翻译", path: "lumen:translate", kind: .command)
     static let screenshot = Hit(title: "截图", path: "lumen:screenshot", kind: .command)
@@ -89,6 +90,7 @@ enum Search {
     private static let bilibiliAliases = ["b站视频", "b站", "bz", "bzhan", "bl", "bili", "bilibili", "哔哩哔哩"]
     static let switchAliases = ["切换应用", "应用切换", "切换窗口", "switchapps", "switchwindows", "qiehuanyingyong"]
     static let captureAliases = ["截图", "截屏", "jietu", "jieping", "screenshot", "capture"]
+    static let assistantAliases = ["助手", "桌面助手", "ai", "assistant", "语音助手", "zhushou"]
     static let recordingAliases = ["录屏", "屏幕录制", "录制屏幕", "luping", "record", "screenrecording"]
     static let keyDisplayAliases = [Hit.keyDisplay.title, "显示按键", "键盘显示", "keycast", "anjianxianshi"]
     static let ocrAliases = ["ocr", "框选ocr", "屏幕取词", "文字识别", "识别文字", "提取文字", "截图识字"]
@@ -261,6 +263,7 @@ enum Search {
     private static let commands: [CommandEntry] = {
         let entries: [(Hit, [String])] = [
             (.screenshot, captureAliases + ["screen shot"]),
+            (.assistant, assistantAliases),
             (.recording, recordingAliases + ["screen recording"]),
             (.keyDisplay, keyDisplayAliases + ["key cast"]),
             (.translate, translationAliases),

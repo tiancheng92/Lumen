@@ -1,0 +1,315 @@
+import AVFoundation
+import Observation
+import os
+
+enum AssistantState: Equatable {
+    case idle
+    case listening(mode: AssistantMode, transcript: String, level: Float)
+    case inputText(mode: AssistantMode, draft: String)
+    case thinking(mode: AssistantMode, step: Int, maxSteps: Int, summary: String)
+    case awaitingConfirmation(PendingConfirmation)
+    case acting(step: Int, maxSteps: Int, actionTitle: String)
+    case verifying(step: Int, maxSteps: Int, actionTitle: String)
+    case pausedByUser(step: Int, maxSteps: Int, reason: String)
+    case showingAnswer(AssistantOutcome)
+    case failed(message: String, recovery: RecoveryAction?)
+}
+
+struct PendingConfirmation: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    let epoch: UInt64
+    let toolCall: AssistantToolCall
+    let title: String
+    let detail: String
+    let targetApp: String?
+    let riskReason: String
+}
+
+struct AssistantOutcome: Equatable, Sendable {
+    let mode: AssistantMode
+    let title: String
+    let body: String?
+    let stepsExecuted: Int
+    var autoDismissAfter: Duration?
+}
+
+enum RecoveryAction: Equatable, Sendable {
+    case openAssistantSettings
+    case openPrivacyPane(String)
+    case switchToTextInput
+}
+
+@MainActor @Observable final class AssistantEngine {
+    enum StopReason { case escape, closed, sessionInactive, appTerminating, disabled }
+    private let store: Store
+    let tools: AssistantTools
+    private let session: URLSession?
+    private(set) var config: AssistantConfig
+    private(set) var mode: AssistantMode = .act
+    private(set) var sessionEpoch: UInt64 = 0
+    private(set) var state: AssistantState = .idle {
+        didSet { onStateChange?(state) }
+    }
+    @ObservationIgnored var onStateChange: ((AssistantState) -> Void)?
+    @ObservationIgnored private var runTask: Task<Void, Never>?
+    @ObservationIgnored private var finishTask: Task<Void, Never>?
+    @ObservationIgnored private var speech: (any AssistantSpeechEngine)?
+    @ObservationIgnored private var confirmation: CheckedContinuation<Bool, Never>?
+    @ObservationIgnored private var clarification = ""
+
+    init(store: Store, tools: AssistantTools = AssistantTools(), session: URLSession? = nil) {
+        self.store = store
+        self.tools = tools
+        self.session = session
+        config = (try? store.assistantConfig()) ?? AssistantConfig()
+    }
+
+    func reloadSettings() throws {
+        let next = try store.assistantConfig()
+        if state != .idle { abort(reason: .disabled) }
+        config = next
+    }
+
+    private func invalidate() {
+        sessionEpoch &+= 1
+        runTask?.cancel()
+        runTask = nil
+        finishTask?.cancel()
+        finishTask = nil
+        if let speech {
+            self.speech = nil
+            Task { await speech.cancelListening() }
+        }
+        confirmation?.resume(returning: false)
+        confirmation = nil
+        tools.reset()
+    }
+
+    func abort(reason: StopReason) {
+        invalidate()
+        clarification = ""
+        state = .idle
+    }
+
+    func wake() {
+        guard config.enabled else { return }
+        guard !config.modelName.isEmpty else {
+            state = .failed(message: "请先配置桌面助手专用模型。", recovery: .openAssistantSettings)
+            return
+        }
+        if config.voiceEnabled, AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+           let service = AssistantSpeech.service() {
+            listen(using: service)
+        } else { input() }
+    }
+
+    func input(_ draft: String = "") {
+        invalidate()
+        state = .inputText(mode: mode, draft: draft)
+    }
+
+    func select(_ next: AssistantMode) {
+        guard next != mode else { return }
+        if case .listening(_, let text, let level) = state {
+            mode = next
+            state = .listening(mode: next, transcript: text, level: level)
+        } else {
+            mode = next
+            input()
+        }
+    }
+
+    func listen(using service: any AssistantSpeechEngine) {
+        guard config.voiceEnabled, config.enabled else { return }
+        invalidate()
+        let epoch = sessionEpoch
+        speech = service
+        state = .listening(mode: mode, transcript: "", level: 0)
+        runTask = Task {
+            do {
+                try tools.check()
+                let availability = await service.availability(locale: config.speechLocale)
+                try validate(epoch)
+                guard case .available = availability else {
+                    invalidate()
+                    state = .failed(message: availability.message,
+                                    recovery: availability == .microphoneDenied ? .openPrivacyPane("Privacy_Microphone") : .openAssistantSettings)
+                    return
+                }
+                let stream = try await service.startListening(locale: config.speechLocale)
+                try validate(epoch)
+                var transcript = "", final = ""
+                var lastSound = ContinuousClock.now
+                let start = lastSound
+                var volume: Float = 0
+                for await event in stream {
+                    guard sessionEpoch == epoch, !Task.isCancelled else { return }
+                    switch event {
+                    case .level(let level):
+                        volume = level
+                        if level > 0.22 { lastSound = .now }
+                        if !transcript.isEmpty && lastSound.duration(to: .now) >= .milliseconds(1200)
+                            || start.duration(to: .now) > .seconds(60) { finishSpeech() }
+                    case .volatile(let text): transcript = text
+                    case .final(let text): final = text; transcript = text
+                    case .endOfSpeech:
+                        try validate(epoch)
+                        guard !final.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                            input(transcript)
+                            return
+                        }
+                        submit(final)
+                        return
+                    case .failed(let message): throw LumenError(message)
+                    }
+                    state = .listening(mode: mode, transcript: transcript, level: volume)
+                }
+                if epoch == sessionEpoch { input(transcript) }
+            } catch {
+                guard epoch == sessionEpoch else { return }
+                invalidate()
+                let denied = AVCaptureDevice.authorizationStatus(for: .audio) == .denied
+                state = .failed(message: (error as? LumenError)?.message ?? "语音输入不可用，请使用文字输入。",
+                                recovery: denied ? .openPrivacyPane("Privacy_Microphone") : .switchToTextInput)
+            }
+        }
+    }
+
+    func finishSpeech() {
+        guard let speech, finishTask == nil else { return }
+        finishTask = Task { await speech.finishListening() }
+    }
+
+    private func validate(_ epoch: UInt64) throws {
+        guard !Task.isCancelled, epoch == sessionEpoch, config.enabled else { throw CancellationError() }
+        try tools.check()
+    }
+
+    func confirm(_ pending: PendingConfirmation) {
+        guard case .awaitingConfirmation(let live) = state, live.id == pending.id, live.epoch == sessionEpoch else { return }
+        confirmation?.resume(returning: true)
+        confirmation = nil
+    }
+
+    func submit(_ raw: String) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard config.enabled, !text.isEmpty else { return }
+        invalidate()
+        let epoch = sessionEpoch
+        let instruction = clarification.isEmpty ? text : clarification + "\n用户补充：" + text
+        clarification = ""
+        state = .thinking(mode: mode, step: 1, maxSteps: config.maxSteps, summary: "理解指令")
+        runTask = Task {
+            do {
+                try validate(epoch)
+                guard instruction.utf8.count <= 16384 else { throw LumenError("指令过长，请缩短后重试。") }
+                guard !config.modelName.isEmpty else { throw LumenError("请先选择桌面助手模型。") }
+                let key = try store.assistantModelKey()
+                let client = try session.map { try AssistantModelClient(config: config, key: key, session: $0) }
+                    ?? AssistantModelClient(config: config, key: key)
+                try await run(instruction, client: client, epoch: epoch)
+            } catch {
+                guard epoch == sessionEpoch, !Task.isCancelled else { return }
+                if error is CancellationError { abort(reason: .sessionInactive); return }
+                tools.reset()
+                if error is WindowAccess.PermissionDenied {
+                    state = .failed(message: "请允许 Lumen 使用辅助功能。", recovery: .openPrivacyPane("Privacy_Accessibility"))
+                } else {
+                    let message = (error as? LumenError)?.message ?? (error as? ModelClient.ResponseTooLarge)?.errorDescription
+                    state = .failed(message: message ?? "无法完成桌面操作，请检查权限和目标窗口。", recovery: .openAssistantSettings)
+                }
+            }
+        }
+    }
+
+    private func run(_ instruction: String, client: AssistantModelClient, epoch: UInt64) async throws {
+        let schemas = AssistantTools.schemas(for: mode)
+        var history = [AssistantMessage(.user, instruction)]
+        var steps = 0, modified = false, retried = false
+        let limit = config.maxSteps
+        while steps < limit {
+            try validate(epoch)
+            let prompt = AssistantPromptBuilder.prompt(mode: mode, context: try tools.context(), vocab: config.customVocab)
+            state = .thinking(mode: mode, step: steps + 1, maxSteps: limit, summary: steps == 0 ? "理解指令" : "核对下一步")
+            let start = ContinuousClock.now
+            let response = try await client.complete([AssistantMessage(.system, prompt)] + history,
+                mode: mode, tools: schemas, choice: mode == .act ? .required : .auto)
+            try validate(epoch)
+            let elapsed = start.duration(to: .now).components
+            let ms = elapsed.seconds * 1000 + elapsed.attoseconds / 1_000_000_000_000_000
+            LumenLog.assistant.info("model_response ms=\(ms) steps=\(steps)")
+            if response.toolCalls.isEmpty {
+                if mode == .act && !retried {
+                    retried = true
+                    history.append(AssistantMessage(.user, "请直接调用工具，不要口头声称已执行。"))
+                    continue
+                }
+                let title = mode == .act ? (modified ? "未执行后续操作" : "未执行任何桌面操作") : "回答"
+                show(title, response.text, steps: steps)
+                return
+            }
+            guard response.toolCalls.allSatisfy({ call in schemas.contains { $0.name == call.name } }) else {
+                throw AssistantTools.invalid
+            }
+            history.append(AssistantMessage(.assistant, response.text, calls: response.toolCalls))
+            for call in response.toolCalls {
+                try validate(epoch)
+                let action = try await tools.prepare(call, mode: mode)
+                try validate(epoch)
+                guard mode == .act || action.risk == .readOnly else { throw AssistantTools.invalid }
+                if action.risk.requiresConfirmation(config.confirmPolicy) {
+                    let pending = PendingConfirmation(epoch: epoch, toolCall: call, title: action.title, detail: action.detail,
+                        targetApp: action.target, riskReason: action.risk == .high ? action.reason : "严格模式下需要确认跨应用操作")
+                    let allowed = await withCheckedContinuation { continuation in
+                        confirmation = continuation
+                        state = .awaitingConfirmation(pending)
+                    }
+                    guard allowed else { return }
+                    try validate(epoch)
+                }
+                let terminal = call.name == "finish_task" || call.name == "ask_user"
+                if !terminal {
+                    guard steps < limit else { throw LumenError("已达到任务步数上限，请核对当前进度。") }
+                    steps += 1
+                    state = .acting(step: steps, maxSteps: limit, actionTitle: action.title)
+                }
+                try validate(epoch)
+                let result = try await action.perform()
+                if case .handoff = result {
+                    if epoch == sessionEpoch { abort(reason: .closed) }
+                    return
+                }
+                try validate(epoch)
+                switch result {
+                case .observation(let observation):
+                    state = .verifying(step: steps, maxSteps: limit, actionTitle: action.title)
+                    if action.risk != .readOnly { modified = true }
+                    history.append(AssistantMessage(.tool, AssistantSafety.observation(observation), replyTo: call))
+                case .question(let question):
+                    clarification = instruction
+                    show("需要补充信息", question, steps: steps)
+                    return
+                case .answer(let summary, let answer):
+                    if mode == .act && !modified {
+                        show("未执行任何桌面操作", answer ?? summary, steps: steps)
+                    } else { show(summary, answer, steps: steps, dismiss: mode == .act && answer == nil) }
+                    return
+                case .handoff: return
+                }
+            }
+        }
+        throw LumenError("已达到任务步数上限，请核对当前进度。")
+    }
+
+    private func show(_ title: String, _ body: String?, steps: Int, dismiss: Bool = false) {
+        let delay: Duration? = dismiss ? .milliseconds(2500) : nil
+        state = .showingAnswer(AssistantOutcome(mode: mode, title: title, body: body, stepsExecuted: steps, autoDismissAfter: delay))
+        if let delay {
+            let epoch = sessionEpoch
+            finishTask = Task {
+                try? await Task.sleep(for: delay)
+                if epoch == sessionEpoch && !Task.isCancelled { abort(reason: .closed) }
+            }
+        }
+    }
+}

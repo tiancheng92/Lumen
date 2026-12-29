@@ -167,6 +167,7 @@ extension SettingsView {
         case .imageTranslation: "将选区文字发送给模型，译为「翻译」中设置的首选语言。"
         case .clipboard where shortcut == nil: "未设置全局快捷键，仍可通过菜单栏打开剪贴板。"
         case .clipboard: "显示或收起剪贴板历史。"
+        case .assistant: "再次按下立即停止助手并收起悬浮条。"
         default: "点击右侧按键框更改快捷键，按 Esc 取消。"
         }
         let warning = shortcutFailure?.action == action ? shortcutFailure?.message :

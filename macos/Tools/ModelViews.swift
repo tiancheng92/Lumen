@@ -302,7 +302,7 @@ struct ModelSettings: View {
     }
 }
 
-private struct ModelPicker: View {
+struct ModelPicker: View {
     let models: [String]
     @Binding var name: String
     @Binding var picking: Bool

@@ -17,7 +17,7 @@ struct ModelClient: Sendable {
         self.key = try Self.validatedKey(key)
     }
 
-    private static func baseURL(_ url: String) throws -> URL {
+    static func baseURL(_ url: String) throws -> URL {
         let address = url.trimmingCharacters(in: .whitespacesAndNewlines)
         guard var parts = URLComponents(string: address, encodingInvalidCharacters: false),
               let host = parts.percentEncodedHost?.lowercased(), !host.isEmpty, !host.contains("%"),
@@ -39,7 +39,7 @@ struct ModelClient: Sendable {
         return endpoint
     }
 
-    private static func validatedKey(_ key: String) throws -> String {
+    static func validatedKey(_ key: String) throws -> String {
         let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
         guard key.utf8.allSatisfy({ (33...126).contains($0) }) else {
             throw LumenError("API 密钥中不能包含空格、换行或非 ASCII 字符。")
@@ -47,7 +47,7 @@ struct ModelClient: Sendable {
         return key
     }
 
-    private static func authorizedRequest(_ endpoint: URL, key: String) -> URLRequest {
+    static func authorizedRequest(_ endpoint: URL, key: String) -> URLRequest {
         var request = URLRequest(url: endpoint)
         if !key.isEmpty { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         return request
@@ -96,7 +96,7 @@ struct ModelClient: Sendable {
         return request
     }
 
-    private static func checkStatus(_ status: Int) throws {
+    static func checkStatus(_ status: Int) throws {
         switch status {
         case 200...299: break
         case 300...399: throw LumenError("已阻止重定向，请填写模型服务的最终 API 地址。")
@@ -143,11 +143,11 @@ struct ModelClient: Sendable {
         }
     }
 
-    // Each task has one receiver. Only the session's serial delegate queue mutates data.
+    // Each task has one receiver. Only the session's serial delegate queue mutates the byte count.
     private final class Receiver: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         let limit: Int
         let result = AsyncThrowingStream<(Data, HTTPURLResponse), Error>.makeStream()
-        private var data = Data()
+        private var received = 0
 
         init(limit: Int) { self.limit = limit }
 
@@ -165,12 +165,15 @@ struct ModelClient: Sendable {
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
-            guard chunk.count <= limit - data.count else {
+            guard chunk.count <= limit - received else {
                 result.continuation.finish(throwing: ResponseTooLarge(limit: limit))
                 dataTask.cancel()
                 return
             }
-            data.append(chunk)
+            received += chunk.count
+            if let http = dataTask.response as? HTTPURLResponse {
+                result.continuation.yield((chunk, http))
+            }
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -178,7 +181,7 @@ struct ModelClient: Sendable {
             guard let http = task.response as? HTTPURLResponse else {
                 return result.continuation.finish(throwing: LumenError("模型服务响应无效。"))
             }
-            result.continuation.yield((data, http))
+            if received == 0 { result.continuation.yield((Data(), http)) }
             result.continuation.finish()
         }
     }
@@ -212,7 +215,7 @@ struct ModelClient: Sendable {
     private static let completions = session(timeout: 60)
     private static let catalog = session(timeout: 10)
 
-    private static func session(timeout: TimeInterval) -> URLSession {
+    static func session(timeout: TimeInterval) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.urlCredentialStorage = nil
@@ -227,7 +230,8 @@ struct ModelClient: Sendable {
         return (data, response.statusCode)
     }
 
-    static func sendResponse(_ request: URLRequest, session: URLSession, limit: Int) async throws -> (Data, HTTPURLResponse) {
+    static func sendResponse(_ request: URLRequest, session: URLSession, limit: Int,
+                             onChunk: ((Data, HTTPURLResponse) throws -> Bool)? = nil) async throws -> (Data, HTTPURLResponse) {
         try Task.checkCancellation()
         let receiver = Receiver(limit: limit)
         let task = session.dataTask(with: request)
@@ -235,11 +239,19 @@ struct ModelClient: Sendable {
         task.resume()
         defer { task.cancel() }
         do {
-            for try await result in receiver.result.stream {
+            return try await withTaskCancellationHandler {
+                var body = Data()
+                var response: HTTPURLResponse?
+                for try await (chunk, http) in receiver.result.stream {
+                    try Task.checkCancellation()
+                    response = http
+                    body.append(chunk)
+                    if try onChunk?(chunk, http) == true { break }
+                }
                 try Task.checkCancellation()
-                return result
-            }
-            throw CancellationError()
+                guard let response else { throw LumenError("模型服务响应无效。") }
+                return (body, response)
+            } onCancel: { task.cancel() }
         } catch {
             if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }
             if error is ResponseTooLarge || error is LumenError { throw error }

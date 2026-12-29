@@ -204,9 +204,21 @@ final class Store {
             "music_audio_quality": "highest",
             "model_url": "https://api.openai.com/v1",
             "model_name": "",
-            "model_key": ""
+            "model_key": "",
+            "assistant_enabled": "0",
+            "assistant_model_url": AssistantConfig().modelURL,
+            "assistant_model_name": "",
+            "assistant_model_key": "",
+            "assistant_allow_remote": "0",
+            "assistant_reasoning_effort": "none",
+            "assistant_voice_enabled": "1",
+            "assistant_speech_locale": "zh_CN",
+            "assistant_confirm_policy": "balanced",
+            "assistant_max_steps": "8",
+            "assistant_custom_vocab": ""
         ]
         for action in LauncherKey.allCases { defaults[action.setting] = action.fallback.rawValue }
+        defaults[LauncherKey.assistant.setting] = ""
         for command in WindowCommand.allCases { defaults[command.setting] = command.defaultShortcut?.rawValue ?? "" }
         try run("SELECT key FROM settings") { row in
             defaults.removeValue(forKey: String(cString: sqlite3_column_text(row, 0)))
@@ -1007,6 +1019,67 @@ final class Store {
     func saveSteamSession(_ session: WallpaperSteamSession?) throws {
         guard session?.valid != false else { throw LumenError("Steam 登录状态无效，未保存。") }
         try saveWebSession(session, account: "steam")
+    }
+
+    func assistantModelKey() throws -> String {
+        let stored = try get("assistant_model_key")
+        guard !stored.isEmpty else { return "" }
+        let url = try get("assistant_model_url")
+        guard let secret = try localKey("assistant_model"), let payload = Data(base64Encoded: stored),
+              let plain = try? open(payload, key: secret, context: Data(url.utf8)),
+              let value = String(data: plain, encoding: .utf8) else {
+            throw LumenError("无法解密桌面助手密钥，请重新输入。")
+        }
+        return value
+    }
+
+    func saveAssistantModel(url: String, name: String, key: String, allowRemote: Bool) throws {
+        let url = url.trimmingCharacters(in: .whitespaces)
+        let name = name.trimmingCharacters(in: .whitespaces)
+        _ = try AssistantModelClient.baseURL(url, allowRemote: allowRemote)
+        _ = try ModelClient(url: url, name: name, key: key)
+        let key = try ModelClient.validatedKey(key)
+        try transaction {
+            let stored = key.isEmpty ? "" : try seal(Data(key.utf8), key: writingKey("assistant_model"),
+                                                       context: url).base64EncodedString()
+            try set("assistant_allow_remote", allowRemote ? "1" : "0")
+            try set("assistant_model_url", url)
+            try set("assistant_model_name", name)
+            try set("assistant_model_key", stored)
+        }
+    }
+
+    func assistantConfig() throws -> AssistantConfig {
+        guard let steps = try Int(get("assistant_max_steps")),
+              let effort = try AssistantReasoningEffort(rawValue: get("assistant_reasoning_effort")),
+              let policy = try AssistantConfirmPolicy(rawValue: get("assistant_confirm_policy")) else {
+            throw LumenError("桌面助手设置无效。")
+        }
+        let config = try AssistantConfig(enabled: get("assistant_enabled") == "1", modelURL: get("assistant_model_url"),
+            modelName: get("assistant_model_name"), allowRemote: get("assistant_allow_remote") == "1",
+            reasoningEffort: effort, voiceEnabled: get("assistant_voice_enabled") == "1",
+            speechLocale: get("assistant_speech_locale"), confirmPolicy: policy, maxSteps: steps,
+            customVocab: AssistantConfig.parseVocab(get("assistant_custom_vocab")))
+        try config.validate()
+        return config
+    }
+
+    func saveAssistantConfig(_ config: AssistantConfig) throws {
+        try config.validate()
+        try transaction {
+            // Only saveAssistantModel can change a key's destination.
+            guard try config.modelURL == get("assistant_model_url"), try config.modelName == get("assistant_model_name"),
+                  try config.allowRemote == (get("assistant_allow_remote") == "1") else {
+                throw LumenError("请单独保存桌面助手模型配置。")
+            }
+            try set("assistant_enabled", config.enabled ? "1" : "0")
+            try set("assistant_reasoning_effort", config.reasoningEffort.rawValue)
+            try set("assistant_voice_enabled", config.voiceEnabled ? "1" : "0")
+            try set("assistant_speech_locale", config.speechLocale)
+            try set("assistant_confirm_policy", config.confirmPolicy.rawValue)
+            try set("assistant_max_steps", String(config.maxSteps))
+            try set("assistant_custom_vocab", config.customVocab.joined(separator: "\n"))
+        }
     }
 
     func hasLegacyModelKey() throws -> Bool {

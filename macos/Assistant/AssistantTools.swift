@@ -1,0 +1,233 @@
+import AppKit
+
+enum AssistantResult {
+    case observation(String)
+    case answer(String, String?)
+    case question(String)
+    case handoff
+}
+
+struct AssistantAction {
+    let title: String
+    var target: String?
+    var detail = ""
+    var risk: RiskTier = .readOnly
+    var reason = ""
+    let perform: @MainActor () async throws -> AssistantResult
+}
+
+extension AssistantToolSchema {
+    static func tool(_ name: String, _ description: String, _ properties: [String: Any] = [:],
+                     required: [String] = []) -> Self {
+        let object: [String: Any] = ["type": "object", "properties": properties, "required": required, "additionalProperties": false]
+        // The schema consists solely of static JSON literals.
+        return Self(name: name, description: description, parametersJSON: try! JSONSerialization.data(withJSONObject: object))
+    }
+}
+
+@MainActor
+class AssistantTools {
+    weak var launcher: Launcher?
+    static let positions: [String: WindowCommand] = ["left": .left, "right": .right, "top": .top, "bottom": .bottom,
+        "top_left": .topLeft, "top_right": .topRight, "bottom_left": .bottomLeft, "bottom_right": .bottomRight, "maximize": .maximize]
+    private static let commands: [String: Hit] = ["screenshot": .screenshot, "image_translation": .imageTranslation,
+        "ocr": .ocr, "document": .document, "recording": .recording, "brew_services": .brew, "translate": .translate,
+        "ip_lookup": .ipLookup, "tls_inspect": .tlsInspect, "whois_lookup": .whoisLookup, "yunshu": .yunshu,
+        "cloud_music": .cloudMusic, "screen_annotate": .screenAnnotate, "lock_screen": .lockScreen]
+    static let invalid = LumenError("助手收到无效或不允许的工具参数，已停止执行。")
+
+    static func schemas(for mode: AssistantMode) -> [AssistantToolSchema] {
+        let string = ["type": "string"]
+        var tools: [AssistantToolSchema] = [
+            .tool("finish_task", "任务完成，汇报实际结果", ["summary": string, "answer": string], required: ["summary"])
+        ]
+        if mode != .guide {
+            let names = mode == .act ? commands.keys.sorted() + ["clipboard_search", "process_lookup"] : ["process_lookup"]
+            tools += [
+                .tool("list_windows", "列出可见窗口、屏幕和位置"),
+                .tool("run_lumen_command", "调用 Lumen 功能或查询进程和端口",
+                      ["command": ["type": "string", "enum": names] as [String: Any], "query": string], required: ["command"])
+            ]
+        }
+        if mode == .act {
+            tools += [
+                .tool("open_app", "打开或激活应用", ["app_name": string], required: ["app_name"]),
+                .tool("arrange_window", "直接打开并排列指定应用窗口，省略应用时排列当前窗口",
+                      ["app_name": string, "position": ["type": "string", "enum": positions.keys.sorted()] as [String: Any]],
+                      required: ["position"]),
+                .tool("ask_user", "请用户补充必要信息", ["question": string], required: ["question"])
+            ]
+        }
+        return tools
+    }
+
+    struct Arguments: Decodable {
+        let app_name, position, command, query, summary, answer, question: String?
+    }
+
+    static func arguments<T: Decodable>(_ type: T.Type, for call: AssistantToolCall) throws -> T {
+        guard let args = try? JSONDecoder().decode(type, from: Data(call.argumentsJSON.utf8)) else { throw invalid }
+        return args
+    }
+
+    static func matches(_ query: String, apps: [AppEntry], options: [String: AppSearchOptions]) -> [AppEntry] {
+        func normalize(_ text: String) -> String {
+            text.folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: .current)
+                .lowercased().filter { !$0.isWhitespace }
+        }
+        let term = normalize(query)
+        guard !term.isEmpty else { return [] }
+        var exact: [AppEntry] = [], partial: [AppEntry] = []
+        for app in apps where options[app.path]?.searchable != false {
+            let english = URL(fileURLWithPath: app.path).deletingPathExtension().lastPathComponent
+            let names = ([app.title, english] + app.aliases + (options[app.path]?.aliases ?? [])).map(normalize)
+            if names.contains(term) { exact.append(app) }
+            else if names.contains(where: { $0.contains(term) }) { partial.append(app) }
+        }
+        return exact.isEmpty ? partial : exact
+    }
+
+    var front: NSRunningApplication? {
+        let current = NSWorkspace.shared.frontmostApplication
+        return current == .current ? launcher?.windowTarget : current
+    }
+
+    func check(_ target: String? = nil) throws {
+        try AssistantSafety.checkContextAllowed(targetBundleID: target ?? front?.bundleIdentifier, launcher: launcher)
+    }
+
+    func context() throws -> String {
+        try check()
+        guard let launcher else { throw Self.invalid }
+        let catalog = AssistantPromptBuilder.catalog(launcher.apps, options: launcher.appSearchOptions,
+                                                     running: launcher.runningPaths, usage: launcher.appUsage)
+        let current = front
+        let title = windows(pid: current?.processIdentifier).first ?? ""
+        return "前台：\(current?.localizedName ?? "") \(title.prefix(96))\n应用及别名：\(catalog)"
+    }
+
+    private func windows(pid: pid_t? = nil) -> [String] {
+        let rows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
+            as? [[String: Any]] ?? []
+        let screens = NSScreen.screens
+        let height = screens.first?.frame.height ?? 0
+        return rows.compactMap { row in
+            guard (row[kCGWindowLayer as String] as? Int) == 0,
+                  let owner = row[kCGWindowOwnerPID as String] as? pid_t, owner != getpid(), pid == nil || pid == owner,
+                  let app = NSRunningApplication(processIdentifier: owner), let bundle = app.bundleIdentifier,
+                  !AssistantSafety.sensitive.contains(bundle),
+                  let bounds = row[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: bounds), !rect.isEmpty else { return nil }
+            let index = screens.firstIndex { $0.frame.contains(CGPoint(x: rect.midX, y: height - rect.midY)) }
+            let title = (row[kCGWindowName as String] as? String ?? "").prefix(120)
+            return "\(app.localizedName ?? "") \(bundle) \(title) 屏幕\((index ?? -1) + 1) \(rect.integral)"
+        }
+    }
+
+    func prepare(_ call: AssistantToolCall, mode: AssistantMode) async throws -> AssistantAction {
+        try check()
+        guard let launcher else { throw Self.invalid }
+        let args = try Self.arguments(Arguments.self, for: call)
+        switch call.name {
+        case "finish_task":
+            guard let summary = args.summary, !summary.isEmpty else { throw Self.invalid }
+            return AssistantAction(title: "汇总结果") { .answer(summary, args.answer) }
+        case "ask_user" where mode == .act:
+            guard let question = args.question, !question.isEmpty else { throw Self.invalid }
+            return AssistantAction(title: "需要补充信息") { .question(question) }
+        case "list_windows" where mode != .guide:
+            return AssistantAction(title: "查看窗口") { [self] in
+                try check()
+                return .observation(windows().prefix(40).joined(separator: "\n"))
+            }
+        case "run_lumen_command" where mode != .guide:
+            let query = args.query ?? ""
+            if args.command == "process_lookup" {
+                return AssistantAction(title: "查询进程和端口") {
+                    let entries = try await ProcessInspector.snapshot()
+                    return .observation(Self.processSummary(entries, query: query))
+                }
+            }
+            guard mode == .act, let command = args.command else { throw Self.invalid }
+            if command == "clipboard_search" {
+                return AssistantAction(title: "搜索剪贴板历史", target: "Lumen", detail: query, risk: .reversible) {
+                    launcher.showClipboard()
+                    launcher.clipboard.query = query
+                    return .handoff
+                }
+            }
+            guard let hit = Self.commands[command] else { throw Self.invalid }
+            let high = hit == .lockScreen || hit == .yunshu
+            return AssistantAction(title: hit.title, target: "Lumen", detail: query, risk: high ? .high : .reversible,
+                                   reason: hit == .lockScreen ? "将立即锁定这台 Mac" : "将切换内网连接") {
+                if let panel = launcher.panel, !query.isEmpty {
+                    switch hit {
+                    case .translate: panel.present(TranslationView(panel: panel, input: query))
+                    case .ipLookup: panel.present(IPLookupView(panel: panel, flow: launcher.ipLookup, input: query))
+                    case .tlsInspect: panel.present(TLSInspectorView(panel: panel, input: query))
+                    case .whoisLookup: panel.present(WHOISView(panel: panel, input: query))
+                    default: launcher.openCommand(hit)
+                    }
+                } else { launcher.openCommand(hit) }
+                return .handoff
+            }
+        case "open_app", "arrange_window":
+            guard mode == .act else { throw Self.invalid }
+            let layout = args.position.flatMap { Self.positions[$0] }
+            let arrange = call.name == "arrange_window"
+            guard arrange ? layout != nil : args.app_name != nil && layout == nil else { throw Self.invalid }
+            var selected: AppEntry?
+            if let name = args.app_name {
+                let matches = Self.matches(name, apps: launcher.apps, options: launcher.appSearchOptions)
+                guard matches.count == 1 else {
+                    let candidates = (matches.isEmpty ? launcher.apps : matches).prefix(8).map(\.title).joined(separator: ", ")
+                    return AssistantAction(title: "核对应用名称") { .observation("未执行。请核对应用名或询问用户，候选：\(candidates)") }
+                }
+                selected = matches[0]
+                try check(Bundle(url: URL(fileURLWithPath: matches[0].path))?.bundleIdentifier)
+            }
+            let active = front
+            if arrange && !AXIsProcessTrusted() { throw WindowAccess.PermissionDenied() }
+            return AssistantAction(title: layout?.title ?? "打开应用", target: selected?.title ?? active?.localizedName,
+                                   risk: .reversible) { [self] in
+                let app: NSRunningApplication
+                if let selected {
+                    let url = URL(fileURLWithPath: selected.path)
+                    guard let id = Bundle(url: url)?.bundleIdentifier, id != Bundle.main.bundleIdentifier else { throw Self.invalid }
+                    try check(id)
+                    app = try await NSWorkspace.shared.openApplication(at: url, configuration: .init())
+                } else if let active, active == front { app = active }
+                else { throw LumenError("目标窗口已切换，请重新选择。") }
+                try check(app.bundleIdentifier)
+                guard let layout else { return .observation("已打开应用") }
+                let deadline = ContinuousClock.now + .milliseconds(2500)
+                while (try? WindowAccess(pid: app.processIdentifier)) == nil {
+                    guard !app.isTerminated, .now < deadline else { throw LumenError("目标应用没有可排列的窗口。") }
+                    try await Task.sleep(for: .milliseconds(100))
+                    try check(app.bundleIdentifier)
+                }
+                try check(app.bundleIdentifier)
+                try launcher.windows.run(layout, pid: app.processIdentifier)
+                try await Task.sleep(for: .milliseconds(220))
+                try check(app.bundleIdentifier)
+                return .observation("已请求排列：\(layout.title)。" + (windows(pid: app.processIdentifier).first ?? ""))
+            }
+        default: throw Self.invalid
+        }
+    }
+
+    private static func processSummary(_ entries: [ProcessEntry], query: String) -> String {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let names = term.split { ",，、 ".contains($0) }
+        let port = Int(term)
+        let rows = entries.filter { row in
+            if let port { return row.ports?.contains { $0.number == port } == true }
+            return names.isEmpty || names.contains { row.name.localizedCaseInsensitiveContains(String($0)) }
+        }.sorted { $0.stat.kilobytes > $1.stat.kilobytes }
+        return rows.isEmpty ? "未找到可见的匹配进程" : rows.prefix(16).map {
+            "\($0.name) PID=\($0.pid) CPU=\($0.cpuUsage) 内存=\($0.memoryUsage)"
+        }.joined(separator: "\n")
+    }
+
+    func reset() {}
+}

@@ -8,7 +8,7 @@ import Carbon.HIToolbox
         precondition(scope.next(backwards: false).next(backwards: true) == scope)
     }
     let commands = try Search.query("", scope: .commands, limit: 1, ticket: 0)
-    precondition(commands.count == 31 + WindowCommand.allCases.count && commands.allSatisfy { $0.kind == .command })
+    precondition(commands.count == 32 + WindowCommand.allCases.count && commands.allSatisfy { $0.kind == .command })
     let savedKeyDisplay = try launcher.store.get("desktop_show_keys")
     precondition(savedKeyDisplay == "0" && !launcher.keyDisplay.enabled)
     precondition(Set(commands.map(\.path)).count == commands.count && !commands.contains(.calculation))
