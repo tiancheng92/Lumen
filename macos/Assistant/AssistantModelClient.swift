@@ -209,11 +209,12 @@ struct AssistantModelClient: Sendable {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         var body: [String: Any] = [
-            "model": name, "stream": true, "reasoning_effort": effort.rawValue,
+            "model": name, "stream": true,
             "temperature": mode == .act ? 0.0 : 0.2, "max_tokens": mode == .act ? 512 : 1024,
             "messages": try messages.map { try $0.json() }
         ]
         if extensions {
+            body["reasoning_effort"] = effort.rawValue
             body["chat_template_kwargs"] = ["reasoning_effort": effort.rawValue]
             body["stream_options"] = ["include_usage": true]
         }
@@ -247,8 +248,9 @@ struct AssistantModelClient: Sendable {
                 return parser.done
             }
             if extensions, http.statusCode == 400, let message = String(data: body, encoding: .utf8)?.lowercased(),
-               message.contains("chat_template_kwargs") || message.contains("stream_options"),
-               ["unsupported", "not supported", "unknown", "unrecognized", "extra inputs", "not permitted"].contains(where: message.contains) {
+               ["chat_template_kwargs", "stream_options", "reasoning_effort"].contains(where: message.contains),
+               ["unsupported", "not supported", "does not support", "unknown", "unrecognized", "extra inputs", "not permitted"]
+                .contains(where: message.contains) {
                 LumenLog.assistant.info("retry_without_extensions status=400")
                 continue
             }

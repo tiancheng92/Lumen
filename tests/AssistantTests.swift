@@ -131,8 +131,19 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
         do { _ = try await fetch(test: size == 65536); preconditionFailure("Oversized response accepted") }
         catch let error as ModelClient.ResponseTooLarge { expectEqual(error.limit, size) }
     }
-    AssistantStub.replies.withLock { $0 = [.init("unsupported stream_options", code: 400), assistantReply(text: "ok")] }
-    expectEqual(try await fetch().text, "ok")
+    for message in ["unsupported stream_options", "unknown chat_template_kwargs", "model does not support reasoning_effort"] {
+        AssistantStub.replies.withLock { $0 = [.init(message, code: 400), assistantReply(text: "ok")] }
+        expectEqual(try await fetch().text, "ok")
+        let retry = try JSONSerialization.jsonObject(with: AssistantStub.lastBody.withLock { $0 }) as! [String: Any]
+        precondition(retry["chat_template_kwargs"] == nil && retry["stream_options"] == nil)
+        precondition(retry["reasoning_effort"] == nil)
+        expectEqual(retry["model"] as? String, config.modelName)
+    }
+    for message in ["unsupported model", "reasoning_effort"] {
+        AssistantStub.replies.withLock { $0 = [.init(message, code: 400), assistantReply(text: "unexpected")] }
+        do { _ = try await fetch(); preconditionFailure("Retried an unrelated HTTP 400") } catch is LumenError {}
+        precondition(AssistantStub.replies.withLock { $0.count == 1 })
+    }
     AssistantStub.replies.withLock {
         $0 = [.init("data: {\"choices\":[{\"delta\":{\"content\":\"响应\"}}]}\n\ndata: [DONE]\n", stream: true)]
     }
