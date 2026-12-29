@@ -49,11 +49,13 @@ struct Hit: Decodable, Sendable, Equatable {
     static let ipLookup = Hit(title: "IP 地域查询", path: "lumen:ip-lookup", kind: .command)
     static let tlsInspect = Hit(title: "HTTPS 证书速查", path: "lumen:tls", kind: .command)
     static let whoisLookup = Hit(title: "WHOIS 查询", path: "lumen:whois", kind: .command)
+    static let yunshu = Hit(title: "切换云枢内网连接", path: "lumen:yunshu", kind: .command)
     static let screenAnnotate = Hit(title: "桌面画笔", path: "lumen:screen-annotate", kind: .command)
     static let redactClipboard = Hit(title: "剪贴板隐私脱敏", path: "lumen:redact", kind: .command)
     static let subjectCutout = Hit(title: "一键抠图", path: "lumen:cutout", kind: .command)
     static let cloudMusic = Hit(title: "网易云音乐", path: "lumen:cloud-music", kind: .command)
     static let bilibili = Hit(title: "B 站视频", path: "lumen:bilibili", kind: .command)
+    static let wallpaper = Hit(title: "动态壁纸", path: "lumen:wallpaper", kind: .command)
     static let switchApps = Hit(title: "切换应用", path: "lumen:switch-apps", kind: .command)
 }
 
@@ -77,6 +79,8 @@ enum Search {
     static let tlsAliases = tlsInlineAliases + ["https证书", "https证书速查", "ssl证书", "tls证书", "证书速查", "zhengshu", "domain"]
     static let whoisInlineAliases = ["whois", "域名查询", "域名whois"]
     static let whoisAliases = whoisInlineAliases + ["whois查询", "域名信息", "域名注册", "yuming", "domain"]
+    static let yunshuAliases = ["ys", "yunshu", "云枢", "内网", "内网连接", "neiwang"]
+    static let wallpaperAliases = ["壁纸", "bzhi", "bizhi", "dongtaibizhi", "wp", "wallpaper", "创意工坊", "wallpaper engine"]
     static let screenAnnotateAliases = ["桌面画笔", "屏幕画笔", "动态画笔", "激光笔", "画笔", "屏幕标注", "演示画笔", "annotate", "draw", "whiteboard", "laser", "huabi"]
     static let redactAliases = ["剪贴板隐私脱敏", "隐私脱敏", "剪贴板脱敏", "一键脱敏", "脱敏", "打码", "redact", "sanitize", "mask", "tuomin", "yinsituomin"]
     static let cutoutAliases = ["一键抠图", "抠图", "去背景", "移除背景", "透明背景", "主体提取", "cutout", "removebg", "rmbg", "koutu", "qubeijing"]
@@ -217,12 +221,14 @@ enum Search {
             (.ipLookup, ipLookupAliases + ["ip lookup"]),
             (.tlsInspect, tlsAliases + ["https cert", "ssl cert"]),
             (.whoisLookup, whoisAliases),
+            (.yunshu, yunshuAliases),
             (.screenAnnotate, screenAnnotateAliases),
             (.redactClipboard, redactAliases + ["privacy redact"]),
             (.subjectCutout, cutoutAliases + ["remove bg", "subject cutout"]),
             (.switchApps, switchAliases + ["switch apps", "switch windows"]),
             (.cloudMusic, cloudMusicAliases + ["cloud music", "netease cloud music"]),
             (.bilibili, bilibiliAliases),
+            (.wallpaper, wallpaperAliases),
             (.brew, ["brew", "homebrew", "services", "service", "fuwu", "服务", "管理服务",
                      "brew服务", "homebrew服务", "管理homebrew服务", "brew services",
                      "homebrew services", "manage services"]),

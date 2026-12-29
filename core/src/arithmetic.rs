@@ -43,6 +43,13 @@ enum BinaryOp {
     Pow,
 }
 
+fn strip_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+    let (prefix, tail) = text.split_at_checked(word.len())?;
+    (prefix.eq_ignore_ascii_case(word)
+        && !tail.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+    .then_some(tail)
+}
+
 impl<'a> Parser<'a> {
     fn number(&mut self) -> Option<f64> {
         let start = self.rest;
@@ -75,26 +82,6 @@ impl<'a> Parser<'a> {
         Some(ident)
     }
 
-    fn consume_word(&mut self, word: &str) -> bool {
-        let trimmed = self.rest.trim_start();
-        let Some(prefix) = trimmed.as_bytes().get(..word.len()) else {
-            return false;
-        };
-        if !prefix.eq_ignore_ascii_case(word.as_bytes()) {
-            return false;
-        }
-        let after = &trimmed[word.len()..];
-        if after
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-        {
-            return false;
-        }
-        self.rest = after;
-        true
-    }
-
     fn starts_primary(s: &str) -> bool {
         let s = s.trim_start();
         let Some(ch) = s.chars().next() else {
@@ -103,22 +90,11 @@ impl<'a> Parser<'a> {
         if ch.is_ascii_digit() || ch == '.' || ch == '(' {
             return true;
         }
-        if !ch.is_ascii_alphabetic() {
-            return false;
-        }
         // Keyword operators (mod / deg / rad) after `%` mean `%` is postfix `/ 100`, not binary modulo.
-        for kw in ["mod", "deg", "rad"] {
-            if let Some(prefix) = s.as_bytes().get(..kw.len())
-                && prefix.eq_ignore_ascii_case(kw.as_bytes())
-                && !s[kw.len()..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                return false;
-            }
-        }
-        true
+        ch.is_ascii_alphabetic()
+            && !["mod", "deg", "rad"]
+                .iter()
+                .any(|word| strip_word(s, word).is_some())
     }
 
     fn parse_function(&mut self, name: &str, depth: u8) -> Option<f64> {
@@ -140,11 +116,9 @@ impl<'a> Parser<'a> {
                 if args.len() >= 16 {
                     return None;
                 }
-            } else if let Some(tail) = self.rest.strip_prefix(')') {
-                self.rest = tail;
-                break;
             } else {
-                return None;
+                self.rest = self.rest.strip_prefix(')')?;
+                break;
             }
         }
         self.calculated = true;
@@ -300,34 +274,19 @@ impl<'a> Parser<'a> {
         acc
     }
 
-    fn peek_binary_op(&self) -> Option<(BinaryOp, u8, usize)> {
+    fn peek_binary_op(&self) -> Option<(BinaryOp, u8, &'a str)> {
         let trimmed = self.rest.trim_start();
-        let leading = self.rest.len() - trimmed.len();
-        let first = *trimmed.as_bytes().first()?;
-        match first {
-            b'+' => Some((BinaryOp::Add, 1, leading + 1)),
-            b'-' => Some((BinaryOp::Sub, 1, leading + 1)),
-            b'*' => Some((BinaryOp::Mul, 2, leading + 1)),
-            b'/' => Some((BinaryOp::Div, 2, leading + 1)),
-            b'^' => Some((BinaryOp::Pow, 3, leading + 1)),
-            b'%' => Some((BinaryOp::Mod, 2, leading + 1)),
-            b'm' | b'M' => {
-                if trimmed
-                    .as_bytes()
-                    .get(..3)
-                    .is_some_and(|b| b.eq_ignore_ascii_case(b"mod"))
-                    && !trimmed[3..]
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
-                    Some((BinaryOp::Mod, 2, leading + 3))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
+        let (op, priority) = match *trimmed.as_bytes().first()? {
+            b'+' => (BinaryOp::Add, 1),
+            b'-' => (BinaryOp::Sub, 1),
+            b'*' => (BinaryOp::Mul, 2),
+            b'/' => (BinaryOp::Div, 2),
+            b'^' => (BinaryOp::Pow, 3),
+            b'%' => (BinaryOp::Mod, 2),
+            b'm' | b'M' => return Some((BinaryOp::Mod, 2, strip_word(trimmed, "mod")?)),
+            _ => return None,
+        };
+        Some((op, priority, &trimmed[1..]))
     }
 
     fn expression(&mut self, minimum: u8, depth: u8) -> Option<f64> {
@@ -366,27 +325,25 @@ impl<'a> Parser<'a> {
             let trimmed = self.rest.trim_start();
             if let Some(tail) = trimmed.strip_prefix('!') {
                 self.rest = tail;
-                self.calculated = true;
                 value = self.factorial(value);
-            } else if let Some(tail) = trimmed.strip_prefix('°') {
+            } else if let Some(tail) = trimmed
+                .strip_prefix('°')
+                .or_else(|| strip_word(trimmed, "deg"))
+            {
                 self.rest = tail;
-                self.calculated = true;
                 value = value.to_radians();
-            } else if self.consume_word("deg") {
-                self.calculated = true;
-                value = value.to_radians();
-            } else if self.consume_word("rad") {
-                self.calculated = true;
+            } else if let Some(tail) = strip_word(trimmed, "rad") {
+                self.rest = tail;
             } else if let Some(tail) = trimmed.strip_prefix('%') {
                 if Self::starts_primary(tail) {
                     break;
                 }
                 self.rest = tail;
-                self.calculated = true;
                 value /= 100.0;
             } else {
                 break;
             }
+            self.calculated = true;
         }
 
         loop {
@@ -395,14 +352,14 @@ impl<'a> Parser<'a> {
             } else if value.is_infinite() {
                 self.error.get_or_insert("数值超出计算范围");
             }
-            let Some((op, priority, consumed)) = self.peek_binary_op() else {
+            let Some((op, priority, rest)) = self.peek_binary_op() else {
                 break;
             };
             if priority < minimum {
                 break;
             }
             self.calculated = true;
-            self.rest = &self.rest[consumed..];
+            self.rest = rest;
             // Powers group to the right, all other binary operators to the left.
             let next_min = match op {
                 BinaryOp::Pow => priority,
@@ -485,8 +442,13 @@ mod tests {
         approx("-1 mod 5", 4.0);
         approx("mod(-1, 5)", 4.0);
         approx("50% mod 3", 0.5);
+        approx("50% MoD 0.3", 0.2);
+        approx("90 DEG + 1 RaD", std::f64::consts::FRAC_PI_2 + 1.0);
         approx("sin(50% deg)", (0.5_f64).to_radians().sin());
-        approx("pi mod e", std::f64::consts::PI.rem_euclid(std::f64::consts::E));
+        approx(
+            "pi mod e",
+            std::f64::consts::PI.rem_euclid(std::f64::consts::E),
+        );
         approx("Π%", std::f64::consts::PI / 100.0);
         approx("ｌｎ（ｅ）", 1.0);
         approx("pi * 5^2", std::f64::consts::PI * 25.0);
@@ -526,6 +488,10 @@ mod tests {
             "2+3🦀",
             "hello!",
             "model",
+            "5mod2",
+            "50% deg_value",
+            "1 m域",
+            "max(1, 2",
         ] {
             assert_eq!(evaluate(input), None, "{input}");
         }

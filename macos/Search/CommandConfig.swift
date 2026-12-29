@@ -34,12 +34,6 @@ struct CommandOption: Equatable, Sendable {
         aliasesCustomized ? aliases : builtIn
     }
 
-    func removedBuiltInAliases(builtIn: [String]) -> Set<String> {
-        guard aliasesCustomized else { return [] }
-        let kept = Set(aliases.map { $0.lowercased() })
-        return Set(builtIn.map { $0.lowercased() }).subtracting(kept)
-    }
-
     func addedCustomAliases(builtIn: [String]) -> [String] {
         guard aliasesCustomized else { return [] }
         let base = Set(builtIn.map { $0.lowercased() })
@@ -99,7 +93,7 @@ enum CommandCatalog {
         .screenAnnotate, .keyDisplay, .translate, .google, .ipLookup, .tlsInspect, .whoisLookup,
         .redactClipboard, .subjectCutout, .switchApps, .cloudMusic, .bilibili, .brew, .processes,
         .uninstall, .passwords, .restartLumen, .quitLumen
-    ] + DeveloperTool.allCases.map(\.hit)
+    ] + DeveloperTool.allCases.map(\.hit) + [.yunshu, .wallpaper]
 
     private static let hotKeyIDByPath: [String: UInt32] = Dictionary(
         uniqueKeysWithValues: customHotkeyCommands.enumerated().map { ($0.element.path, 50 + UInt32($0.offset)) }
@@ -118,6 +112,7 @@ enum CommandCatalog {
             (.ipLookup, .networkDev, "ip", "ip [IP地址]", ["ip", "myip", "本机ip"]),
             (.tlsInspect, .networkDev, "tls", "tls <域名[:端口]>", ["tls", "ssl", "cert", "domain", "证书"]),
             (.whoisLookup, .networkDev, "whois", "whois <域名或IP>", ["whois", "domain", "域名查询"]),
+            (.yunshu, .networkDev, nil, nil, Search.yunshuAliases),
             (DeveloperTool.timestamp.hit, .networkDev, "ts", "ts <时间戳/日期>", ["ts", "timestamp", "时间戳"]),
             (DeveloperTool.json.hit, .networkDev, "json", "json <JSON文本>", ["json"]),
             (DeveloperTool.base64.hit, .networkDev, "b64", "b64 <文本>", ["b64", "base64"]),
@@ -132,6 +127,7 @@ enum CommandCatalog {
             (.passwords, .productivity, nil, nil, ["1p", "1password", "密码"]),
             (.cloudMusic, .productivity, nil, nil, ["wyy", "yy", "网易云", "netease"]),
             (.bilibili, .productivity, nil, nil, ["bili", "bz", "b站", "哔哩哔哩"]),
+            (.wallpaper, .productivity, nil, nil, Search.wallpaperAliases),
             (.uninstall, .productivity, nil, nil, ["uninstall", "卸载"]),
             (.switchApps, .productivity, nil, nil, ["switch", "切换应用"]),
             // 截图与系统

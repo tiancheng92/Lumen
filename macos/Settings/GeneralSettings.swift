@@ -86,38 +86,19 @@ extension SettingsView {
             Divider()
             settingsKeyHint("打开操作菜单 / 打开设置", "⌘K", "⌘,")
             Divider()
-            inlineHintRow("Google 搜索", trigger: launcher.primaryInlineTrigger(for: .google), "空格或 Tab", "搜索词", "↵")
+            inlineHintRow("Google 搜索", commands: [.google], "空格或 Tab", "搜索词", "↵")
             Divider()
-            inlineHintRow("大模型快捷翻译", trigger: launcher.primaryInlineTrigger(for: .translate), "空格或 Tab", "原文", "↵")
+            inlineHintRow("大模型快捷翻译", commands: [.translate], "空格或 Tab", "原文", "↵")
             Divider()
-            inlineHintRow("IP 地域即时查询", trigger: launcher.primaryInlineTrigger(for: .ipLookup), "空格或 Tab", "IP（可留空）")
+            inlineHintRow("IP 地域即时查询", commands: [.ipLookup], "空格或 Tab", "IP（可留空）")
             Divider()
-            inlinePairHintRow("HTTPS 证书 / WHOIS 速查",
-                              triggers: [launcher.primaryInlineTrigger(for: .tlsInspect),
-                                         launcher.primaryInlineTrigger(for: .whoisLookup)].compactMap { $0 },
-                              "空格", "域名", "↵")
+            inlineHintRow("HTTPS 证书 / WHOIS 速查", commands: [.tlsInspect, .whoisLookup], "空格", "域名", "↵")
         }
     }
 
-    @ViewBuilder private func inlineHintRow(_ title: String, trigger: String?, _ tail: String...) -> some View {
-        HStack(spacing: 4) {
-            Text(title).font(.system(size: 13, weight: .medium))
-            Spacer()
-            if let trigger {
-                Text(trigger).lumenKey()
-                ForEach(tail, id: \.self) { Text($0).lumenKey() }
-            } else {
-                Text("已关闭")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(LumenStyle.secondary)
-                    .padding(.horizontal, 7).padding(.vertical, 2)
-                    .background(Color.primary.opacity(0.06), in: Capsule())
-            }
-        }.frame(minHeight: SettingsLayout.keyRowHeight)
-    }
-
-    @ViewBuilder private func inlinePairHintRow(_ title: String, triggers: [String], _ tail: String...) -> some View {
-        HStack(spacing: 4) {
+    private func inlineHintRow(_ title: String, commands: [Hit], _ tail: String...) -> some View {
+        let triggers = commands.compactMap { launcher.primaryInlineTrigger(for: $0) }
+        return HStack(spacing: 4) {
             Text(title).font(.system(size: 13, weight: .medium))
             Spacer()
             if !triggers.isEmpty {

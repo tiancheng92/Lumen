@@ -351,9 +351,10 @@ final class CaptureToolbar: NSView {
         let scroll = button(bar, .scroll, "长截图", "arrow.up.and.down.square", "S", width: scrollWidth)
         scroll.image = NSImage(systemSymbolName: "arrow.up.and.down.square", accessibilityDescription: "长截图")?
             .withSymbolConfiguration(.init(pointSize: 13.5, weight: .medium))
-        scroll.imagePosition = shortLabels ? .imageOnly : .imageLeading
         scroll.attributedTitle = NSAttributedString(string: "长截图",
             attributes: [.font: NSFont.systemFont(ofSize: 13, weight: .medium), .foregroundColor: NSColor.white])
+        scroll.imagePosition = shortLabels ? .imageOnly : .imageLeading
+        scroll.imageHugsTitle = true
         _ = button(bar, .pin, "贴到桌面", "pin", "P")
         _ = button(bar, .save, "保存 PNG 到「下载」", "square.and.arrow.down", "⌘S")
         _ = button(bar, .cancel, "取消", "xmark", "Esc")

@@ -201,6 +201,8 @@ func testCodexPipe() async throws {
     let paused = NowPlayingSession.decode(data, stream: true)!
     precondition(!paused.playing && paused.title == "视频示例" && paused.appID == "com.example.player")
     precondition(paused.artwork?.width == 192 && paused.artwork?.height == 108)
+    let repeated = NowPlayingSession.decode(data, stream: true, reusing: paused)
+    precondition(repeated?.artwork === paused.artwork)
     let live = NowPlayingSession.decode(Data(#"{"bundleIdentifier":"com.google.Chrome","title":"直播","playing":true,"artworkData":"?"}"#.utf8))
     precondition(live?.playing == true && live?.artwork == nil)
     precondition(NowPlayingSession.decode(Data("null".utf8)) == nil)

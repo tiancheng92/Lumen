@@ -4,6 +4,7 @@ mod json;
 mod scroll;
 mod uninstall;
 mod units;
+mod wallpaper;
 mod watermark;
 
 use files::FileIndex;

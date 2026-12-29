@@ -635,18 +635,13 @@ final class CloudMusicWeb: CloudMusicSession, Sendable {
 
     private static func makeRequest(path: String, form: String, musicU: String? = nil, csrf: String? = nil,
                                     timeout: TimeInterval) -> URLRequest {
-        var request = URLRequest(url: URL(string: "https://music.163.com/api/")!.appending(path: path),
-                                 timeoutInterval: timeout)
-        request.httpMethod = "POST"
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        var request = CloudMusicCatalog.request(path, form: form, timeout: timeout)
         request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15",
                          forHTTPHeaderField: "User-Agent")
         var cookies = ["os=pc", "appver=3.1.3.203419"]
         if let musicU, !musicU.isEmpty { cookies.append("MUSIC_U=\(musicU)") }
         if let csrf, !csrf.isEmpty { cookies.append("__csrf=\(csrf)") }
         request.setValue(cookies.joined(separator: "; "), forHTTPHeaderField: "Cookie")
-        request.httpBody = Data(form.utf8)
         return request
     }
 

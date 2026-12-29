@@ -105,6 +105,7 @@ private func testTLSInspector() {
     let fromURL = try! TLSTarget.parse("https://Example.COM:8443/path/to/page?a=1#frag")
     expectEqual(fromURL, TLSTarget(host: "example.com", port: 8443, isIPAddress: false))
     expectEqual(fromURL.displayAddress, "example.com:8443")
+    expectEqual(try! TLSTarget.parse("tls://user@example.com:8443?to=@other.org"), fromURL)
 
     let ipv4 = try! TLSTarget.parse("1.1.1.1:443")
     expectEqual(ipv4, TLSTarget(host: "1.1.1.1", port: 443, isIPAddress: true))
@@ -182,6 +183,7 @@ private func testWHOISLookup() {
     let domain = try! WHOISTarget.parse("https://www.Apple.com/mac?ref=1")
     expectEqual(domain, WHOISTarget(query: "apple.com", kind: .domain))
     expectEqual(domain.tld, "com")
+    expectEqual(try! WHOISTarget.parse("whois://user@www.apple.com:43/path@other.org"), domain)
 
     let subdomain = try! WHOISTarget.parse("api.github.com:443")
     expectEqual(subdomain, WHOISTarget(query: "api.github.com", kind: .domain))

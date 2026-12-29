@@ -75,6 +75,9 @@ final class CaptureCanvas: NSView {
         }
         loupe.isHidden = true
         addSubview(loupe)
+        addTrackingArea(NSTrackingArea(rect: .zero,
+            options: [.activeInActiveApp, .inVisibleRect, .mouseEnteredAndExited, .cursorUpdate],
+            owner: self, userInfo: nil))
     }
 
     required init?(coder: NSCoder) { nil }
@@ -94,11 +97,25 @@ final class CaptureCanvas: NSView {
         super.viewWillMove(toWindow: newWindow)
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        trackingAreas.forEach(removeTrackingArea)
-        addTrackingArea(NSTrackingArea(rect: bounds, options: [.activeAlways, .mouseEnteredAndExited],
-                                       owner: self, userInfo: nil))
+    override func cursorUpdate(with event: NSEvent) {
+        cursor(at: convert(event.locationInWindow, from: nil))?.set()
+    }
+
+    private func cursor(at p: CGPoint) -> NSCursor? {
+        guard hitTest(convert(p, to: superview)) === self else { return nil }
+        switch drag {
+        case .create: return .crosshair
+        case .move: return .openHand
+        case .mark: return tool == .select ? .openHand : .crosshair
+        case .resize(_, let handle): return handle.cursor
+        case nil: break
+        }
+        if session.editor == nil { return .crosshair }
+        guard hasToolbar, recordingApp == nil, let selection else { return .arrow }
+        if let handle = CaptureHandle.hit(p, in: selection) { return handle.cursor }
+        if !selection.contains(p) { return .arrow }
+        if space || tool == .select { return .openHand }
+        return tool == .text ? .iBeam : .crosshair
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -265,22 +282,12 @@ final class CaptureCanvas: NSView {
             if window?.isKeyWindow == false { window?.makeKey() }
             let i = canPickWindow ? source.windows.firstIndex { $0.contains(p) } : nil
             if hover != i { hover = i; needsDisplay = true }
-            NSCursor.crosshair.set()
         }
         showLoupe(at: p, magnified: session.editor == nil)
         if hasToolbar, recordingApp == nil, let selection, !toolbar.covers(p) {
             textEditor.updateHover(p, in: selection)
-            switch CaptureHandle.hit(p, in: selection) {
-            case .top, .bottom: NSCursor.resizeUpDown.set()
-            case .left, .right: NSCursor.resizeLeftRight.set()
-            case .some: NSCursor.crosshair.set()
-            case nil:
-                if !selection.contains(p) { NSCursor.arrow.set() }
-                else if space || tool == .select { NSCursor.openHand.set() }
-                else if tool == .text { NSCursor.iBeam.set() }
-                else { NSCursor.crosshair.set() }
-            }
         }
+        if let cursor = cursor(at: p), NSCursor.current != cursor { cursor.set() }
     }
 
     override func mouseDown(with event: NSEvent) {

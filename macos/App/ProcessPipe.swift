@@ -4,11 +4,12 @@ import os
 // The dispatch source owns its descriptor until the last read callback returns.
 // A quiet long-lived stream must never block readers for other processes.
 final class ProcessPipe: @unchecked Sendable {
-    enum Mode { case lines(Int), collect(Int), diagnostic }
+    enum Mode { case lines(Int), lastLine(Int, @Sendable (Data) -> Void), collect(Int), diagnostic }
     private let source: DispatchSourceRead
     private var pending = Data() // Only touched on this pipe's serial queue.
+    private var lastLine: Data?
 
-    init(_ handle: FileHandle, _ mode: Mode, progress: (@Sendable (Data) -> Void)? = nil,
+    init(_ handle: FileHandle, _ mode: Mode,
          receive: @escaping @Sendable (Result<Data?, Error>) -> Void) throws {
         let fd = handle.fileDescriptor
         let flags = fcntl(fd, F_GETFL)
@@ -29,17 +30,17 @@ final class ProcessPipe: @unchecked Sendable {
             }
             if count == 0 {
                 source.cancel()
-                if case .lines = mode {
-                    if pending.isEmpty { receive(.success(nil)) }
+                switch mode {
+                case .lines, .lastLine:
+                    if pending.isEmpty { receive(.success(lastLine)) }
                     else { receive(.failure(URLError(.cannotParseResponse))) }
-                } else {
-                    receive(.success(pending))
+                case .collect, .diagnostic: receive(.success(pending))
                 }
                 return
             }
             bytes.count = count
             switch mode {
-            case .lines(let limit):
+            case .lines(let limit), .lastLine(let limit, _):
                 var start = bytes.startIndex
                 while start < bytes.endIndex && !source.isCancelled {
                     let newline = bytes[start...].firstIndex(of: 10)
@@ -51,7 +52,14 @@ final class ProcessPipe: @unchecked Sendable {
                     }
                     pending.append(bytes[start..<end])
                     if newline != nil {
-                        receive(.success(pending))
+                        if case .lastLine(_, let onLine) = mode {
+                            if pending.contains(where: { $0 != 10 && $0 != 13 && $0 != 32 && $0 != 9 }) {
+                                lastLine = pending
+                            }
+                            onLine(pending)
+                        } else {
+                            receive(.success(pending))
+                        }
                         pending = Data()
                     }
                     start = end
@@ -63,7 +71,6 @@ final class ProcessPipe: @unchecked Sendable {
                     return
                 }
                 pending.append(bytes)
-                progress?(pending)
             case .diagnostic:
                 pending.append(bytes.prefix(4096 - pending.count))
             }

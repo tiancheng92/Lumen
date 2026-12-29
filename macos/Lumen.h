@@ -12,6 +12,8 @@ bool lumen_start(const char *folders_json, const char *data_directory, bool rebu
 bool lumen_catalog(const char *catalog_json);
 LumenStatus lumen_status(void);
 void lumen_request(uint64_t ticket);
+// Flattened x/y/width/height, display first, then up to 65,536 windows. Returns 0...1 or -1 on invalid input.
+double lumen_window_coverage(const double *rects, uintptr_t length);
 char *lumen_calculate(const char *query);
 char *lumen_format_json(const char *input, bool pretty, bool *valid);
 char *lumen_search(const char *query, uint8_t scope, uintptr_t limit, uint64_t ticket);

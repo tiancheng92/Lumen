@@ -3,6 +3,14 @@ import AppKit
 enum CaptureHandle: CaseIterable {
     case nw, ne, sw, se, left, right, top, bottom
 
+    @MainActor var cursor: NSCursor {
+        switch self {
+        case .top, .bottom: .resizeUpDown
+        case .left, .right: .resizeLeftRight
+        default: .crosshair
+        }
+    }
+
     func point(in r: CGRect) -> CGPoint {
         switch self {
         case .nw: CGPoint(x: r.minX, y: r.maxY)

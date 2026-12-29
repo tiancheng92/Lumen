@@ -40,6 +40,8 @@ private struct SearchField: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSTextField {
         let field = NSTextField()
+        // An unspecified content type makes AppKit probe password and code AutoFill on focus.
+        field.contentType = NSTextContentType(rawValue: "search")
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
@@ -86,6 +88,8 @@ private struct SearchField: NSViewRepresentable {
         field.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
             .font: Self.font, .foregroundColor: ink.withAlphaComponent(0.54)
         ])
+        // Updating the placeholder restarts the field editor when switching search scopes.
+        if field.currentEditor() != nil { launcher.panel?.cancelSearchAutoFill() }
     }
 }
 
@@ -96,7 +100,7 @@ extension Hit {
         case .translate, .imageTranslation, .google: Color(red: 0.04, green: 0.45, blue: 0.46)
         case .ipLookup: Color(red: 0.06, green: 0.48, blue: 0.68)
         case .tlsInspect: Color(red: 0.08, green: 0.56, blue: 0.42)
-        case .whoisLookup: Color(red: 0.16, green: 0.44, blue: 0.78)
+        case .whoisLookup, .yunshu: Color(red: 0.16, green: 0.44, blue: 0.78)
         case .screenAnnotate: Color(red: 0.88, green: 0.34, blue: 0.24)
         case .redactClipboard: Color(red: 0.72, green: 0.34, blue: 0.22)
         case .subjectCutout: Color(red: 0.45, green: 0.34, blue: 0.82)
@@ -128,11 +132,13 @@ extension Hit {
         case .ipLookup: return ("network", "查询指定 IP 或本机出口 IP 地域信息，并展示本机内网 IP", "查询 IP")
         case .tlsInspect: return ("lock.shield.fill", "直连检测域名 HTTPS / TLS 证书有效期、信任链、SAN 与指纹", "检测证书")
         case .whoisLookup: return ("doc.text.magnifyingglass", "查询域名或公网 IP 的 WHOIS 注册商、到期时间、NS 与原始报文", "查询 WHOIS")
+        case .yunshu: return ("lock.icloud.fill", "通过云枢客户端连接或断开内网，需要辅助功能权限", "切换内网连接")
         case .screenAnnotate: return ("pencil.and.outline", "在实时桌面上直接涂鸦、画箭头和激光笔标注，支持鼠标穿透", "开启桌面画笔")
         case .redactClipboard: return ("eye.slash.fill", "本地识别并脱敏密钥、JWT、手机号、邮箱、证件号与 IP", "打开脱敏")
         case .subjectCutout: return ("wand.and.stars", "使用 macOS Vision 本地分离图片前景主体，导出透明 PNG", "打开抠图")
         case .cloudMusic: return ("music.note", "搜索网易云歌曲，播放个人云盘和本地音乐", "打开播放器")
         case .bilibili: return ("tv", "浏览热门视频和个人推荐，在默认浏览器中观看", "浏览视频")
+        case .wallpaper: return ("photo.on.rectangle.angled", "管理视频、网页、场景壁纸和 Steam 创意工坊", "管理壁纸")
         case .switchApps: return ("square.stack.3d.up.fill", "按最近使用顺序切换正在运行的应用", "切换应用")
         default: return windowCommand.map { ($0.symbol, $0.rawValue, "调整窗口") }
         }
@@ -166,11 +172,13 @@ extension Hit {
         case .ipLookup: return "myip"
         case .tlsInspect: return "ssl · domain"
         case .whoisLookup: return "domain"
+        case .yunshu: return "ys · yunshu"
         case .screenAnnotate: return "draw · laser"
         case .redactClipboard: return "redact"
         case .subjectCutout: return "cutout · rmbg"
         case .cloudMusic: return "wyy"
         case .bilibili: return "bili · bz"
+        case .wallpaper: return "wp · bizhi"
         case .switchApps: return "switch"
         default: return windowCommand?.rawValue
         }

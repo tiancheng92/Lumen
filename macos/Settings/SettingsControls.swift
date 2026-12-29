@@ -8,6 +8,34 @@ enum SettingsLayout {
     static let widePickerWidth: CGFloat = 176
 }
 
+struct SettingsSearchField: View {
+    let prompt: String
+    @Binding var query: String
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(focused ? LumenStyle.accent : LumenStyle.secondary)
+            TextField(prompt, text: $query)
+                .textFieldStyle(.plain)
+                .focused($focused)
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(LumenStyle.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清空搜索")
+            }
+        }
+        .padding(.horizontal, 11).frame(height: 34)
+        .lumenField(focused: focused)
+    }
+}
+
 enum SettingsNoticeKind {
     case error, warning, info
 

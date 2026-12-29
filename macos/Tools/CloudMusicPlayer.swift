@@ -52,24 +52,13 @@ final class CloudMusicPlayer {
             guard oldValue !== account else { return }
             oldValue?.shutdown()
             if let current, !isLocalOrDrive(current) { stop() }
-            mutation?.cancel()
-            mutation = nil
-            backgroundPlaylists?.cancel()
-            backgroundPlaylists = nil
-            playlistCountScan?.cancel()
-            playlistCountScan = nil
-            noticeTimer?.cancel()
-            noticeTimer = nil
-            notice = nil
+            cancelAccountTasks()
             recommended.removeAll()
             recommendedLoaded = false
             playlists.removeAll()
             playlistsLoaded = false
             playlistPlayableCounts.removeAll()
-            selectedPlaylist = nil
-            playlistTracks.removeAll()
-            playlistOffset = 0
-            playlistHasMore = false
+            resetPlaylist(nil)
             hiddenUnavailableIDs.removeAll()
             queue.removeAll { !canPlay($0) }
             resetShuffleState()
@@ -487,6 +476,12 @@ final class CloudMusicPlayer {
         }
         restoring?.cancel()
         restoring = nil
+        if account == nil { cancelAccountTasks() }
+        else { account = nil }
+        return true
+    }
+
+    private func cancelAccountTasks() {
         mutation?.cancel()
         mutation = nil
         backgroundPlaylists?.cancel()
@@ -496,8 +491,6 @@ final class CloudMusicPlayer {
         noticeTimer?.cancel()
         noticeTimer = nil
         notice = nil
-        account = nil
-        return true
     }
 
     private func accountExpired(_ session: (any CloudMusicSession)?) {
@@ -521,7 +514,6 @@ final class CloudMusicPlayer {
         userChoseTab = true
         if next == .playlists && tab == .playlists && selectedPlaylist != nil {
             closePlaylist()
-            if !playlistsLoaded { loadPlaylists() }
             return
         }
         guard next != tab else { loadCurrentTabIfNeeded(); return }
@@ -533,7 +525,7 @@ final class CloudMusicPlayer {
 
     func loadCurrentTabIfNeeded() {
         guard results == nil && signInURL == nil else { return }
-        if account == nil && restoring == nil { restoreAccountIfNeeded() }
+        restoreAccountIfNeeded()
         switch tab {
         case .recommend:
             if !recommendedLoaded && (account != nil || restoring != nil) { loadRecommendations() }
@@ -550,33 +542,14 @@ final class CloudMusicPlayer {
     func loadRecommendations(force: Bool = false) {
         if !force && recommendedLoaded && !recommended.isEmpty { return }
         if force { account?.clearCache() }
-        if account == nil && restoring == nil { restoreAccountIfNeeded() }
-        let catalog = recommendationsCatalog
-        cancelRequest()
-        error = nil
-        request = Task {
-            var usedAccount = self.account
-            do {
-                try Task.checkCancellation()
-                if usedAccount == nil, let restoring = self.restoring {
-                    await restoring.value
-                    try Task.checkCancellation()
-                    usedAccount = self.account
-                }
-                guard let activeAccount = usedAccount else { return }
-                let songs = try await catalog(activeAccount)
-                try Task.checkCancellation()
-                var seen = Set<Int64>()
-                self.recommended = songs.filter { self.canPlay($0) && seen.insert($0.id).inserted }
-                self.recommendedLoaded = true
-            } catch {
-                guard !Task.isCancelled else { return }
-                await report(error, account: usedAccount)
-            }
-            if !Task.isCancelled {
-                cancelRequest()
-                self.ensurePlaylistsAvailable()
-            }
+        restoreAccountIfNeeded()
+        perform(onFinish: ensurePlaylistsAvailable) { [self] account in
+            guard let account else { return }
+            let songs = try await recommendationsCatalog(account)
+            try Task.checkCancellation()
+            var seen = Set<Int64>()
+            recommended = songs.filter { canPlay($0) && seen.insert($0.id).inserted }
+            recommendedLoaded = true
         }
     }
 
@@ -585,38 +558,27 @@ final class CloudMusicPlayer {
             scanPlaylistPlayableCountsIfNeeded()
             return
         }
-        if account == nil && restoring == nil { restoreAccountIfNeeded() }
+        restoreAccountIfNeeded()
         backgroundPlaylists?.cancel()
         backgroundPlaylists = nil
         if force {
             account?.clearCache()
             playlistPlayableCounts.removeAll()
         }
-        cancelRequest()
-        error = nil
-        request = Task {
-            var usedAccount = self.account
-            do {
-                try Task.checkCancellation()
-                if usedAccount == nil, let restoring = self.restoring {
-                    await restoring.value
-                    try Task.checkCancellation()
-                    usedAccount = self.account
-                }
-                guard let activeAccount = usedAccount else { return }
-                let loaded = try await activeAccount.playlists()
-                try Task.checkCancellation()
-                self.playlists = loaded
-                self.playlistsLoaded = true
-            } catch {
-                guard !Task.isCancelled else { return }
-                await report(error, account: usedAccount)
-            }
-            if !Task.isCancelled {
-                cancelRequest()
-                self.scanPlaylistPlayableCountsIfNeeded()
-            }
+        perform(onFinish: scanPlaylistPlayableCountsIfNeeded) { [self] account in
+            guard let account else { return }
+            let loaded = try await account.playlists()
+            try Task.checkCancellation()
+            playlists = loaded
+            playlistsLoaded = true
         }
+    }
+
+    private func resetPlaylist(_ playlist: CloudPlaylist?) {
+        selectedPlaylist = playlist
+        playlistTracks = []
+        playlistOffset = 0
+        playlistHasMore = false
     }
 
     func openPlaylist(_ playlist: CloudPlaylist) {
@@ -624,19 +586,13 @@ final class CloudMusicPlayer {
         tab = .playlists
         results = nil
         query = ""
-        selectedPlaylist = playlist
-        playlistTracks = []
-        playlistOffset = 0
-        playlistHasMore = false
+        resetPlaylist(playlist)
         loadMorePlaylistTracks(reset: true)
     }
 
     func closePlaylist() {
         cancelRequest()
-        selectedPlaylist = nil
-        playlistTracks = []
-        playlistOffset = 0
-        playlistHasMore = false
+        resetPlaylist(nil)
         error = nil
         if !playlistsLoaded && account != nil { loadPlaylists() }
         else { scanPlaylistPlayableCountsIfNeeded() }
@@ -647,49 +603,33 @@ final class CloudMusicPlayer {
         if !reset && (!playlistHasMore || busy) { return }
         if reset { account?.clearCache() }
         let startOffset = reset ? 0 : playlistOffset
-        let fetch = playlistTracksCatalog
-        cancelRequest()
-        error = nil
-        request = Task {
-            var usedAccount = self.account
-            do {
-                try Task.checkCancellation()
-                if usedAccount == nil, let restoring = self.restoring {
-                    await restoring.value
-                    try Task.checkCancellation()
-                    usedAccount = self.account
-                }
-                guard let activeAccount = usedAccount else { return }
-                let page = try await fetch(playlist.id, startOffset, 50, activeAccount)
-                try Task.checkCancellation()
-                guard self.selectedPlaylist?.id == playlist.id else { return }
-                if reset { self.playlistTracks = [] }
-                var seen = Set(self.playlistTracks.map(\.id))
-                let appended = page.songs.filter { self.canPlay($0) && seen.insert($0.id).inserted }
-                let hadTracks = Set(self.playlistTracks.map(\.id))
-                self.playlistTracks.append(contentsOf: appended)
-                self.playlistOffset = page.nextOffset
-                self.playlistHasMore = page.hasMore
-                let existing = self.playlistPlayableCounts[playlist.id]
-                if !self.playlistHasMore || existing == nil || self.playlistTracks.count > (existing?.count ?? 0) {
-                    self.playlistPlayableCounts[playlist.id] = PlaylistPlayableCount(
-                        count: self.playlistTracks.count,
-                        complete: !self.playlistHasMore
-                    )
-                }
-                if !reset && !appended.isEmpty, let current = self.current, hadTracks.contains(current.id) {
-                    let queuedIDs = Set(self.queue.map(\.id))
-                    let added = appended.filter { !queuedIDs.contains($0.id) }
-                    self.queue.append(contentsOf: added)
-                    if self.playMode == .shuffle && !added.isEmpty {
-                        self.shuffleRemaining.append(contentsOf: self.shuffleOrder(added.map(\.id)))
-                    }
-                }
-            } catch {
-                guard !Task.isCancelled else { return }
-                await report(error, account: usedAccount)
+        perform { [self] account in
+            guard let account else { return }
+            let page = try await playlistTracksCatalog(playlist.id, startOffset, 50, account)
+            try Task.checkCancellation()
+            guard selectedPlaylist?.id == playlist.id else { return }
+            if reset { playlistTracks = [] }
+            var seen = Set(playlistTracks.map(\.id))
+            let playingFromPlaylist = current.map { seen.contains($0.id) } ?? false
+            let appended = page.songs.filter { canPlay($0) && seen.insert($0.id).inserted }
+            playlistTracks.append(contentsOf: appended)
+            playlistOffset = page.nextOffset
+            playlistHasMore = page.hasMore
+            let existing = playlistPlayableCounts[playlist.id]
+            if !playlistHasMore || existing == nil || playlistTracks.count > (existing?.count ?? 0) {
+                playlistPlayableCounts[playlist.id] = PlaylistPlayableCount(
+                    count: playlistTracks.count,
+                    complete: !playlistHasMore
+                )
             }
-            if !Task.isCancelled { cancelRequest() }
+            if !reset && !appended.isEmpty && playingFromPlaylist {
+                let queuedIDs = Set(queue.map(\.id))
+                let added = appended.filter { !queuedIDs.contains($0.id) }
+                queue.append(contentsOf: added)
+                if playMode == .shuffle && !added.isEmpty {
+                    shuffleRemaining.append(contentsOf: shuffleOrder(added.map(\.id)))
+                }
+            }
         }
     }
 
@@ -701,19 +641,29 @@ final class CloudMusicPlayer {
         scanPlaylistPlayableCountsIfNeeded()
     }
 
-    private func perform(account usedAccount: (any CloudMusicSession)? = nil,
-                         _ work: @escaping @MainActor () async throws -> Void) {
+    private func perform(usingAccount: Bool = true, onFinish: (@MainActor () -> Void)? = nil,
+                         _ work: @escaping @MainActor ((any CloudMusicSession)?) async throws -> Void) {
         cancelRequest()
         error = nil
         request = Task {
+            var usedAccount: (any CloudMusicSession)?
             do {
                 try Task.checkCancellation()
-                try await work()
+                if usingAccount {
+                    if account == nil, let restoring {
+                        await restoring.value
+                        try Task.checkCancellation()
+                    }
+                    usedAccount = account
+                }
+                try await work(usedAccount)
             } catch {
                 guard !Task.isCancelled else { return }
                 await report(error, account: usedAccount)
             }
-            if !Task.isCancelled { cancelRequest() }
+            guard !Task.isCancelled else { return }
+            cancelRequest()
+            onFinish?()
         }
     }
 
@@ -735,31 +685,12 @@ final class CloudMusicPlayer {
         results = library.filter { song in
             [song.title, song.artist, song.album].contains { $0.localizedStandardContains(keyword) }
         }
-        if account == nil && restoring == nil { restoreAccountIfNeeded() }
-        let searchCatalog = self.searchCatalog
-        cancelRequest()
-        error = nil
-        request = Task {
-            var usedAccount = self.account
-            do {
-                try Task.checkCancellation()
-                if usedAccount == nil, let restoring = self.restoring {
-                    await restoring.value
-                    try Task.checkCancellation()
-                    usedAccount = self.account
-                }
-                let songs = try await searchCatalog(keyword, usedAccount)
-                try Task.checkCancellation()
-                let known = Set((self.results ?? []).map(\.id))
-                self.results?.append(contentsOf: songs.filter { self.canPlay($0) && !known.contains($0.id) })
-            } catch {
-                guard !Task.isCancelled else { return }
-                await report(error, account: usedAccount)
-            }
-            if !Task.isCancelled {
-                cancelRequest()
-                self.ensurePlaylistsAvailable()
-            }
+        restoreAccountIfNeeded()
+        perform(onFinish: ensurePlaylistsAvailable) { [self] account in
+            let songs = try await searchCatalog(keyword, account)
+            try Task.checkCancellation()
+            let known = Set((results ?? []).map(\.id))
+            results?.append(contentsOf: songs.filter { canPlay($0) && !known.contains($0.id) })
         }
     }
 
@@ -768,7 +699,7 @@ final class CloudMusicPlayer {
         userChoseTab = true
         tab = .library
         showLibrary()
-        perform {
+        perform(usingAccount: false) { _ in
             let drive = CloudMusicDrive()
             let url = try await drive.signInCode()
             try Task.checkCancellation()
@@ -794,7 +725,7 @@ final class CloudMusicPlayer {
 
     func loadMore() {
         guard let drive, !busy else { return }
-        perform { try await self.loadFiles(drive) }
+        perform(usingAccount: false) { _ in try await self.loadFiles(drive) }
     }
 
     private func loadFiles(_ drive: CloudMusicDrive) async throws {

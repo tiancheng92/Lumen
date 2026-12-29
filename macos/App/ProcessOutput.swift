@@ -6,8 +6,9 @@ struct LumenSignature {
     private let app: SecStaticCode
     private let certificate: SecCertificate
 
-    init?(validateResources: Bool) {
-        let flags: SecCSFlags = validateResources ? [] : SecCSFlags(rawValue: kSecCSDoNotValidateResources)
+    init?(validateResources: Bool, nested: Bool = false) {
+        var flags: SecCSFlags = validateResources ? [] : SecCSFlags(rawValue: kSecCSDoNotValidateResources)
+        if nested { flags = SecCSFlags(rawValue: kSecCSCheckNestedCode | kSecCSStrictValidate) }
         guard let owner = Self.validate(Bundle.main.bundleURL, "local.lumen.launcher", flags: flags) else { return nil }
         (app, certificate) = owner
     }
@@ -65,7 +66,7 @@ extension Process {
     }
 
     func capturedOutput(timeout: Duration, limit: Int = 8 * 1024 * 1024, input: Data? = nil,
-                        progress: (@Sendable (Data) -> Void)? = nil) async throws
+                        onLine: (@Sendable (Data) -> Void)? = nil) async throws
         -> (status: Int32, output: Data, diagnostic: Data) {
         enum Event: Sendable {
             case output(Data), diagnostic(Data), exit(Int32)
@@ -88,7 +89,9 @@ extension Process {
         let (events, feed) = AsyncThrowingStream<Event, Error>.makeStream()
         terminationHandler = { feed.yield(.exit($0.terminationStatus)) }
         try Task.checkCancellation()
-        let out = try ProcessPipe(stdout.fileHandleForReading, .collect(limit), progress: progress) { result in
+        // In streaming mode, bound each line and return only the last complete event.
+        let mode = onLine.map { ProcessPipe.Mode.lastLine(limit, $0) } ?? .collect(limit)
+        let out = try ProcessPipe(stdout.fileHandleForReading, mode) { result in
             do { feed.yield(.output(try result.get() ?? Data())) } catch { feed.finish(throwing: error) }
         }
         let err = try ProcessPipe(stderr.fileHandleForReading, .diagnostic) { result in

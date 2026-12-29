@@ -153,6 +153,11 @@ final class Store {
             "app_switcher_style": SwitcherStyle.ring.rawValue,
             "panel_appearance": PanelAppearance.standard.rawValue,
             "widget_layout": try WidgetLayout().encoded,
+            "wallpapers": try WallpaperSettings().encoded,
+            "wallpaper_export": try WallpaperExportSettings().encoded,
+            "wallpaper_lock_enabled": "0",
+            "wallpaper_lock_recovery": "",
+            "wallpaper_playback": try WallpaperPlaybackSettings().encoded,
             "window_gap": "0",
             "screen_gap": "0",
             "window_cycle": WindowCycle.sizes.rawValue,
@@ -178,6 +183,8 @@ final class Store {
             "translation_languages": translationLanguages,
             "music_web_session": "",
             "bilibili_session": "",
+            "steam_session": "",
+            "steam_workshop_home": "",
             "music_lyrics_enabled": "1",
             "music_lyrics_translation": "1",
             "music_lyrics_position": "",
@@ -295,6 +302,17 @@ final class Store {
         guard !key.contains("\0"), !value.contains("\0") else { throw LumenError("设置包含无效字符。") }
         try run("UPDATE settings SET value=? WHERE key=?", [value, key])
         guard sqlite3_changes(db) == 1 else { throw LumenError("设置项 \(key) 不存在，未保存更改。") }
+    }
+
+    func saveWallpapers(_ playback: WallpaperPlaybackSettings, library: WallpaperSettings?) throws {
+        let state = try playback.encoded
+        guard var library else { return try set("wallpaper_playback", state) }
+        library.displays = [:]
+        let items = try library.encoded
+        try transaction {
+            try set("wallpapers", items)
+            try set("wallpaper_playback", state)
+        }
     }
 
     func appShortcuts() throws -> [String: AppShortcut] {
@@ -874,6 +892,17 @@ final class Store {
 
     func saveBilibiliSession(_ session: String?) throws {
         try saveWebSession(session, account: "bilibili")
+    }
+
+    func steamSession() throws -> WallpaperSteamSession? {
+        let session: WallpaperSteamSession? = try webSession("steam", name: "Steam")
+        guard session?.valid != false else { throw LumenError("Steam 登录状态无效，请重新扫码。") }
+        return session
+    }
+
+    func saveSteamSession(_ session: WallpaperSteamSession?) throws {
+        guard session?.valid != false else { throw LumenError("Steam 登录状态无效，未保存。") }
+        try saveWebSession(session, account: "steam")
     }
 
     func hasLegacyModelKey() throws -> Bool {

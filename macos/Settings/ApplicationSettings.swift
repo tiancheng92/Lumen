@@ -31,7 +31,6 @@ private struct ApplicationList: View {
     @State private var editingPath: String?
     @State private var failure: (path: String?, message: String)?
     @State private var trusted = AXIsProcessTrusted()
-    @FocusState private var searchFocused: Bool
     private var manager: AppShortcuts { launcher.appShortcuts }
 
     private var filteredApps: [AppEntry] {
@@ -69,25 +68,7 @@ private struct ApplicationList: View {
                 .lumenCard()
             }
             HStack(spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(searchFocused ? LumenStyle.accent : LumenStyle.secondary)
-                    TextField("搜索应用名称、别名或拼音", text: $query)
-                        .textFieldStyle(.plain)
-                        .focused($searchFocused)
-                    if !query.isEmpty {
-                        Button { query = "" } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 13))
-                                .foregroundStyle(LumenStyle.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("清空搜索")
-                    }
-                }
-                .padding(.horizontal, 11).frame(height: 34)
-                .lumenField(focused: searchFocused)
+                SettingsSearchField(prompt: "搜索应用名称、别名或拼音", query: $query)
 
                 if !manager.conflicts.isEmpty {
                     Button("重试被占用的快捷键") {

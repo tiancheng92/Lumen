@@ -17,10 +17,10 @@ final class WindowHint: NSPanel {
         CGRect(origin: CGPoint(x: (area.midX - size.width / 2).rounded(), y: area.minY + 48), size: size)
     }
 
-    static func show(_ message: String) {
+    static func show(_ message: String, symbol: String = "macwindow") {
         guard let area = SearchPanel.pointerScreen?.visibleFrame else { return }
         let host = NSHostingView(rootView: HStack(spacing: 9) {
-            Image(systemName: "macwindow").foregroundStyle(LumenStyle.sky).accessibilityHidden(true)
+            Image(systemName: symbol).foregroundStyle(LumenStyle.sky).accessibilityHidden(true)
             Text(message).foregroundStyle(.white)
         }
         .font(.system(size: 14, weight: .medium)).fixedSize()

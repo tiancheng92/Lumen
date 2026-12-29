@@ -8,7 +8,6 @@ struct CommandSettings: View {
     @State private var category: CommandCategory = .all
     @State private var editingID: String?
     @State private var failure: (id: String?, message: String)?
-    @FocusState private var searchFocused: Bool
 
     private var filteredCommands: [CommandDescriptor] {
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -44,27 +43,7 @@ struct CommandSettings: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack(spacing: 10) {
-                HStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(searchFocused ? LumenStyle.accent : LumenStyle.secondary)
-                    TextField("搜索命令名称、别名、内联触发词或快捷键", text: $query)
-                        .textFieldStyle(.plain)
-                        .focused($searchFocused)
-                    if !query.isEmpty {
-                        Button { query = "" } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 13))
-                                .foregroundStyle(LumenStyle.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("清空搜索")
-                    }
-                }
-                .padding(.horizontal, 11).frame(height: 34)
-                .lumenField(focused: searchFocused)
-            }
+            SettingsSearchField(prompt: "搜索命令名称、别名、内联触发词或快捷键", query: $query)
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LumenSegments(selection: category, spacing: 2) { group in
@@ -119,6 +98,17 @@ struct CommandSettings: View {
         let opt = launcher.commandOption(for: hit)
         let shortcut = currentShortcut(for: hit)
         let errorText = shortcutError(for: hit)
+        let key = launcherKey(for: hit)
+        let window = hit.windowCommand
+
+        func bind(_ choice: Shortcut?) {
+            do {
+                if let key { try register(choice, key) }
+                else if let window { try launcher.setWindowShortcut(choice, for: window) }
+                else { try launcher.setCommandShortcut(choice, for: hit) }
+                failure = nil
+            } catch { failure = (desc.id, error.localizedDescription) }
+        }
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
@@ -169,50 +159,28 @@ struct CommandSettings: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    if errorText != nil {
+                    if let errorText {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(LumenStyle.amber)
-                            .help(errorText ?? "快捷键已占用")
+                            .help(errorText)
                     }
 
-                    if let key = launcherKey(for: hit) {
-                        ShortcutRecorder(shortcut: shortcut, onChange: { bindLauncherKey($0, for: key, id: desc.id) }, label: hit.title + " 快捷键")
-                        Button { bindLauncherKey(nil, for: key, id: desc.id) } label: {
+                    if key != nil || window != nil || desc.customHotKeyID != nil {
+                        ShortcutRecorder(shortcut: shortcut, onChange: { bind($0) }, label: hit.title + " 快捷键")
+                        Button { bind(nil) } label: {
                             Image(systemName: "xmark").frame(width: 28, height: 28)
                         }
                         .buttonStyle(LumenButton(.icon))
-                        .disabled(shortcut == nil && launcher.hotkeys[key]?.error == nil)
+                        .disabled(shortcut == nil && (window != nil || errorText == nil))
                         .help("清除快捷键")
-                        Button { bindLauncherKey(key.fallback, for: key, id: desc.id) } label: {
-                            Image(systemName: "arrow.counterclockwise").frame(width: 28, height: 28)
-                        }
-                        .buttonStyle(LumenButton(.icon))
-                        .disabled(shortcut == key.fallback && launcher.hotkeys[key]?.error == nil)
-                        .help("恢复默认 \(key.fallback.title)")
-                    } else if let windowCmd = hit.windowCommand {
-                        ShortcutRecorder(shortcut: shortcut, onChange: { bindWindowCommand($0, for: windowCmd, id: desc.id) }, label: hit.title + " 快捷键")
-                        Button { bindWindowCommand(nil, for: windowCmd, id: desc.id) } label: {
-                            Image(systemName: "xmark").frame(width: 28, height: 28)
-                        }
-                        .buttonStyle(LumenButton(.icon))
-                        .disabled(shortcut == nil)
-                        .help("清除快捷键")
-                        if let fallback = windowCmd.defaultShortcut {
-                            Button { bindWindowCommand(fallback, for: windowCmd, id: desc.id) } label: {
+                        if let fallback = key?.fallback ?? window?.defaultShortcut {
+                            Button { bind(fallback) } label: {
                                 Image(systemName: "arrow.counterclockwise").frame(width: 28, height: 28)
                             }
                             .buttonStyle(LumenButton(.icon))
-                            .disabled(shortcut == fallback && !launcher.windows.conflicts.contains(windowCmd))
+                            .disabled(shortcut == fallback && errorText == nil)
                             .help("恢复默认 \(fallback.title)")
                         }
-                    } else if CommandCatalog.hotKeyID(for: hit) != nil {
-                        ShortcutRecorder(shortcut: shortcut, onChange: { bindCustomCommand($0, for: hit, id: desc.id) }, label: hit.title + " 快捷键")
-                        Button { bindCustomCommand(nil, for: hit, id: desc.id) } label: {
-                            Image(systemName: "xmark").frame(width: 28, height: 28)
-                        }
-                        .buttonStyle(LumenButton(.icon))
-                        .disabled(shortcut == nil && launcher.commandHotkeys[hit.path]?.error == nil)
-                        .help("清除快捷键")
                     }
 
                     Divider().frame(height: 22)
@@ -278,21 +246,6 @@ struct CommandSettings: View {
             return "快捷键已被其他应用占用"
         }
         return launcher.commandHotkeys[hit.path]?.error
-    }
-
-    private func bindLauncherKey(_ shortcut: Shortcut?, for key: LauncherKey, id: String) {
-        do { try register(shortcut, key); failure = nil }
-        catch { failure = (id, error.localizedDescription) }
-    }
-
-    private func bindWindowCommand(_ shortcut: Shortcut?, for command: WindowCommand, id: String) {
-        do { try launcher.setWindowShortcut(shortcut, for: command); failure = nil }
-        catch { failure = (id, error.localizedDescription) }
-    }
-
-    private func bindCustomCommand(_ shortcut: Shortcut?, for hit: Hit, id: String) {
-        do { try launcher.setCommandShortcut(shortcut, for: hit); failure = nil }
-        catch { failure = (id, error.localizedDescription) }
     }
 }
 

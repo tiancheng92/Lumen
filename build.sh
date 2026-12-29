@@ -32,6 +32,9 @@ if [[ $testing == 1 ]]; then
     if [[ $# == 0 ]]; then
         cargo test --manifest-path core/Cargo.toml --locked || failed+=(Rust)
         (cd onepassword && go test -mod=readonly ./...) || failed+=(Go)
+        bash steam/build.sh "$build" test || failed+=(Steam)
+        bash scene/build.sh "$build" test || failed+=(Scene)
+        bash saver/build.sh "$build" test || failed+=(Saver)
     fi
     if [[ $debug == 1 ]]; then
         objects="$build/debug"
@@ -63,6 +66,10 @@ if [[ $testing == 1 ]]; then
     exit 0
 fi
 bash scripts/media.sh "$build"
+bash steam/build.sh "$build"
+bash scene/build.sh "$build"
+bash video/build.sh "$build"
+bash saver/build.sh "$build"
 xcrun swiftc "${swiftflags[@]}" -Osize -whole-module-optimization -Xlinker -dead_strip "${sources[@]}" -o "$build/Lumen"
 xcrun strip -x "$build/Lumen"
 xcrun swiftc -swift-version 6 macos/App/LumenMark.swift scripts/Icon.swift -o "$build/Icon"
@@ -70,4 +77,4 @@ xcrun swiftc -swift-version 6 macos/App/LumenMark.swift scripts/Icon.swift -o "$
 iconutil -c icns "$build/Lumen.iconset" -o "$build/Lumen.icns"
 xcrun swift -swift-version 6 scripts/Install.swift "$build"
 codesign --verify --strict --verbose=2 /Applications/Lumen.app
-open /Applications/Lumen.app
+open -g /Applications/Lumen.app --args --background

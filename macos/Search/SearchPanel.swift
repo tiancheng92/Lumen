@@ -347,7 +347,9 @@ final class SearchPanel: NSPanel {
             lastInput = editor.isFieldEditor ? editor.delegate as? NSTextField : editor
             lastSelection = editor.selectedRange()
         }
+        let endingSearch = responder == nil && editingSearch
         let accepted = super.makeFirstResponder(responder)
+        if endingSearch || editingSearch { cancelSearchAutoFill() }
         if (firstResponder as? NSTextView)?.isEditable == true {
             editingActions = actionsVisible
         } else if accepted, editor?.isEditable == true {
@@ -359,6 +361,22 @@ final class SearchPanel: NSPanel {
     override func becomeKey() {
         super.becomeKey()
         restoreInputFocus()
+        if editingSearch { cancelSearchAutoFill() }
+    }
+
+    private var editingSearch: Bool {
+        guard let editor = launcher.field?.currentEditor() else { return false }
+        return firstResponder === editor
+    }
+
+    func cancelSearchAutoFill() {
+        // AppKit schedules a separate verification code check on input context changes, even for search fields.
+        let shared = NSSelectorFromString("sharedInstance")
+        let check = NSSelectorFromString("_showOrHideAutoFillForCurrentTextInputContextIfAppropriate")
+        guard let type = NSClassFromString("NSAutoFillHeuristicController") as? NSObject.Type,
+              type.instancesRespond(to: check), type.responds(to: shared),
+              let controller = type.perform(shared)?.takeUnretainedValue() else { return }
+        NSObject.cancelPreviousPerformRequests(withTarget: controller, selector: check, object: controller)
     }
 
     func restoreInputFocus(for event: NSEvent? = nil) {
@@ -398,6 +416,7 @@ final class SearchPanel: NSPanel {
 
     override func resignKey() {
         super.resignKey()
+        if editingSearch { cancelSearchAutoFill() }
         if ScreenshotController.shared.previousWindow !== self { dismissOnFocusLoss() }
     }
 

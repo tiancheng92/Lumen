@@ -16,6 +16,21 @@ import Carbon.HIToolbox
     try launcher.setResetDelay(90)
     panel.showLauncher()
     let frame = panel.frame
+    launcher.openCommand(.wallpaper)
+    expectEqual(panel.title, "Lumen · 动态壁纸")
+    let wallpaperFrame = panel.frame
+    panel.dismissOnFocusLoss()
+    precondition(panel.isPresented && !panel.searchVisible && panel.frame == wallpaperFrame)
+    panel.sendEvent(key(kVK_Escape))
+    precondition(panel.searchVisible && panel.frame == frame)
+    panel.dismiss(immediately: true)
+    launcher.openCommand(.wallpaper)
+    panel.dismissOnFocusLoss()
+    precondition(panel.isPresented && !panel.canGoBackToSearch)
+    panel.sendEvent(key(kVK_Escape))
+    precondition(!panel.isPresented)
+    panel.dismiss(immediately: true)
+    panel.showLauncher()
     panel.present(CloudMusicView(panel: panel))
     expectEqual(panel.title, "Lumen · 网易云音乐")
     precondition(launcher.music.visible && !launcher.music.busy && !launcher.music.connected)
@@ -56,6 +71,14 @@ import Carbon.HIToolbox
     panel.showLauncher()
     precondition(SearchPanel.editableInput(in: panel.contentView!, excluding: launcher.field) === editor)
     precondition(panel.performKeyEquivalent(with: key(kVK_ANSI_W, .command)) && panel.searchVisible)
+
+    for command in [Hit.tlsInspect, .whoisLookup] {
+        launcher.openCommand(command)
+        expectEqual(panel.title, "Lumen · " + command.title)
+        precondition(SearchPanel.editableInput(in: panel.contentView!, excluding: launcher.field) != nil)
+        panel.sendEvent(key(kVK_Escape))
+        precondition(panel.searchVisible && panel.frame == frame)
+    }
 
     panel.present(PrivacyRedactView(panel: panel, input: "private fixture"))
     panel.dismiss(immediately: true)
@@ -110,8 +133,15 @@ import Carbon.HIToolbox
     let processes = ProcessFlow { [] }
     panel.present(ProcessView(flow: processes, panel: panel))
     precondition(processes.filter == .ports && processes.query == ":1234")
+    precondition(SearchPanel.editableInput(in: panel.contentView!, excluding: launcher.field) != nil)
     panel.sendEvent(key(kVK_Escape))
     precondition(panel.searchVisible && processes.task == nil)
+
+    let brew = BrewFlow(brew: BrewServices(executable: URL(fileURLWithPath: "/usr/bin/false")))
+    panel.present(BrewView(flow: brew, panel: panel))
+    precondition(SearchPanel.editableInput(in: panel.contentView!, excluding: launcher.field) != nil)
+    panel.sendEvent(key(kVK_Escape))
+    precondition(panel.searchVisible && brew.task == nil)
 
     let client = OnePassword(accounts: ["test"], run: { _ in
         try await Task.sleep(for: .seconds(10))

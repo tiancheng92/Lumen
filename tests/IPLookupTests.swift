@@ -131,10 +131,10 @@ import os
     let board = NSPasteboard.withUniqueName()
     defer { board.releaseGlobally() }
     let flow = IPLookupFlow(service: service, localProvider: { ranked }, board: board)
-    func waitForLookup() async throws {
+    func waitForLookup(_ loading: @autoclosure () -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(2)
-        while flow.loading && .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
-        precondition(!flow.loading)
+        while loading() && .now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        precondition(!loading())
     }
     flow.updateInline("192.168.1.23")
     precondition(flow.primaryLocalIP?.address == "192.168.1.23")
@@ -145,7 +145,7 @@ import os
     precondition(!flow.waitingForCompleteInput && !flow.validationHint.isEmpty)
     precondition(!flow.copySummary())
     flow.submit("")
-    try await waitForLookup()
+    try await waitForLookup(flow.loading)
     precondition(flow.info?.ip == "114.114.114.114" && flow.info?.isEgress == true)
     precondition(flow.copySummary() && board.string(forType: .string) == flow.info?.summary)
 
@@ -153,22 +153,57 @@ import os
     flow.updateInline("8.8.8.8")
     precondition(flow.info == nil && flow.copied.isEmpty && !flow.copySummary())
     flow.updateInline("")
-    try await waitForLookup()
+    try await waitForLookup(flow.loading)
     precondition(flow.info == egress)
 
     let beforeRefresh = requested.withLock { $0.count }
     flow.refresh()
     flow.updateInline("")
     precondition(flow.info == egress && flow.loading)
-    try await waitForLookup()
+    try await waitForLookup(flow.loading)
     precondition(requested.withLock { $0.count } == beforeRefresh + 1)
 
     // An explicit query for the same IP is distinct from the egress query.
     flow.submit(egress.ip)
-    try await waitForLookup()
+    try await waitForLookup(flow.loading)
     precondition(!flow.error.isEmpty && flow.info == nil && !flow.copySummary())
     precondition(board.string(forType: .string) == egress.summary)
     flow.reset()
     precondition(flow.info == nil && flow.error.isEmpty && flow.validationHint.isEmpty)
-    print("IP parsing, local LAN ranking, multi-provider geolocation fallback and inline flow OK")
+
+    let domain = DomainLookup { query in
+        if query == "invalid" { throw LumenError("invalid") }
+        return query
+    }
+    domain.submit("stale")
+    domain.submit("  example.com\n")
+    try await waitForLookup(domain.loading)
+    precondition(domain.result == "example.com" && domain.error.isEmpty)
+    domain.submit("invalid")
+    try await waitForLookup(domain.loading)
+    precondition(domain.result == "example.com" && domain.error == "invalid")
+    domain.submit("cancelled")
+    domain.submit(" \n")
+    precondition(domain.result == nil && !domain.loading && domain.error.isEmpty)
+    precondition(flow.clipboard.copy("first") && flow.clipboard.copy("second"))
+    precondition(!flow.clipboard.copy("") && flow.copied == "second" && board.string(forType: .string) == "second")
+    flow.reset()
+    precondition(flow.copied.isEmpty && board.string(forType: .string) == "second")
+
+    let first = try await withLookupTimeout(timeoutSeconds: 2, onTimeout: { .success("timeout") }) { finish in
+        finish(.success("first"))
+        finish(.success("late"))
+    }
+    expectEqual(first, "first")
+    let partial = try await withLookupTimeout(timeoutSeconds: 0.001, onTimeout: { .success("partial") }) { _ in }
+    expectEqual(partial, "partial")
+    let pending = Task {
+        try await withLookupTimeout(timeoutSeconds: 2, onTimeout: { .success("timeout") }) { _ in }
+    }
+    pending.cancel()
+    do {
+        _ = try await pending.value
+        preconditionFailure("Cancelled lookup completed")
+    } catch is CancellationError {}
+    print("IP geolocation, domain query state, cancellation and clipboard feedback OK")
 }

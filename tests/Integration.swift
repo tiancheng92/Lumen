@@ -43,6 +43,7 @@ enum Integration {
             launcher.focusField(selectAll: true)
             guard let field = launcher.field, let editor = field.currentEditor() as? NSTextView,
                   panel.firstResponder === editor, editor.string.isEmpty else { preconditionFailure("Search focus") }
+            precondition(editor.contentType?.rawValue == "search")
             precondition(!launcher.widgetStripReady)
             if pass == 1 {
                 let frame = field.convert(field.bounds, to: nil)
@@ -664,7 +665,7 @@ enum Integration {
     }
 
     @MainActor static func main() async throws {
-        let suites = ["launcher", "search", "widgets", "window", "tools", "capture", "clipboard", "passwords", "pipes", "attendance"]
+        let suites = ["launcher", "search", "widgets", "window", "tools", "capture", "clipboard", "passwords", "pipes", "attendance", "wallpaper"]
         let selected = CommandLine.arguments.dropFirst()
         if selected.elementsEqual(["--list"]) { print(suites.joined(separator: " ")); return }
         for suite in selected.isEmpty ? suites : Array(selected) {
@@ -683,6 +684,14 @@ enum Integration {
         try fm.createDirectory(at: folder, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: base) }
         switch suite {
+        case "wallpaper":
+            try await testWallpapers(base)
+            try await wallpaperVideoTests()
+            try await wallpaperSceneTests()
+            try await wallpaperBakeTests()
+            try wallpaperOutputTests(base)
+            try await wallpaperWebTests()
+            try await wallpaperWorkshopTests()
         case "attendance":
             let store = try Store(directory: base)
             try testAttendance(store)

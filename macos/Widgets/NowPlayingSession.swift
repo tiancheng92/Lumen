@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import ImageIO
 
 struct NowPlayingSession: Sendable {
@@ -6,6 +7,13 @@ struct NowPlayingSession: Sendable {
     let title: String
     let playing: Bool
     let artwork: CGImage?
+    private let artworkID: SHA256.Digest?
+    var artist = ""
+    var album = ""
+    var duration = 0.0
+    var elapsed = 0.0
+    var timestamp = Date.now
+    var rate = 1.0
 
     private struct Metadata: Decodable {
         let bundleIdentifier: String
@@ -13,11 +21,13 @@ struct NowPlayingSession: Sendable {
         let title: String
         let playing: Bool
         let artworkData: String?
+        let artist, album: String?
+        let durationMicros, elapsedTimeMicros, timestampEpochMicros, playbackRate: Double?
     }
 
     private struct Update: Decodable { let payload: Metadata }
 
-    static func decode(_ data: Data, stream: Bool = false) -> Self? {
+    static func decode(_ data: Data, stream: Bool = false, reusing last: Self? = nil) -> Self? {
         let decoder = JSONDecoder()
         let metadata = stream ? try? decoder.decode(Update.self, from: data).payload
                               : try? decoder.decode(Metadata.self, from: data)
@@ -25,12 +35,19 @@ struct NowPlayingSession: Sendable {
         let appID = metadata.parentApplicationBundleIdentifier ?? metadata.bundleIdentifier
         let title = metadata.title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !appID.isEmpty, !title.isEmpty else { return nil }
-        return Self(appID: appID, title: title, playing: metadata.playing, artwork: thumbnail(metadata.artworkData))
+        let bytes = metadata.artworkData.flatMap { $0.utf8.count <= 16 * 1024 * 1024 ? Data(base64Encoded: $0) : nil }
+        let id = bytes.map { SHA256.hash(data: $0) }
+        let image = id == last?.artworkID ? last?.artwork : bytes.flatMap(thumbnail)
+        return Self(appID: appID, title: title, playing: metadata.playing, artwork: image, artworkID: id,
+                    artist: metadata.artist ?? "", album: metadata.album ?? "",
+                    duration: max(0, (metadata.durationMicros ?? 0) / 1e6),
+                    elapsed: max(0, (metadata.elapsedTimeMicros ?? 0) / 1e6),
+                    timestamp: metadata.timestampEpochMicros.map { Date(timeIntervalSince1970: $0 / 1e6) } ?? .now,
+                    rate: metadata.playbackRate ?? 1)
     }
 
-    private static func thumbnail(_ encoded: String?) -> CGImage? {
-        guard let encoded, encoded.utf8.count <= 16 * 1024 * 1024, let data = Data(base64Encoded: encoded),
-              let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    private static func thumbnail(_ data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         return CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 192,
             kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceShouldCacheImmediately: true
@@ -55,7 +72,7 @@ struct NowPlayingSession: Sendable {
 
     static func observe(_ update: @MainActor @Sendable (Self?) -> Void) async {
         do {
-            let process = try adapter(["stream", "--no-diff", "--debounce=80"],
+            let process = try adapter(["stream", "--no-diff", "--debounce=80", "--micros"],
                                       signedBy: LumenSignature(validateResources: false))
             let center = NotificationCenter.default
             let token = center.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: nil) { _ in
@@ -89,9 +106,11 @@ struct NowPlayingSession: Sendable {
             feed.finish()
             process.stopIfRunning()
         }
+        var last: Self?
         for try await line in lines {
             try Task.checkCancellation()
-            await update(decode(line, stream: true))
+            last = decode(line, stream: true, reusing: last)
+            await update(last)
         }
     }
 

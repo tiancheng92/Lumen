@@ -8,7 +8,7 @@ import Carbon.HIToolbox
         precondition(scope.next(backwards: false).next(backwards: true) == scope)
     }
     let commands = try Search.query("", scope: .commands, limit: 1, ticket: 0)
-    precondition(commands.count == 29 + WindowCommand.allCases.count && commands.allSatisfy { $0.kind == .command })
+    precondition(commands.count == 31 + WindowCommand.allCases.count && commands.allSatisfy { $0.kind == .command })
     let savedKeyDisplay = try launcher.store.get("desktop_show_keys")
     precondition(savedKeyDisplay == "0" && !launcher.keyDisplay.enabled)
     precondition(Set(commands.map(\.path)).count == commands.count && !commands.contains(.calculation))
@@ -55,6 +55,23 @@ import Carbon.HIToolbox
             precondition(results == [.whoisLookup], "\(scope) · \(term)")
         }
     }
+    for term in ["动态壁纸", "wp", "壁纸", "wallpaper", "创意工坊", "bizhi"] {
+        for scope in [Scope.commands, .all] {
+            let results = try Search.query(term, scope: scope, limit: 1, ticket: 0)
+            precondition(results == [.wallpaper], term)
+        }
+    }
+    for term in ["云枢", "内网", "内网连接", "Yunshu", "ys", "neiwang"] {
+        for scope in [Scope.commands, .all] {
+            let results = try Search.query(term, scope: scope, limit: 1, ticket: 0)
+            precondition(results == [.yunshu], "\(scope) · \(term)")
+        }
+    }
+    precondition(Yunshu.Action.match(["网络区域：", "立即连接"]) == .connect)
+    precondition(Yunshu.Action.match(["网络区域：", "断开连接"]) == .disconnect)
+    precondition(Yunshu.Action.match(["有线网络", "立即连接"]) == nil)
+    precondition(Yunshu.Action.match(["网络区域：", "连接中…"]) == nil)
+    precondition(Yunshu.Action.match(["网络区域：", "立即连接", "断开连接"]) == nil)
     for term in ["domain", "DOMAIN", "dm", "dom", "doma", "dmn"] {
         for scope in [Scope.commands, .all] {
             let results = try Search.query(term, scope: scope, limit: 10, ticket: 0)
@@ -214,6 +231,8 @@ import Carbon.HIToolbox
     precondition(tlsMeta.shortcutKey == "tls" && tlsMeta.aliasHint == "ssl · domain")
     let whoisMeta = launcher.rowMetadata(for: .whoisLookup)
     precondition(whoisMeta.shortcutKey == "whois" && whoisMeta.aliasHint == "domain")
+    let yunshuMeta = launcher.rowMetadata(for: .yunshu)
+    precondition(yunshuMeta.shortcutKey == nil && yunshuMeta.aliasHint == "ys · yunshu")
     let drawMeta = launcher.rowMetadata(for: .screenAnnotate)
     precondition(drawMeta.aliasHint == "draw · laser")
     let windowMeta = launcher.rowMetadata(for: WindowCommand.left.hit)
@@ -232,6 +251,9 @@ import Carbon.HIToolbox
     let customIDs = CommandCatalog.customHotkeyCommands.compactMap { CommandCatalog.hotKeyID(for: $0) }
     precondition(customIDs.count == CommandCatalog.customHotkeyCommands.count && Set(customIDs).count == customIDs.count)
     precondition(Set(customIDs).isDisjoint(with: launcherIDs) && Set(customIDs).isDisjoint(with: windowIDs))
+    let yunshu = CommandCatalog.descriptor(for: .yunshu)!
+    precondition(yunshu.category == .networkDev && !yunshu.supportsInline)
+    precondition(CommandCatalog.hit(forHotKeyID: yunshu.customHotKeyID!) == .yunshu)
 
     // Custom command aliases, inline triggers, disable toggles, shortcuts, conflicts & SQLite persistence
     defer {

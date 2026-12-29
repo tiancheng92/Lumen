@@ -23,6 +23,7 @@ final class Launcher {
     let processes = ProcessFlow()
     let ipLookup = IPLookupFlow()
     let music: CloudMusicPlayer
+    let wallpapers: Wallpapers
     let actions = ActionMenu()
     private let limit: Int
     let appRoots: [String]
@@ -39,6 +40,7 @@ final class Launcher {
     @ObservationIgnored private var rescanApps = false
     private(set) var pending = false
     private var openAfterSearch: Bool?
+    @ObservationIgnored private var switchingYunshu = false
     private var restarts: [NSRunningApplication: Task<Void, Never>] = [:]
     weak var panel: SearchPanel?
     weak var field: NSTextField?
@@ -79,6 +81,7 @@ final class Launcher {
         attendance = AttendanceReminder(store: store)
         music = CloudMusicPlayer(store: store)
         widgets = try Widgets(store: store)
+        wallpapers = Wallpapers(store: store, widgets: widgets)
         windows = try WindowManager(store: store)
         appShortcuts = try AppShortcuts(store: store)
         appSearchOptions = try store.appSearchOptions()
@@ -855,6 +858,18 @@ final class Launcher {
             else if hit == .ipLookup, let panel { panel.present(IPLookupView(panel: panel, flow: ipLookup, input: "")) }
             else if hit == .tlsInspect, let panel { panel.present(TLSInspectorView(panel: panel, input: "")) }
             else if hit == .whoisLookup, let panel { panel.present(WHOISView(panel: panel, input: "")) }
+            else if hit == .yunshu {
+                guard !switchingYunshu else { return }
+                panel?.dismiss(restoreFocus: true, immediately: true)
+                switchingYunshu = true
+                WindowHint.show("正在切换云枢内网…", symbol: "lock.icloud")
+                Task {
+                    defer { switchingYunshu = false }
+                    do { WindowHint.show(try await Yunshu.toggle(), symbol: "checkmark.circle") }
+                    catch is CancellationError { WindowHint.dismiss() }
+                    catch { WindowHint.show(error.localizedDescription, symbol: "exclamationmark.triangle") }
+                }
+            }
             else if hit == .screenAnnotate {
                 let target = panel?.focusReturnTarget
                 panel?.dismiss(immediately: true)
@@ -863,6 +878,7 @@ final class Launcher {
             else if hit == .redactClipboard, let panel { panel.present(PrivacyRedactView(panel: panel, input: "")) }
             else if hit == .subjectCutout, let panel { panel.present(SubjectCutoutView(panel: panel)) }
             else if hit == .cloudMusic, let panel { panel.present(CloudMusicView(panel: panel)) }
+            else if hit == .wallpaper, let panel { panel.present(WallpaperView(panel: panel)) }
             else if hit == .bilibili, let panel { panel.present(BilibiliView(flow: BilibiliFlow(store: store), panel: panel)) }
             else if hit == .switchApps { appSwitcher.show() }
             else if hit == .lockScreen { lockScreen() }

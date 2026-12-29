@@ -1,0 +1,7 @@
+if(NOT APPLE)
+    return()
+endif()
+
+add_executable(SceneWallpaper WallpaperLauncher.cpp)
+target_link_libraries(SceneWallpaper PRIVATE LumenSceneEngine)
+target_compile_features(SceneWallpaper PRIVATE cxx_std_20)

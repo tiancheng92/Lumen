@@ -32,6 +32,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
         do {
             let directory = URL.applicationSupportDirectory.appending(path: "Lumen", directoryHint: .isDirectory)
             let store = try Store(directory: directory)
+            Task.detached(priority: .utility) { WallpaperVideoConversion.removeAbandoned() }
             let launcher = try Launcher(store: store, sessionActive: session.active)
             launcher.refreshApps()
             ScreenshotController.shared.store = store
@@ -41,6 +42,13 @@ final class Lumen: NSObject, NSApplicationDelegate {
                 name: NSWorkspace.didActivateApplicationNotification, object: nil)
             workspace.notificationCenter.addObserver(self, selector: #selector(appTerminated),
                 name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+            for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification,
+                         NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didTerminateApplicationNotification,
+                         NSWorkspace.didMountNotification] {
+                workspace.notificationCenter.addObserver(self, selector: #selector(wallpaperEnvironmentChanged), name: name, object: nil)
+            }
+            NotificationCenter.default.addObserver(self, selector: #selector(wallpaperEnvironmentChanged),
+                name: .NSProcessInfoPowerStateDidChange, object: nil)
             for (pause, resume) in SessionActivity.workspaceEvents {
                 for name in [pause, resume] {
                     workspace.notificationCenter.addObserver(self, selector: #selector(sessionChanged), name: name, object: nil)
@@ -91,12 +99,15 @@ final class Lumen: NSObject, NSApplicationDelegate {
             launcher.music.attachSystemMedia()
             if session.active {
                 launcher.keyDisplay.resume()
-                if !Self.launchedAtLogin { launcher.show() }
+                if !Self.launchedAtLogin && !CommandLine.arguments.contains("--background") { launcher.show() }
                 launcher.appSwitcher.updateTap()
                 launcher.music.restoreAccountIfNeeded()
             }
             launcher.widgets.checkStartupAccess(active: session.active)
             launcher.attendance.setActive(session.active)
+            launcher.wallpapers.setActive(session.active)
+            NotificationCenter.default.addObserver(self, selector: #selector(displaysChanged),
+                name: NSApplication.didChangeScreenParametersNotification, object: nil)
             NotificationCenter.default.addObserver(self, selector: #selector(clockChanged),
                 name: .NSSystemClockDidChange, object: nil)
             var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -214,6 +225,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
         commandKeys.removeAll()
         panel?.launcher.widgets.checkStartupAccess(active: false)
         panel?.launcher.attendance.setActive(false)
+        panel?.launcher.wallpapers.terminate()
         panel?.launcher.clipboard.clearSensitive()
         panel?.launcher.music.disconnectAccount(clearSavedSession: false)
         panel?.launcher.music.teardownSystemMedia()
@@ -247,6 +259,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
 
     @objc private func appActivated(_ notification: Notification) {
         panel.launcher.keyDisplay.clear()
+        panel.launcher.wallpapers.environmentChanged()
         panel.launcher.rememberWindowTarget(notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
     }
 
@@ -377,6 +390,14 @@ final class Lumen: NSObject, NSApplicationDelegate {
         }
     }
 
+    @objc private func wallpaperEnvironmentChanged(_ notification: Notification) {
+        panel?.launcher.wallpapers.environmentChanged(mounted: notification.name == NSWorkspace.didMountNotification)
+    }
+
+    @objc private func displaysChanged() {
+        panel?.launcher.wallpapers.refreshDisplays()
+    }
+
     @objc private func clockChanged() {
         panel.launcher.attendance.check()
     }
@@ -384,6 +405,16 @@ final class Lumen: NSObject, NSApplicationDelegate {
     @objc private func sessionChanged(_ notification: Notification) {
         let active = session.update(notification.name)
         guard !terminating else { return }
+        if notification.name == SessionActivity.locked || notification.name == SessionActivity.unlocked {
+            panel.launcher.wallpapers.output.session(locked: notification.name == SessionActivity.locked)
+        }
+        let brief = notification.name == SessionActivity.locked || notification.name == NSWorkspace.screensDidSleepNotification
+        if !active && !brief && (notification.name == NSWorkspace.willSleepNotification ||
+                                notification.name == NSWorkspace.sessionDidResignActiveNotification) {
+            panel.launcher.wallpapers.setActive(false)
+        } else if active != panel.launcher.clipboard.sessionActive {
+            panel.launcher.wallpapers.setActive(active, brief: brief)
+        }
         guard active != panel.launcher.clipboard.sessionActive else { return }
         panel.launcher.clipboard.sessionActive = active
         panel.launcher.attendance.setActive(active)

@@ -23,9 +23,19 @@ func fail(_ reason: String) -> NSError {
     try fm.createDirectory(at: resources, withIntermediateDirectories: false)
     try fm.createDirectory(at: frameworks, withIntermediateDirectories: false)
     try fm.createDirectory(at: helpers, withIntermediateDirectories: false)
-    for name in ["Lumen1Password", "LumenOCR"] {
+    for name in ["Lumen1Password", "LumenOCR", "LumenSteam"] {
         try fm.copyItem(at: build.appendingPathComponent(name), to: helpers.appendingPathComponent(name))
     }
+    try fm.copyItem(at: build.appending(path: "Lumen.saver"), to: resources.appending(path: "Lumen.saver"))
+    let scene = build.appending(path: "scene/out")
+    for name in ["LumenScene", "LumenVideo", "LumenSceneBaker", "LumenWebBaker", "LumenVideoBaker"] {
+        try fm.copyItem(at: scene.appending(path: "Helpers").appending(path: name), to: helpers.appending(path: name))
+    }
+    try fm.copyItem(at: scene.appending(path: "Scene"), to: resources.appending(path: "Scene"))
+    for file in try fm.contentsOfDirectory(at: scene.appending(path: "Frameworks"), includingPropertiesForKeys: nil) {
+        try fm.copyItem(at: file, to: frameworks.appending(path: file.lastPathComponent))
+    }
+    try fm.copyItem(at: build.appendingPathComponent("LumenSteam-source.tar.gz"), to: resources.appendingPathComponent("LumenSteam-source.tar.gz"))
     try fm.copyItem(at: build.appendingPathComponent("MediaRemoteAdapter.framework"), to: frameworks.appendingPathComponent("MediaRemoteAdapter.framework"))
     try fm.copyItem(at: build.appendingPathComponent("libonnxruntime.dylib"), to: frameworks.appendingPathComponent("libonnxruntime.dylib"))
     let recognition = resources.appendingPathComponent("PaddleOCR", isDirectory: true)

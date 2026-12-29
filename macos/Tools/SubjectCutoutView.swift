@@ -281,7 +281,7 @@ struct SubjectCutoutView: View {
         let rect = CGRect(x: screen.midX - size.width / 2, y: screen.midY - size.height / 2,
                           width: size.width, height: size.height)
         panel.dismiss(immediately: true)
-        ScreenshotController.shared.pinCutout(image, frame: rect)
+        ScreenshotController.shared.showPin(image, frame: rect, isCutout: true)
     }
 }
 

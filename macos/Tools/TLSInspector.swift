@@ -1,4 +1,3 @@
-import AppKit
 import CryptoKit
 import Foundation
 import Network
@@ -29,13 +28,7 @@ struct TLSTarget: Equatable, Sendable {
             }
             text = String(text[schemeRange.upperBound...])
         }
-        // Strip userinfo if pasted from a URL (without leaking it back in errors).
-        if let slash = text.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) {
-            text = String(text[..<slash])
-        }
-        if let at = text.lastIndex(of: "@") {
-            text = String(text[text.index(after: at)...])
-        }
+        text = lookupHostAndPort(text)
         guard !text.isEmpty else {
             throw LumenError("无法识别有效的主机地址。")
         }
@@ -414,28 +407,18 @@ enum TLSCertificateParser {
     }
 }
 
-final class TLSInspectorService: Sendable {
-    static let shared = TLSInspectorService()
-
+enum TLSInspectorService {
     private struct CaptureState: Sendable {
-        var finished = false
-        var cancelled = false
         var verified = false
         var trusted = false
         var trustError: String?
         var protocolVersion = ""
         var cipherSuite = ""
         var chain: [TLSCertificateSummary] = []
-        var timeoutTask: Task<Void, Never>?
-        var continuation: CheckedContinuation<TLSInspectionResult, any Error>?
     }
 
-    func inspect(_ raw: String, timeoutSeconds: Double = 8.0) async throws -> TLSInspectionResult {
+    static func inspect(_ raw: String, timeoutSeconds: Double = 8.0) async throws -> TLSInspectionResult {
         let target = try TLSTarget.parse(raw)
-        return try await inspect(target: target, timeoutSeconds: timeoutSeconds)
-    }
-
-    func inspect(target: TLSTarget, timeoutSeconds: Double = 8.0) async throws -> TLSInspectionResult {
         guard let nwPort = NWEndpoint.Port(rawValue: target.port) else {
             throw LumenError("无效的端口号。")
         }
@@ -483,137 +466,82 @@ final class TLSInspectorService: Sendable {
         let parameters = NWParameters(tls: tlsOptions, tcp: tcpOptions)
         let connection = NWConnection(host: NWEndpoint.Host(target.host), port: nwPort, using: parameters)
 
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<TLSInspectionResult, any Error>) in
-                @Sendable func finish(_ outcome: Result<TLSInspectionResult, any Error>) {
-                    let cont = state.withLock { box -> CheckedContinuation<TLSInspectionResult, any Error>? in
-                        guard !box.finished else { return nil }
-                        box.finished = true
-                        box.timeoutTask?.cancel()
-                        box.timeoutTask = nil
-                        let c = box.continuation
-                        box.continuation = nil
-                        return c
-                    }
-                    guard let cont else { return }
-                    connection.stateUpdateHandler = nil
-                    connection.cancel()
-                    cont.resume(with: outcome)
-                }
-
-                let alreadyCancelled = state.withLock { box -> Bool in
-                    if box.cancelled || box.finished || Task.isCancelled {
-                        box.finished = true
-                        box.cancelled = true
-                        return true
-                    }
-                    box.continuation = continuation
-                    return false
-                }
-                if alreadyCancelled {
-                    connection.cancel()
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
-
-                let timeout = Task {
-                    try? await Task.sleep(for: .seconds(timeoutSeconds))
-                    guard !Task.isCancelled else { return }
-                    LumenLog.network.error("TLS inspection timed out")
-                    finish(.failure(LumenError("TLS 握手超时，请检查主机地址、端口或网络连通性。")))
-                }
-                let cancelTimeoutImmediately = state.withLock { box -> Bool in
-                    if box.finished || box.cancelled { return true }
-                    box.timeoutTask = timeout
-                    return false
-                }
-                if cancelTimeoutImmediately {
-                    timeout.cancel()
-                    return
-                }
-
-                connection.stateUpdateHandler = { newState in
-                    switch newState {
-                    case .ready:
-                        let latencyMs = max(1, Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000))
-                        let snapshot = state.withLock { $0 }
-                        var proto = snapshot.protocolVersion
-                        var suite = snapshot.cipherSuite
-                        var chain = snapshot.chain
-                        if let meta = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata {
-                            let secMeta = meta.securityProtocolMetadata
-                            if proto.isEmpty {
-                                proto = TLSCertificateParser.protocolVersionName(
-                                    sec_protocol_metadata_get_negotiated_tls_protocol_version(secMeta)
-                                )
-                            }
-                            if suite.isEmpty {
-                                suite = TLSCertificateParser.cipherSuiteName(
-                                    sec_protocol_metadata_get_negotiated_tls_ciphersuite(secMeta)
-                                )
-                            }
-                            if chain.isEmpty {
-                                var collected: [SecCertificate] = []
-                                sec_protocol_metadata_access_peer_certificate_chain(secMeta) { secCert in
-                                    let cert = sec_certificate_copy_ref(secCert).takeRetainedValue()
-                                    collected.append(cert)
-                                }
-                                chain = collected.enumerated().map {
-                                    TLSCertificateParser.parse($0.element, index: $0.offset)
-                                }
-                            }
-                        }
-                        guard !chain.isEmpty else {
-                            finish(.failure(LumenError("对方已完成连接，但未返回可解析的服务器证书。")))
-                            return
-                        }
-                        let trusted = snapshot.verified && snapshot.trusted
-                        let trustError = snapshot.verified ? snapshot.trustError : "未能执行系统证书信任校验"
-                        let result = TLSInspectionResult(
-                            target: target,
-                            protocolVersion: proto,
-                            cipherSuite: suite,
-                            latencyMs: latencyMs,
-                            trusted: trusted,
-                            trustError: trustError,
-                            chain: chain,
-                            inspectedAt: Date()
-                        )
-                        finish(.success(result))
-
-                    case .waiting(let error):
-                        if let immediate = Self.immediateErrorMessage(error) {
-                            LumenLog.network.error("TLS waiting error, code \(error.errorCode)")
-                            finish(.failure(LumenError(immediate)))
-                        }
-
-                    case .failed(let error):
-                        LumenLog.network.error("TLS inspection failed, code \(error.errorCode)")
-                        finish(.failure(LumenError(Self.friendlyErrorMessage(error))))
-
-                    case .cancelled:
-                        finish(.failure(CancellationError()))
-
-                    default:
-                        break
-                    }
-                }
-                connection.start(queue: queue)
-            }
-        } onCancel: {
-            let cont = state.withLock { box -> CheckedContinuation<TLSInspectionResult, any Error>? in
-                box.cancelled = true
-                guard !box.finished else { return nil }
-                box.finished = true
-                box.timeoutTask?.cancel()
-                box.timeoutTask = nil
-                let c = box.continuation
-                box.continuation = nil
-                return c
-            }
+        defer {
             connection.stateUpdateHandler = nil
             connection.cancel()
-            cont?.resume(throwing: CancellationError())
+        }
+
+        return try await withLookupTimeout(timeoutSeconds: timeoutSeconds, onTimeout: {
+            LumenLog.network.error("TLS inspection timed out")
+            return .failure(LumenError("TLS 握手超时，请检查主机地址、端口或网络连通性。"))
+        }) { finish in
+            connection.stateUpdateHandler = { newState in
+                switch newState {
+                case .ready:
+                    let latencyMs = max(1, Int((CFAbsoluteTimeGetCurrent() - startedAt) * 1000))
+                    let snapshot = state.withLock { $0 }
+                    var proto = snapshot.protocolVersion
+                    var suite = snapshot.cipherSuite
+                    var chain = snapshot.chain
+                    if let meta = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata {
+                        let secMeta = meta.securityProtocolMetadata
+                        if proto.isEmpty {
+                            proto = TLSCertificateParser.protocolVersionName(
+                                sec_protocol_metadata_get_negotiated_tls_protocol_version(secMeta)
+                            )
+                        }
+                        if suite.isEmpty {
+                            suite = TLSCertificateParser.cipherSuiteName(
+                                sec_protocol_metadata_get_negotiated_tls_ciphersuite(secMeta)
+                            )
+                        }
+                        if chain.isEmpty {
+                            var collected: [SecCertificate] = []
+                            sec_protocol_metadata_access_peer_certificate_chain(secMeta) { secCert in
+                                let cert = sec_certificate_copy_ref(secCert).takeRetainedValue()
+                                collected.append(cert)
+                            }
+                            chain = collected.enumerated().map {
+                                TLSCertificateParser.parse($0.element, index: $0.offset)
+                            }
+                        }
+                    }
+                    guard !chain.isEmpty else {
+                        finish(.failure(LumenError("对方已完成连接，但未返回可解析的服务器证书。")))
+                        return
+                    }
+                    let trusted = snapshot.verified && snapshot.trusted
+                    let trustError = snapshot.verified ? snapshot.trustError : "未能执行系统证书信任校验"
+                    let result = TLSInspectionResult(
+                        target: target,
+                        protocolVersion: proto,
+                        cipherSuite: suite,
+                        latencyMs: latencyMs,
+                        trusted: trusted,
+                        trustError: trustError,
+                        chain: chain,
+                        inspectedAt: Date()
+                    )
+                    finish(.success(result))
+
+                case .waiting(let error):
+                    if let immediate = Self.immediateErrorMessage(error) {
+                        LumenLog.network.error("TLS waiting error, code \(error.errorCode)")
+                        finish(.failure(LumenError(immediate)))
+                    }
+
+                case .failed(let error):
+                    LumenLog.network.error("TLS inspection failed, code \(error.errorCode)")
+                    finish(.failure(LumenError(Self.friendlyErrorMessage(error))))
+
+                case .cancelled:
+                    finish(.failure(CancellationError()))
+
+                default:
+                    break
+                }
+            }
+            connection.start(queue: queue)
         }
     }
 
@@ -644,88 +572,5 @@ final class TLSInspectorService: Sendable {
         default:
             return "无法建立 TLS 连接，请检查地址与端口。"
         }
-    }
-}
-
-@MainActor @Observable
-final class TLSInspectorFlow {
-    private let service: TLSInspectorService
-    private let board: NSPasteboard
-    private(set) var result: TLSInspectionResult?
-    private(set) var loading = false
-    private(set) var error = ""
-    private(set) var copied = ""
-    private var lastQuery = ""
-    @ObservationIgnored private var task: Task<Void, Never>?
-    @ObservationIgnored private var copyReset: Task<Void, Never>?
-
-    init(service: TLSInspectorService = .shared, board: NSPasteboard = .general) {
-        self.service = service
-        self.board = board
-    }
-
-    func inspect(_ raw: String) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            cancel()
-            result = nil
-            error = ""
-            lastQuery = ""
-            return
-        }
-        lastQuery = trimmed
-        task?.cancel()
-        loading = true
-        error = ""
-        task = Task { [weak self, service] in
-            do {
-                let inspected = try await service.inspect(trimmed)
-                guard !Task.isCancelled, let self else { return }
-                self.result = inspected
-                self.error = ""
-                self.loading = false
-            } catch is CancellationError {
-                return
-            } catch {
-                guard !Task.isCancelled, let self else { return }
-                self.error = error.localizedDescription
-                self.loading = false
-            }
-        }
-    }
-
-    func refresh() {
-        guard !lastQuery.isEmpty else { return }
-        inspect(lastQuery)
-    }
-
-    func cancel() {
-        task?.cancel()
-        task = nil
-        loading = false
-    }
-
-    @discardableResult
-    func copy(_ value: String) -> Bool {
-        guard !value.isEmpty else { return false }
-        board.clearContents()
-        let ok = board.setString(value, forType: .string)
-        if ok {
-            copied = value
-            copyReset?.cancel()
-            copyReset = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(1.8)) } catch { return }
-                if !Task.isCancelled, self?.copied == value { self?.copied = "" }
-            }
-        } else {
-            NSSound.beep()
-        }
-        return ok
-    }
-
-    @discardableResult
-    func copySummary() -> Bool {
-        guard let result else { return false }
-        return copy(result.summary)
     }
 }

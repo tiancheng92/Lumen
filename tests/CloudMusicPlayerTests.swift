@@ -151,6 +151,12 @@ private final class MockCloudMusicSession: CloudMusicSession, Sendable {
         while !predicate(), .now < deadline { try await Task.sleep(for: .milliseconds(20)) }
         precondition(predicate(), music.error ?? "Music playback timed out")
     }
+    music.loadRecommendations()
+    try await waitFor { !music.busy }
+    music.loadPlaylists()
+    try await waitFor { !music.busy }
+    precondition(music.recommended.isEmpty && music.playlists.isEmpty)
+
     music.toggle()
     try await waitFor { music.ready && music.position > 0 }
     precondition(music.playing && abs(music.duration - 2) < 0.1)
@@ -240,6 +246,9 @@ private final class MockCloudMusicSession: CloudMusicSession, Sendable {
     try await waitFor { pending.ready && pending.current == online2 }
     expectEqual(restored.requestedStreamIDs, [101, 103, 102])
     pending.disconnectAccount()
+    pending.cyclePlayMode()
+    precondition(pending.notice != nil)
+    precondition(pending.disconnectAccount() && pending.notice == nil)
 
     // Multi-song search, daily recommendations, playlists, playable counts, add-to-playlist, pagination and SQLite session persistence
     let sessionStore = try Store(directory: directory.appending(path: "音乐会话"))
@@ -326,6 +335,10 @@ private final class MockCloudMusicSession: CloudMusicSession, Sendable {
         CloudMusicSearchMatch(id: 305, title: "歌单可播二", artist: "歌手", album: "", duration: 2, artwork: nil)
     ], rawCount: 1, hasMore: false))
     queued.setAccount(sessionPlaylist)
+    queued.openPlaylist(fav)
+    queued.selectTab(.playlists)
+    try await waitFor { !queued.busy }
+    precondition(queued.selectedPlaylist == nil && queued.playlists == [fav, createdList, collectedList])
     queued.selectTab(.recommend)
     try await waitFor { !queued.busy && queued.recommended.map(\.id) == [201, 203] }
     // Playing from daily recommendations hides any runtime unavailable song

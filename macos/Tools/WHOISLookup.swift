@@ -1,4 +1,3 @@
-import AppKit
 import Foundation
 import Network
 import os
@@ -24,12 +23,7 @@ struct WHOISTarget: Equatable, Sendable {
             }
             text = String(text[schemeRange.upperBound...])
         }
-        if let slash = text.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) {
-            text = String(text[..<slash])
-        }
-        if let at = text.lastIndex(of: "@") {
-            text = String(text[text.index(after: at)...])
-        }
+        text = lookupHostAndPort(text)
         if text.hasPrefix("["), let closing = text.firstIndex(of: "]") {
             text = String(text[text.index(after: text.startIndex)..<closing])
         } else if case .valid = IPAddressInput.parse(text) {
@@ -545,16 +539,11 @@ enum WHOISParser {
     }
 }
 
-final class WHOISService: Sendable {
-    static let shared = WHOISService()
+enum WHOISService {
     private static let maxResponseBytes = 256 * 1024
 
-    func lookup(_ raw: String) async throws -> WHOISResult {
+    static func lookup(_ raw: String) async throws -> WHOISResult {
         let target = try WHOISTarget.parse(raw)
-        return try await lookup(target: target)
-    }
-
-    func lookup(target: WHOISTarget) async throws -> WHOISResult {
         let startedAt = CFAbsoluteTimeGetCurrent()
         var currentServer = WHOISParser.initialServer(for: target)
         var visited = Set<String>()
@@ -601,248 +590,95 @@ final class WHOISService: Sendable {
         return WHOISParser.parse(target: target, responses: responses, latencyMs: latencyMs, referralNote: referralNote)
     }
 
-    private struct StreamState: Sendable {
-        var finished = false
-        var cancelled = false
-        var buffer = Data()
-        var timeoutTask: Task<Void, Never>?
-        var continuation: CheckedContinuation<String, any Error>?
-    }
-
-    private func queryServer(host: String, query: String, timeoutSeconds: Double) async throws -> String {
+    private static func queryServer(host: String, query: String, timeoutSeconds: Double) async throws -> String {
         guard let port = NWEndpoint.Port(rawValue: 43) else {
             throw LumenError("无效的 WHOIS 端口。")
         }
         let queue = DispatchQueue(label: "local.lumen.whois", qos: .userInitiated)
-        let state = OSAllocatedUnfairLock(initialState: StreamState())
+        let buffer = OSAllocatedUnfairLock(initialState: Data())
         let tcp = NWProtocolTCP.Options()
         tcp.connectionTimeout = max(2, Int(ceil(timeoutSeconds)))
         let parameters = NWParameters(tls: nil, tcp: tcp)
         let connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: parameters)
         let payload = Data(query.utf8)
 
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, any Error>) in
-                @Sendable func finish(_ outcome: Result<String, any Error>) {
-                    let cont = state.withLock { box -> CheckedContinuation<String, any Error>? in
-                        guard !box.finished else { return nil }
-                        box.finished = true
-                        box.timeoutTask?.cancel()
-                        box.timeoutTask = nil
-                        let c = box.continuation
-                        box.continuation = nil
-                        return c
-                    }
-                    guard let cont else { return }
-                    connection.stateUpdateHandler = nil
-                    connection.cancel()
-                    cont.resume(with: outcome)
-                }
+        defer {
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+        }
 
-                let alreadyCancelled = state.withLock { box -> Bool in
-                    if box.cancelled || box.finished || Task.isCancelled {
-                        box.finished = true
-                        box.cancelled = true
-                        return true
-                    }
-                    box.continuation = continuation
-                    return false
-                }
-                if alreadyCancelled {
-                    connection.cancel()
-                    continuation.resume(throwing: CancellationError())
-                    return
-                }
+        @Sendable func response() -> String? {
+            let data = buffer.withLock { $0 }
+            let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
+            return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
+        }
 
-                @Sendable func decodeBuffer() -> String {
-                    let data = state.withLock { $0.buffer }
-                    return String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
-                }
-
-                @Sendable func receiveNext() {
-                    connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, isComplete, error in
-                        var reachedCap = false
-                        if let data, !data.isEmpty {
-                            reachedCap = state.withLock { box -> Bool in
-                                let remaining = Self.maxResponseBytes - box.buffer.count
-                                if remaining > 0 {
-                                    box.buffer.append(data.prefix(remaining))
-                                }
-                                return box.buffer.count >= Self.maxResponseBytes
+        return try await withLookupTimeout(timeoutSeconds: timeoutSeconds, onTimeout: {
+            if let text = response() { return .success(text) }
+            LumenLog.network.error("WHOIS query timed out")
+            return .failure(LumenError("WHOIS 查询超时，目标服务器无响应或网络限制了 43 端口。"))
+        }) { finish in
+            @Sendable func receiveNext() {
+                connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { data, _, isComplete, error in
+                    var reachedCap = false
+                    if let data, !data.isEmpty {
+                        reachedCap = buffer.withLock { bytes in
+                            let remaining = Self.maxResponseBytes - bytes.count
+                            if remaining > 0 {
+                                bytes.append(data.prefix(remaining))
                             }
+                            return bytes.count >= Self.maxResponseBytes
                         }
-                        if isComplete || reachedCap {
-                            let text = decodeBuffer()
-                            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                finish(.failure(LumenError("WHOIS 服务器返回了空响应，可能受到频控或不支持该查询。")))
-                            } else {
-                                finish(.success(text))
-                            }
-                            return
-                        }
+                    }
+                    guard isComplete || reachedCap || error != nil else {
+                        receiveNext()
+                        return
+                    }
+                    if let text = response() {
+                        finish(.success(text))
+                    } else if !isComplete, !reachedCap, let error {
+                        LumenLog.network.error("WHOIS receive failed, code \(error.errorCode)")
+                        finish(.failure(LumenError("读取 WHOIS 响应失败。")))
+                    } else {
+                        finish(.failure(LumenError("WHOIS 服务器返回了空响应，可能受到频控或不支持该查询。")))
+                    }
+                }
+            }
+
+            connection.stateUpdateHandler = { newState in
+                switch newState {
+                case .ready:
+                    connection.send(content: payload, completion: .contentProcessed { error in
                         if let error {
-                            let existing = decodeBuffer()
-                            if !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                finish(.success(existing))
-                            } else {
-                                LumenLog.network.error("WHOIS receive failed, code \(error.errorCode)")
-                                finish(.failure(LumenError("读取 WHOIS 响应失败。")))
-                            }
+                            LumenLog.network.error("WHOIS send failed, code \(error.errorCode)")
+                            finish(.failure(LumenError("发送 WHOIS 请求失败。")))
                             return
                         }
                         receiveNext()
+                    })
+                case .waiting(let error):
+                    if case .dns = error {
+                        LumenLog.network.error("WHOIS DNS failed, code \(error.errorCode)")
+                        finish(.failure(LumenError("无法解析 WHOIS 服务器地址，请检查网络连接。")))
+                    } else if case .posix(let code) = error,
+                              code == .ECONNREFUSED || code == .EHOSTUNREACH || code == .ENETUNREACH {
+                        LumenLog.network.error("WHOIS connection unreachable, code \(code.rawValue)")
+                        finish(.failure(LumenError("无法连接 WHOIS 服务器（43 端口可能被网络拦截或服务器不可达）。")))
                     }
-                }
-
-                let timeout = Task {
-                    try? await Task.sleep(for: .seconds(timeoutSeconds))
-                    guard !Task.isCancelled else { return }
-                    let existing = decodeBuffer()
-                    if !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        finish(.success(existing))
+                case .failed(let error):
+                    if let text = response() {
+                        finish(.success(text))
                     } else {
-                        LumenLog.network.error("WHOIS query timed out")
-                        finish(.failure(LumenError("WHOIS 查询超时，目标服务器无响应或网络限制了 43 端口。")))
+                        LumenLog.network.error("WHOIS connection failed, code \(error.errorCode)")
+                        finish(.failure(LumenError("连接 WHOIS 服务器失败，请检查网络或稍后重试。")))
                     }
+                case .cancelled:
+                    finish(.failure(CancellationError()))
+                default:
+                    break
                 }
-                let cancelTimeoutImmediately = state.withLock { box -> Bool in
-                    if box.finished || box.cancelled { return true }
-                    box.timeoutTask = timeout
-                    return false
-                }
-                if cancelTimeoutImmediately {
-                    timeout.cancel()
-                    return
-                }
-
-                connection.stateUpdateHandler = { newState in
-                    switch newState {
-                    case .ready:
-                        connection.send(content: payload, completion: .contentProcessed { error in
-                            if let error {
-                                LumenLog.network.error("WHOIS send failed, code \(error.errorCode)")
-                                finish(.failure(LumenError("发送 WHOIS 请求失败。")))
-                                return
-                            }
-                            receiveNext()
-                        })
-                    case .waiting(let error):
-                        if case .dns = error {
-                            LumenLog.network.error("WHOIS DNS failed, code \(error.errorCode)")
-                            finish(.failure(LumenError("无法解析 WHOIS 服务器地址，请检查网络连接。")))
-                        } else if case .posix(let code) = error,
-                                  code == .ECONNREFUSED || code == .EHOSTUNREACH || code == .ENETUNREACH {
-                            LumenLog.network.error("WHOIS connection unreachable, code \(code.rawValue)")
-                            finish(.failure(LumenError("无法连接 WHOIS 服务器（43 端口可能被网络拦截或服务器不可达）。")))
-                        }
-                    case .failed(let error):
-                        let existing = decodeBuffer()
-                        if !existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            finish(.success(existing))
-                        } else {
-                            LumenLog.network.error("WHOIS connection failed, code \(error.errorCode)")
-                            finish(.failure(LumenError("连接 WHOIS 服务器失败，请检查网络或稍后重试。")))
-                        }
-                    case .cancelled:
-                        finish(.failure(CancellationError()))
-                    default:
-                        break
-                    }
-                }
-                connection.start(queue: queue)
             }
-        } onCancel: {
-            let cont = state.withLock { box -> CheckedContinuation<String, any Error>? in
-                box.cancelled = true
-                guard !box.finished else { return nil }
-                box.finished = true
-                box.timeoutTask?.cancel()
-                box.timeoutTask = nil
-                let c = box.continuation
-                box.continuation = nil
-                return c
-            }
-            connection.stateUpdateHandler = nil
-            connection.cancel()
-            cont?.resume(throwing: CancellationError())
+            connection.start(queue: queue)
         }
-    }
-}
-
-@MainActor @Observable
-final class WHOISFlow {
-    private let service: WHOISService
-    private let board: NSPasteboard
-    private(set) var result: WHOISResult?
-    private(set) var loading = false
-    private(set) var error = ""
-    private(set) var copied = ""
-    private var lastQuery = ""
-    @ObservationIgnored private var task: Task<Void, Never>?
-    @ObservationIgnored private var copyReset: Task<Void, Never>?
-
-    init(service: WHOISService = .shared, board: NSPasteboard = .general) {
-        self.service = service
-        self.board = board
-    }
-
-    func lookup(_ raw: String) {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            cancel()
-            result = nil
-            error = ""
-            lastQuery = ""
-            return
-        }
-        lastQuery = trimmed
-        task?.cancel()
-        loading = true
-        error = ""
-        task = Task { [weak self, service] in
-            do {
-                let lookedUp = try await service.lookup(trimmed)
-                guard !Task.isCancelled, let self else { return }
-                self.result = lookedUp
-                self.error = ""
-                self.loading = false
-            } catch is CancellationError {
-                return
-            } catch {
-                guard !Task.isCancelled, let self else { return }
-                self.error = error.localizedDescription
-                self.loading = false
-            }
-        }
-    }
-
-    func cancel() {
-        task?.cancel()
-        task = nil
-        loading = false
-    }
-
-    @discardableResult
-    func copy(_ value: String) -> Bool {
-        guard !value.isEmpty else { return false }
-        board.clearContents()
-        let ok = board.setString(value, forType: .string)
-        if ok {
-            copied = value
-            copyReset?.cancel()
-            copyReset = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(1.8)) } catch { return }
-                if !Task.isCancelled, self?.copied == value { self?.copied = "" }
-            }
-        } else {
-            NSSound.beep()
-        }
-        return ok
-    }
-
-    @discardableResult
-    func copySummary() -> Bool {
-        guard let result else { return false }
-        return copy(result.summary)
     }
 }

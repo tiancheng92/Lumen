@@ -4,27 +4,12 @@ struct ProcessView: View {
     @Bindable var flow: ProcessFlow
     unowned let panel: SearchPanel
     var ignoreSearchText = false
-    @FocusState private var focused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                LumenBackButton(action: panel.back)
-                TextField("搜索进程名、PID 或本地端口", text: $flow.query)
-                    .font(.system(size: 19)).textFieldStyle(.plain).focused($focused)
-                    .disabled(flow.actions.isPresented || flow.confirmation != nil)
-                Button(action: flow.refresh) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.clockwise")
-                        Text("刷新")
-                        Text("⌘").lumenKey()
-                        Text("R").lumenKey()
-                    }
-                }
-                .buttonStyle(LumenButton(.secondary))
-                .fixedSize()
-                .disabled(flow.task != nil || flow.confirmation != nil)
-            }.lumenPageHeader()
+            LumenSearchHeader(prompt: "搜索进程名、PID 或本地端口", query: $flow.query, back: panel.back,
+                              searchDisabled: flow.actions.isPresented || flow.confirmation != nil,
+                              refreshDisabled: flow.task != nil || flow.confirmation != nil, refresh: flow.refresh)
             Divider()
             Group {
                 if let request = flow.confirmation { confirmation(request) }
@@ -52,9 +37,6 @@ struct ProcessView: View {
         }
         .font(.system(size: 13)).buttonStyle(.plain)
         .actionMenu(flow.actions)
-        .onChange(of: flow.actions.isPresented || flow.confirmation != nil, initial: true) { _, busy in
-            focused = !busy
-        }
     }
 
     private var list: some View {

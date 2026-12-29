@@ -3,28 +3,12 @@ import SwiftUI
 struct BrewView: View {
     @Bindable var flow: BrewFlow
     unowned let panel: SearchPanel
-    @FocusState private var focused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                LumenBackButton(action: panel.back)
-                TextField("搜索 Homebrew 服务", text: $flow.query)
-                    .font(.system(size: 19)).textFieldStyle(.plain).focused($focused)
-                    .disabled(flow.actions.isPresented || flow.confirmation != nil)
-                Button(action: flow.refresh) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.clockwise")
-                        Text("刷新")
-                        Text("⌘").lumenKey()
-                        Text("R").lumenKey()
-                    }
-                }
-                .buttonStyle(LumenButton(.secondary))
-                .fixedSize()
-                .disabled(flow.task != nil || flow.confirmation != nil)
-            }
-            .lumenPageHeader()
+            LumenSearchHeader(prompt: "搜索 Homebrew 服务", query: $flow.query, back: panel.back,
+                              searchDisabled: flow.actions.isPresented || flow.confirmation != nil,
+                              refreshDisabled: flow.task != nil || flow.confirmation != nil, refresh: flow.refresh)
             Divider()
             Group {
                 if let action = flow.confirmation {
@@ -39,9 +23,6 @@ struct BrewView: View {
         }
         .font(.system(size: 13)).buttonStyle(.plain)
         .actionMenu(flow.actions)
-        .onChange(of: flow.actions.isPresented || flow.confirmation != nil, initial: true) { _, busy in
-            focused = !busy
-        }
     }
 
     private func confirmation(_ action: BrewAction) -> some View {

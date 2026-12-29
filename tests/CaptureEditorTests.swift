@@ -58,6 +58,21 @@ import AppKit
         let view = CaptureCanvas(source: capture)
         defer { ScreenshotController.shared.cancel() }
         let colorPoint = CGPoint(x: 100, y: 100)
+        func checkCursor(_ expected: NSCursor, at point: CGPoint) {
+            let previous = NSCursor.current
+            defer { previous.set() }
+            let update = NSEvent.enterExitEvent(with: .cursorUpdate, location: point, modifierFlags: [],
+                timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, trackingNumber: 0, userData: nil)!
+            let move = NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [], timestamp: 0,
+                windowNumber: 0, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
+            NSCursor.arrow.set()
+            view.cursorUpdate(with: update)
+            precondition(NSCursor.current == expected)
+            view.mouseMoved(with: move)
+            precondition(NSCursor.current == expected)
+        }
+        checkCursor(.crosshair, at: colorPoint)
+        precondition(view.trackingAreas.contains { $0.options.contains(.cursorUpdate) })
         let menu = view.colorMenu(at: colorPoint)
         precondition(menu.item(withTitle: "重新选区") == nil && menu.item(withTitle: "取消截图") != nil)
         precondition(menu.items.compactMap { $0.representedObject as? String } == [
@@ -99,6 +114,11 @@ import AppKit
             tools.place(by: crop)
             precondition(!palette.isHidden && area.contains(tools.frame) && !tools.frame.intersects(crop))
             precondition(bar.convert(CGPoint.zero, to: sample) == origin && !bar.frame.intersects(palette.frame))
+            let scroll = bar.subviews.compactMap { $0 as? CaptureButton }.first { $0.title == "长截图" }!
+            let cell = scroll.cell!, bounds = scroll.bounds
+            let icon = cell.imageRect(forBounds: bounds)
+            let content = scroll.imagePosition == .imageOnly ? icon : icon.union(cell.titleRect(forBounds: bounds))
+            precondition(content.minX > 0 && abs(content.midX - bounds.midX) <= 0.5)
             for strip in [bar, palette] {
                 let buttons = strip.subviews.compactMap { $0 as? CaptureButton }
                 precondition(buttons.count == (strip === bar ? 17 : 12) && tools.bounds.contains(strip.frame))
@@ -199,12 +219,19 @@ import AppKit
 
         drag(CGPoint(x: 220, y: 220), CGPoint(x: 20, y: 20))
         precondition(view.selection == CGRect(x: 20, y: 20, width: 200, height: 200))
+        checkCursor(.openHand, at: colorPoint)
+        checkCursor(.resizeLeftRight, at: CGPoint(x: 20, y: 100))
+        checkCursor(.resizeUpDown, at: CGPoint(x: 100, y: 220))
+        checkCursor(.arrow, at: CGPoint(x: view.toolbar.frame.midX, y: view.toolbar.frame.midY))
+        view.perform(.tool(.text))
+        checkCursor(.iBeam, at: colorPoint)
         let selectedMenu = view.colorMenu(at: colorPoint)
         precondition(selectedMenu.items.first?.representedObject as? String == "rgb(255, 0, 0)")
         let reset = selectedMenu.indexOfItem(withTitle: "重新选区")
         precondition(reset >= 0)
         selectedMenu.performActionForItem(at: reset)
         precondition(view.selection == nil && ScreenshotController.shared.editor == nil)
+        checkCursor(.crosshair, at: colorPoint)
         drag(CGPoint(x: 220, y: 220), CGPoint(x: 20, y: 20))
         view.perform(.tool(.arrow))
         drag(CGPoint(x: 60, y: 60), CGPoint(x: 180, y: 180))

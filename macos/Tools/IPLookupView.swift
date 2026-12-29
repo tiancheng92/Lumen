@@ -51,7 +51,7 @@ struct IPLookupBody: View {
                 }
                 Spacer(minLength: 8)
                 if let primary = flow.primaryLocalIP {
-                    copyIconButton(value: primary.address, label: "复制本机内网 IP")
+                    LookupCopyButton(clipboard: flow.clipboard, value: primary.address, label: "复制本机内网 IP")
                 }
             }
             let secondary = Array(flow.localAddresses.dropFirst().prefix(4))
@@ -61,7 +61,7 @@ struct IPLookupBody: View {
                     HStack(spacing: 8) {
                         ForEach(secondary) { item in
                             LocalInterfaceChip(item: item, copied: flow.copied == item.address) {
-                                flow.copy(item.address)
+                                flow.clipboard.copy(item.address)
                             }
                         }
                     }
@@ -200,7 +200,7 @@ struct IPLookupBody: View {
                     .textSelection(.enabled)
             }
             Spacer(minLength: 8)
-            copyIconButton(value: info.ip, label: "复制 IP 地址")
+            LookupCopyButton(clipboard: flow.clipboard, value: info.ip, label: "复制 IP 地址")
         }
         .padding(.vertical, 2)
 
@@ -220,10 +220,10 @@ struct IPLookupBody: View {
         } else {
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)],
                       alignment: .leading, spacing: 12) {
-                metaCell(icon: "globe", title: "国家 / 地区", value: info.countryDisplay)
-                metaCell(icon: "mappin.and.ellipse", title: "省市 / 位置", value: info.regionCityText)
-                metaCell(icon: "antenna.radiowaves.left.and.right", title: "运营商 / ISP", value: info.ispDisplay)
-                metaCell(icon: "building.2", title: "ASN / 组织", value: info.asnDisplay)
+                LookupMetaCell(icon: "globe", title: "国家 / 地区", value: info.countryDisplay)
+                LookupMetaCell(icon: "mappin.and.ellipse", title: "省市 / 位置", value: info.regionCityText)
+                LookupMetaCell(icon: "antenna.radiowaves.left.and.right", title: "运营商 / ISP", value: info.ispDisplay)
+                LookupMetaCell(icon: "building.2", title: "ASN / 组织", value: info.asnDisplay)
             }
             if info.timezoneDisplay != nil || info.coordinatesDisplay != nil {
                 Divider().opacity(0.35)
@@ -244,33 +244,6 @@ struct IPLookupBody: View {
                 }
             }
         }
-    }
-
-    private func metaCell(icon: String, title: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Label(title, systemImage: icon)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(LumenStyle.secondary)
-            Text(verbatim: value)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(LumenStyle.ink)
-                .lineLimit(2)
-                .textSelection(.enabled)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func copyIconButton(value: String, label: String) -> some View {
-        let isCopied = flow.copied == value
-        return Button { flow.copy(value) } label: {
-            Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(isCopied ? LumenStyle.mint : LumenStyle.ink)
-                .frame(width: 30, height: 30)
-        }
-        .buttonStyle(LumenButton(.icon))
-        .accessibilityLabel(label)
-        .help(isCopied ? "已复制" : label)
     }
 }
 
@@ -308,12 +281,12 @@ private struct LocalInterfaceChip: View {
     }
 }
 
-struct IPLookupView: View {
+struct IPLookupView: LookupPage {
+    let command = Hit.ipLookup
     unowned let panel: SearchPanel
     let flow: IPLookupFlow
     @State var input: String
     @State private var suppressNextOnChange = false
-    @FocusState private var focused: Bool
 
     private func resetToEgress() {
         if !input.isEmpty {
@@ -325,112 +298,33 @@ struct IPLookupView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                LumenBackButton(action: panel.back)
-                Image(systemName: "network")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 24, height: 24)
-                    .background(Color(red: 0.06, green: 0.48, blue: 0.68).gradient,
-                                in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .accessibilityHidden(true)
-                Text("IP 地域查询").font(.system(size: 17, weight: .semibold))
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(LumenStyle.secondary)
-                    TextField("输入 IPv4 / IPv6，留空查本机出口 IP", text: $input)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13.5, design: .monospaced))
-                        .focused($focused)
-                        .onSubmit { flow.submit(input) }
-                        .accessibilityLabel("IP 地址")
-                    if !input.isEmpty {
-                        Button {
-                            resetToEgress()
-                            focused = true
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 13))
-                                .foregroundStyle(LumenStyle.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("清空并查本机出口 IP")
-                        .help("清空并查本机出口 IP")
-                    }
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 32)
-                .lumenField(focused: focused)
-                .frame(maxWidth: .infinity)
+            LookupHeader(panel: panel, command: command, input: $input,
+                         prompt: "输入 IPv4 / IPv6，留空查本机出口 IP", label: "IP 地址",
+                         refresh: "刷新", loading: flow.loading, submit: { flow.submit(input) }, clear: resetToEgress) {
                 if !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button("本机出口") { resetToEgress() }
                         .buttonStyle(LumenButton(.secondary)).controlSize(.small)
                 }
-                Button { flow.submit(input) } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 13, weight: .medium))
-                        .frame(width: 30, height: 30)
-                }
-                .buttonStyle(LumenButton(.icon))
-                .keyboardShortcut("r", modifiers: .command)
-                .disabled(flow.loading)
-                .accessibilityLabel("刷新")
-                .help("刷新  ⌘R")
             }
-            .buttonStyle(.plain)
-            .lumenPageHeader()
             Divider()
-            IPLookupBody(flow: flow) { resetToEgress() }
-            HStack {
-                if !flow.copied.isEmpty {
-                    Label("已复制到剪贴板", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(LumenStyle.mint)
-                } else if let info = flow.info {
-                    Text(info.isEgress ? "当前展示本机出口 IP 与活跃内网 IP" : "清空输入框可随时切回本机出口 IP")
-                        .foregroundStyle(LumenStyle.secondary)
-                } else {
-                    Text("支持 IPv4 / IPv6 查询，私有局域网 IP 仅本地识别")
-                        .foregroundStyle(LumenStyle.secondary)
-                }
-                Spacer()
-                Button { flow.copySummary() } label: {
-                    HStack(spacing: 5) {
-                        Text(flow.info != nil && flow.copied == flow.info?.summary ? "已复制" : "复制信息")
-                        Text("⌘").lumenKey()
-                        Text("↵").lumenKey()
-                    }
-                }
-                .buttonStyle(LumenButton(.primary))
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(flow.info == nil)
-            }
-            .lumenFooter()
+            IPLookupBody(flow: flow, onUseEgress: resetToEgress)
+            lookupFooter(footerMessage, clipboard: flow.clipboard, summary: flow.info?.summary, title: "复制信息")
         }
         .font(.system(size: 13))
         .modifier(PageMotion(depth: 1, panel: panel))
-        .onAppear {
-            flow.updateInline(input, immediate: false)
-            focused = true
-        }
+        .onAppear { flow.updateInline(input) }
         .onChange(of: input) { _, next in
             if suppressNextOnChange {
                 suppressNextOnChange = false
                 return
             }
-            flow.updateInline(next, immediate: false)
+            flow.updateInline(next)
         }
-        .onDisappear {
-            flow.cancel()
-        }
+        .onDisappear { flow.cancel() }
     }
-}
 
-extension IPLookupView: PanelPage {
-    var pageTitle: String { "IP 地域查询" }
-
-    func show(restoring: NSView?, opening: Bool) {
-        panel.displayTool(self, restoring: restoring)
-        panel.restoreInputFocus()
+    private var footerMessage: String {
+        guard let info = flow.info else { return "支持 IPv4 / IPv6 查询，私有局域网 IP 仅本地识别" }
+        return info.isEgress ? "当前展示本机出口 IP 与活跃内网 IP" : "清空输入框可随时切回本机出口 IP"
     }
 }

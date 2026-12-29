@@ -7,15 +7,6 @@ struct CloudSong: Identifiable, Equatable, Sendable {
     let album: String
     let duration: TimeInterval
     let artwork: URL?
-
-    init(id: Int64, title: String, artist: String, album: String, duration: TimeInterval, artwork: URL?) {
-        self.id = id
-        self.title = title
-        self.artist = artist
-        self.album = album
-        self.duration = duration
-        self.artwork = artwork
-    }
 }
 
 enum CloudMusicCatalog {

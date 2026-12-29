@@ -1,4 +1,56 @@
+# macOS、编辑器与本地索引
 .DS_Store
+._*
 .codegraph/
-core/target/
+/.idea/
+/.vscode/
+*.swp
+*~
+
+# Xcode、Swift 与应用打包
+/build/
+/dist/
+.build/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.xcresult/
+*.dSYM/
 *.app/
+*.saver/
+/Lumen
+/Lumen*.dmg
+
+# 直接运行 Cargo、Go 或 dotnet 时的构建产物。保留 Rust 的 src/bin 目录。
+/target/
+/core/target/
+/scene/rust/target/
+/onepassword/onepassword
+/onepassword/*.test
+/steam/SteamService/bin/
+/steam/SteamService/obj/
+
+# 场景渲染器与视频工具
+/scene/build/
+cmake-build-*/
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+*.o
+*.air
+__pycache__/
+
+# 本机配置、签名密钥与运行数据
+.env
+.env.*
+!.env.example
+!.env.sample
+*.p12
+*.pfx
+*.key
+*.pem
+*.log
+Lumen.sqlite3
+Lumen.sqlite3-*
+.file-index

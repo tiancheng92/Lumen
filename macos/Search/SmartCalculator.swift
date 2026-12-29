@@ -75,13 +75,6 @@ enum SmartCalculator {
             return Int64(magnitude)
         }
 
-        var bitPattern: UInt64 {
-            if negative {
-                return 0 &- magnitude
-            }
-            return magnitude
-        }
-
         func formatted(in base: NumberBase, grouped: Bool) -> String {
             let sign = negative ? "-" : ""
             switch base {

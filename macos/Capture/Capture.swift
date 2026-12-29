@@ -177,19 +177,7 @@ final class ScreenshotController: NSObject {
     func finish(_ action: Output, image: CGImage, frame: CGRect) {
         switch action {
         case .pin, .translate, .ocr, .document:
-            let pin = CapturePin(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
-                                 backing: .buffered, defer: false)
-            pin.image = image
-            pin.level = .floating
-            pin.isOpaque = false
-            pin.backgroundColor = .clear
-            pin.hasShadow = true
-            pin.hidesOnDeactivate = false
-            pin.isReleasedWhenClosed = false
-            pin.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-            pin.delegate = self
-            pins.append(pin)
-            pin.orderFrontRegardless()
+            let pin = showPin(image, frame: frame)
             if action == .translate, let store { pin.enableText(.translation(store)) }
             if action == .ocr || action == .document {
                 pin.enableText(action == .document ? .document : .ocr)
@@ -217,10 +205,11 @@ final class ScreenshotController: NSObject {
         cancel()
     }
 
-    func pinCutout(_ image: CGImage, frame: CGRect) {
+    @discardableResult
+    func showPin(_ image: CGImage, frame: CGRect, isCutout: Bool = false) -> CapturePin {
         let pin = CapturePin(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                              backing: .buffered, defer: false)
-        pin.isCutout = true
+        pin.isCutout = isCutout
         pin.image = image
         pin.level = .floating
         pin.isOpaque = false
@@ -232,6 +221,7 @@ final class ScreenshotController: NSObject {
         pin.delegate = self
         pins.append(pin)
         pin.orderFrontRegardless()
+        return pin
     }
 
     private static func pngData(_ image: CGImage) throws -> Data {

@@ -400,6 +400,38 @@ struct LumenBackButton: View {
     }
 }
 
+struct LumenSearchHeader: View {
+    let prompt: String
+    @Binding var query: String
+    let back: () -> Void
+    let searchDisabled: Bool
+    let refreshDisabled: Bool
+    let refresh: () -> Void
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 12) {
+            LumenBackButton(action: back)
+            TextField(prompt, text: $query)
+                .font(.system(size: 19)).textFieldStyle(.plain).focused($focused)
+                .disabled(searchDisabled)
+            Button(action: refresh) {
+                HStack(spacing: 5) {
+                    Image(systemName: "arrow.clockwise")
+                    Text("刷新")
+                    Text("⌘").lumenKey()
+                    Text("R").lumenKey()
+                }
+            }
+            .buttonStyle(LumenButton(.secondary))
+            .fixedSize()
+            .disabled(refreshDisabled)
+        }
+        .lumenPageHeader()
+        .onChange(of: searchDisabled, initial: true) { _, disabled in focused = !disabled }
+    }
+}
+
 enum LumenBannerKind {
     case error, warning, info, success
 

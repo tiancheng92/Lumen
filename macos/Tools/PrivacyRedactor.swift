@@ -41,7 +41,6 @@ struct RedactionResult: Equatable, Sendable {
     let counts: [RedactionCategory: Int]
 
     var totalCount: Int { counts.values.reduce(0, +) }
-    var hasChanges: Bool { totalCount > 0 }
 }
 
 enum PrivacyRedactor {

@@ -1,54 +1,21 @@
 import SwiftUI
 
-struct TLSInspectorView: View {
+struct TLSInspectorView: LookupPage {
     unowned let panel: SearchPanel
-    @State private var flow = TLSInspectorFlow()
+    let command = Hit.tlsInspect
+    @State private var flow = DomainLookup { try await TLSInspectorService.inspect($0) }
+    @State private var clipboard = LookupClipboard()
     @State var input: String
     @State private var showAllSANs = false
-    @FocusState private var focused: Bool
-
-    private static let presets = ["apple.com", "github.com", "cloudflare.com"]
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                LumenBackButton(action: panel.back)
-                Image(systemName: "lock.shield.fill")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 24, height: 24)
-                    .background(Color(red: 0.08, green: 0.56, blue: 0.42).gradient,
-                                in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                    .accessibilityHidden(true)
-                Text("HTTPS 证书速查").font(.system(size: 17, weight: .semibold))
-                HStack(spacing: 6) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(LumenStyle.secondary)
-                    TextField("输入域名或地址，如 github.com 或 host:8443", text: $input)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 13.5, design: .monospaced))
-                        .focused($focused)
-                        .onSubmit { submit() }
-                        .accessibilityLabel("域名或主机地址")
-                    if !input.isEmpty {
-                        Button {
-                            input = ""
-                            flow.inspect("")
-                            focused = true
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 13))
-                                .foregroundStyle(LumenStyle.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("清空输入")
-                    }
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 32)
-                .lumenField(focused: focused)
-                .frame(maxWidth: .infinity)
+            LookupHeader(panel: panel, command: command, input: $input,
+                         prompt: "输入域名或地址，如 github.com 或 host:8443", label: "域名或主机地址",
+                         refresh: "重新检测", loading: flow.loading, submit: submit, clear: {
+                input = ""
+                flow.submit("")
+            }) {
                 if let host = flow.result?.target.host {
                     Button("查 WHOIS") {
                         panel.present(WHOISView(panel: panel, input: host))
@@ -56,126 +23,36 @@ struct TLSInspectorView: View {
                     .buttonStyle(LumenButton(.secondary)).controlSize(.small)
                     .help("查看 \(host) 的 WHOIS 注册信息")
                 }
-                Button { submit() } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 13, weight: .medium))
-                        .frame(width: 30, height: 30)
-                }
-                .buttonStyle(LumenButton(.icon))
-                .keyboardShortcut("r", modifiers: .command)
-                .disabled(flow.loading || input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                .accessibilityLabel("重新检测")
-                .help("重新检测  ⌘R")
             }
-            .buttonStyle(.plain)
-            .lumenPageHeader()
             Divider()
-            content
-            HStack {
-                if !flow.copied.isEmpty {
-                    Label("已复制到剪贴板", systemImage: "checkmark.circle.fill")
-                        .foregroundStyle(LumenStyle.mint)
-                } else if let result = flow.result {
-                    Text("证书链共 \(result.chain.count) 级 · 握手 \(result.latencyMs) ms · 过期或自签证书同样可查看")
-                        .foregroundStyle(LumenStyle.secondary)
-                } else {
-                    Text("基于 macOS 原生 Network 与 Security 框架直接握手检测")
-                        .foregroundStyle(LumenStyle.secondary)
+            LookupResults(flow: flow, progress: "正在建立 TLS 握手并解析证书链…", retry: submit) { result in
+                heroCard(result)
+                if let leaf = result.leaf, !leaf.allSANs.isEmpty {
+                    sanCard(leaf)
                 }
-                Spacer()
-                Button { flow.copySummary() } label: {
-                    HStack(spacing: 5) {
-                        Text(flow.result != nil && flow.copied == flow.result?.summary ? "已复制" : "复制报告")
-                        Text("⌘").lumenKey()
-                        Text("↵").lumenKey()
-                    }
+                chainCard(result)
+            } empty: {
+                LookupExamples(symbol: "lock.shield.fill", tint: LumenStyle.mint,
+                               title: "输入域名速查 HTTPS / TLS 证书",
+                               subtitle: "一键查看系统信任状态、到期倒计时、TLS 协议版本、SHA-256 指纹、SAN 域名与完整证书链。",
+                               presets: ["apple.com", "github.com", "cloudflare.com"]) { host in
+                    input = host
+                    submit()
                 }
-                .buttonStyle(LumenButton(.primary))
-                .keyboardShortcut(.return, modifiers: .command)
-                .disabled(flow.result == nil)
             }
-            .lumenFooter()
+            lookupFooter(footerMessage, clipboard: clipboard, summary: flow.result?.summary, title: "复制报告")
         }
         .font(.system(size: 13))
         .modifier(PageMotion(depth: 1, panel: panel))
         .onAppear {
-            if flow.result == nil && flow.error.isEmpty,
-               !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                flow.inspect(input)
-            }
-            focused = true
+            if flow.result == nil && flow.error.isEmpty { flow.submit(input) }
         }
-        .onDisappear {
-            flow.cancel()
-        }
+        .onDisappear { flow.cancel() }
     }
 
-    private var content: some View {
-        ScrollView {
-            VStack(spacing: 12) {
-                if flow.loading && flow.result == nil {
-                    HStack(spacing: 10) {
-                        ProgressView().controlSize(.small)
-                        Text("正在建立 TLS 握手并解析证书链…")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(LumenStyle.secondary)
-                        Spacer()
-                    }
-                    .padding(18)
-                    .lumenCard()
-                } else if !flow.error.isEmpty && flow.result == nil {
-                    VStack(alignment: .leading, spacing: 12) {
-                        LumenStatusBanner(message: flow.error, kind: .error)
-                        HStack {
-                            Spacer()
-                            Button("重试") { submit() }
-                                .buttonStyle(LumenButton(.secondary)).controlSize(.small)
-                        }
-                    }
-                    .padding(16)
-                    .lumenCard()
-                } else if let result = flow.result {
-                    if !flow.error.isEmpty {
-                        LumenStatusBanner(message: flow.error, kind: .warning)
-                    }
-                    heroCard(result)
-                    if let leaf = result.leaf, !leaf.allSANs.isEmpty {
-                        sanCard(leaf)
-                    }
-                    chainCard(result)
-                } else {
-                    emptyView
-                }
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 14)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var emptyView: some View {
-        VStack(spacing: 16) {
-            LumenEmptyState(
-                symbol: "lock.shield.fill",
-                tint: LumenStyle.mint,
-                title: "输入域名速查 HTTPS / TLS 证书",
-                subtitle: "一键查看系统信任状态、到期倒计时、TLS 协议版本、SHA-256 指纹、SAN 域名与完整证书链。"
-            )
-            HStack(spacing: 8) {
-                Text("试试：")
-                    .font(.system(size: 12))
-                    .foregroundStyle(LumenStyle.secondary)
-                ForEach(Self.presets, id: \.self) { host in
-                    Button(host) {
-                        input = host
-                        submit()
-                    }
-                    .buttonStyle(LumenButton(.secondary)).controlSize(.small)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 48)
+    private var footerMessage: String {
+        guard let result = flow.result else { return "基于 macOS 原生 Network 与 Security 框架直接握手检测" }
+        return "证书链共 \(result.chain.count) 级 · 握手 \(result.latencyMs) ms · 过期或自签证书同样可查看"
     }
 
     private func heroCard(_ result: TLSInspectionResult) -> some View {
@@ -219,7 +96,7 @@ struct TLSInspectorView: View {
                             .textSelection(.enabled)
                     }
                     Spacer(minLength: 8)
-                    copyButton(value: leaf.sha256Fingerprint, label: "复制 SHA-256 指纹")
+                    LookupCopyButton(clipboard: clipboard, value: leaf.sha256Fingerprint, label: "复制 SHA-256 指纹")
                 }
 
                 if let trustError = result.trustError, !trustError.isEmpty, !result.trusted {
@@ -230,14 +107,14 @@ struct TLSInspectorView: View {
 
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)],
                           alignment: .leading, spacing: 12) {
-                    metaCell(icon: "checkmark.seal", title: "签发机构 (Issuer)",
-                             value: leaf.issuerDisplay.isEmpty ? "—" : leaf.issuerDisplay)
-                    metaCell(icon: "key.fill", title: "公钥与算法",
-                             value: leaf.keyDescription.isEmpty ? "—" : leaf.keyDescription)
-                    metaCell(icon: "calendar.badge.clock", title: "生效时间",
-                             value: leaf.notBefore.map(TLSInspectionResult.formatDate) ?? "—")
-                    metaCell(icon: "hourglass", title: "到期时间",
-                             value: expiryText(leaf, at: result.inspectedAt),
+                    LookupMetaCell(icon: "checkmark.seal", title: "签发机构 (Issuer)",
+                                   value: leaf.issuerDisplay.isEmpty ? "—" : leaf.issuerDisplay)
+                    LookupMetaCell(icon: "key.fill", title: "公钥与算法",
+                                   value: leaf.keyDescription.isEmpty ? "—" : leaf.keyDescription)
+                    LookupMetaCell(icon: "calendar.badge.clock", title: "生效时间",
+                                   value: leaf.notBefore.map(TLSInspectionResult.formatDate) ?? "—")
+                    LookupMetaCell(icon: "hourglass", title: "到期时间",
+                                   value: expiryText(leaf, at: result.inspectedAt),
                              tint: result.health == .healthy ? LumenStyle.ink : tint)
                 }
 
@@ -285,34 +162,10 @@ struct TLSInspectorView: View {
                     }
                     .buttonStyle(LumenButton(.secondary)).controlSize(.small)
                 }
-                Button("复制全部") { flow.copy(all.joined(separator: "\n")) }
+                Button("复制全部") { clipboard.copy(all.joined(separator: "\n")) }
                     .buttonStyle(LumenButton(.secondary)).controlSize(.small)
             }
-            LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 6)], alignment: .leading, spacing: 6) {
-                ForEach(visible, id: \.self) { name in
-                    Button { flow.copy(name) } label: {
-                        HStack(spacing: 5) {
-                            Text(verbatim: name)
-                                .font(.system(size: 11.5, design: .monospaced))
-                                .foregroundStyle(LumenStyle.ink)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer(minLength: 0)
-                            if flow.copied == name {
-                                Image(systemName: "checkmark")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(LumenStyle.mint)
-                            }
-                        }
-                        .padding(.horizontal, 8).padding(.vertical, 4.5)
-                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(flow.copied == name ? LumenStyle.mint.opacity(0.5) : Color.primary.opacity(0.1), lineWidth: 0.6))
-                    }
-                    .buttonStyle(.plain)
-                    .help("点击复制 \(name)")
-                }
-            }
+            LookupNameGrid(clipboard: clipboard, names: visible, minimum: 150)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
@@ -380,7 +233,7 @@ struct TLSInspectorView: View {
 
     private func submit() {
         showAllSANs = false
-        flow.inspect(input)
+        flow.submit(input)
     }
 
     private func expiryText(_ leaf: TLSCertificateSummary, at now: Date) -> String {
@@ -405,41 +258,5 @@ struct TLSInspectorView: View {
         case .expiringSoon: "exclamationmark.shield.fill"
         case .untrusted, .expired: "xmark.shield.fill"
         }
-    }
-
-    private func metaCell(icon: String, title: String, value: String, tint: Color = LumenStyle.ink) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Label(title, systemImage: icon)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(LumenStyle.secondary)
-            Text(verbatim: value)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(tint)
-                .lineLimit(2)
-                .textSelection(.enabled)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func copyButton(value: String, label: String) -> some View {
-        let isCopied = flow.copied == value
-        return Button { flow.copy(value) } label: {
-            Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(isCopied ? LumenStyle.mint : LumenStyle.ink)
-                .frame(width: 30, height: 30)
-        }
-        .buttonStyle(LumenButton(.icon))
-        .accessibilityLabel(label)
-        .help(isCopied ? "已复制" : label)
-    }
-}
-
-extension TLSInspectorView: PanelPage {
-    var pageTitle: String { "HTTPS 证书速查" }
-
-    func show(restoring: NSView?, opening: Bool) {
-        panel.displayTool(self, restoring: restoring)
-        panel.restoreInputFocus()
     }
 }

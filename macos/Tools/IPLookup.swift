@@ -709,24 +709,23 @@ actor IPLookupService {
 final class IPLookupFlow {
     private let service: IPLookupService
     private let localProvider: @Sendable () -> [LocalIPAddress]
-    private let board: NSPasteboard
+    let clipboard: LookupClipboard
     private(set) var localAddresses: [LocalIPAddress] = []
     private(set) var info: IPGeoInfo?
     private(set) var loading = false
     private(set) var error = ""
     private(set) var validationHint = ""
     private(set) var waitingForCompleteInput = false
-    private(set) var copied = ""
+    var copied: String { clipboard.copied }
     private var currentQuery = IPAddressInput.Parsed.empty
     @ObservationIgnored private var task: Task<Void, Never>?
-    @ObservationIgnored private var copyReset: Task<Void, Never>?
 
     init(service: IPLookupService = .shared,
          localProvider: @escaping @Sendable () -> [LocalIPAddress] = LocalNetworkInspector.addresses,
          board: NSPasteboard = .general) {
         self.service = service
         self.localProvider = localProvider
-        self.board = board
+        clipboard = LookupClipboard(board: board)
     }
 
     var primaryLocalIP: LocalIPAddress? { localAddresses.first }
@@ -785,36 +784,16 @@ final class IPLookupFlow {
 
     func reset() {
         cancel()
-        copyReset?.cancel()
-        copyReset = nil
+        clipboard.reset()
         currentQuery = .empty
         info = nil
         error = ""
-        copied = ""
-    }
-
-    @discardableResult
-    func copy(_ value: String) -> Bool {
-        guard !value.isEmpty else { return false }
-        board.clearContents()
-        let ok = board.setString(value, forType: .string)
-        if ok {
-            copied = value
-            copyReset?.cancel()
-            copyReset = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(1.8)) } catch { return }
-                if !Task.isCancelled, self?.copied == value { self?.copied = "" }
-            }
-        } else {
-            NSSound.beep()
-        }
-        return ok
     }
 
     @discardableResult
     func copySummary() -> Bool {
         guard let info else { return false }
-        return copy(info.summary)
+        return clipboard.copy(info.summary)
     }
 
     private func startLookup(target: String?, forceRefresh: Bool) {
