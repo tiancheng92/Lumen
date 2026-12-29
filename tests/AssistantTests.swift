@@ -82,16 +82,13 @@ private func testAssistantParser() throws {
 
 private func testAssistantClient(_ config: AssistantConfig, session: URLSession) async throws {
     for host in ["127.0.0.1", "localhost", "[::1]"] {
-        _ = try AssistantModelClient.baseURL("http://\(host):8000/v1", allowRemote: false)
-    }
-    for url in ["http://10.0.0.1", "https://example.org", "http://127.0.0.1.example.org", "https://192.168.1.1"] {
-        assistantRejects { _ = try AssistantModelClient.baseURL(url, allowRemote: false) }
+        _ = try ModelClient.baseURL("http://\(host):8000/v1")
     }
     for url in ["http://example.org", "https://user@localhost", "http://localhost:0", "http://localhost:65536",
                 "http://localhost?q=1", "https://%6cocalhost", "https://localhost#f", "http://localhost\n"] {
-        assistantRejects { _ = try AssistantModelClient.baseURL(url, allowRemote: true) }
+        assistantRejects { _ = try ModelClient.baseURL(url) }
     }
-    _ = try AssistantModelClient.baseURL("https://example.org/v1", allowRemote: true)
+    _ = try ModelClient.baseURL("https://example.org/v1")
     let secret = UUID().uuidString
     let client = try AssistantModelClient(config: config, key: secret, session: session)
     let messages = [AssistantMessage(.user, "测试")]
@@ -281,14 +278,17 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     expectEqual(try store.assistantConfig(), AssistantConfig())
     expectEqual(try store.get("assistant_hotkey"), "")
     try store.saveModel(url: "https://translation.invalid", name: "translation", key: "translation-secret")
-    try store.saveAssistantModel(url: AssistantConfig().modelURL, name: "local", key: "assistant-secret", allowRemote: false)
+    let sourceID = try store.saveSource(id: nil, title: "oMLX", url: AssistantConfig().modelURL, model: "local",
+                                      models: [], key: "assistant-secret")
+    try store.selectModel(try store.modelSources().first { $0.id == sourceID }!.choices.first, for: .assistant)
     expectEqual(try store.assistantModelKey(), "assistant-secret")
     expectEqual(try store.modelKey(), "translation-secret")
     let cipher = try store.get("assistant_model_key")
     precondition(!cipher.contains("assistant-secret") && Data(base64Encoded: cipher) != nil)
     try store.set("assistant_model_url", "http://localhost:9000/v1")
     assistantRejects { _ = try store.assistantModelKey() }
-    try store.saveAssistantModel(url: AssistantConfig().modelURL, name: "local", key: "", allowRemote: false)
+    try store.set("assistant_model_url", AssistantConfig().modelURL)
+    try store.saveSource(id: sourceID, title: "oMLX", url: AssistantConfig().modelURL, model: "local", models: [], key: "")
     expectEqual(try store.assistantModelKey(), "")
     expectEqual(try AssistantConfig.parseVocab("Redis,redis，GitHub\n Xcode"), ["Redis", "GitHub", "Xcode"])
     for raw in ["key\0value", String(repeating: "a", count: 65), String(repeating: "a,", count: 2500)] {
@@ -319,6 +319,7 @@ private func testAssistantClient(_ config: AssistantConfig, session: URLSession)
     for name in ["谷歌浏览器", "chrome", "gOoGle chrOME", "浏览器", "gg"] {
         expectEqual(AssistantTools.matches(name, apps: [app], options: [app.path: .init(aliases: "gg")]), [app])
     }
+    try testModelSources(directory.appendingPathComponent("sources"))
     try testAssistantVision()
     try testAssistantAX()
     try testAssistantParser()
@@ -437,4 +438,42 @@ private func testAssistantAX() throws {
     expectEqual((content.last?["image_url"] as? [String: String])?["url"], "data:image/jpeg;base64,AQID")
     image.releaseImage()
     precondition(!image.hasImage)
+}
+
+private func testModelSources(_ directory: URL) throws {
+    let store = try Store(directory: directory)
+    let endpoint = "https://api.deepseek.com"
+    try store.saveModel(url: endpoint, name: "deepseek-flash", key: "old")
+    expectEqual(try store.selectedModel(.translation)?.displayName, "deepseek/deepseek-flash")
+    expectEqual(try store.selectedModel(.assistant), nil)
+    let localURL = "http://127.0.0.1:10086/v1"
+    let id = try store.saveSource(id: nil, title: "oMLX", url: localURL, model: "deepseek-flash",
+                                  models: ["qwen", "deepseek-flash", "qwen"], key: "new")
+    let sources = try store.modelSources()
+    expectEqual(sources.flatMap(\.choices).map(\.displayName), ["deepseek/deepseek-flash", "oMLX/deepseek-flash", "oMLX/qwen"])
+    assistantRejects {
+        try store.saveSource(id: nil, title: "DeepSeek", url: endpoint, model: "flash", models: [], key: "")
+    }
+    let local = sources[1]
+    try store.selectModel(local.choices[1], for: .translation)
+    try store.selectModel(sources[0].choices[0], for: .assistant)
+    let reopened = try Store(directory: directory)
+    expectEqual(try reopened.assistantConfig().displayName, "deepseek/deepseek-flash")
+    expectEqual(try reopened.assistantModelKey(), "old")
+    expectEqual(try reopened.selectedModel(.translation)?.displayName, "oMLX/qwen")
+    let request = try reopened.translationClient().request(instruction: "test", text: "text", purpose: .translation)
+    let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+    expectEqual(body["model"] as? String, "qwen")
+    expectEqual(request.url?.absoluteString, localURL + "/chat/completions")
+    expectEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer new")
+    try store.saveSource(id: "model", title: "云端", url: endpoint, model: "deepseek-flash", models: [], key: "rotated")
+    expectEqual(try store.assistantModelKey(), "rotated")
+    expectEqual(try store.assistantConfig().displayName, "云端/deepseek-flash")
+    try store.saveSource(id: "model", title: "云端", url: "https://changed.invalid", model: "m", models: [], key: "")
+    expectEqual(try store.selectedModel(.assistant), nil)
+    expectEqual(try store.assistantModelKey(), "")
+    try store.removeSource(id: id)
+    expectEqual(try store.selectedModel(.translation), nil)
+    assistantRejects { _ = try store.sourceKey(local) }
+    expectEqual(try store.modelSources().count, 1)
 }

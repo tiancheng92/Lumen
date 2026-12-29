@@ -122,7 +122,7 @@ struct TranslationView: View {
             do {
                 let store = panel.launcher.store
                 languages = try TranslationLanguages(rawValue: store.get("translation_languages"))
-                model = try store.get("model_name")
+                model = try store.selectedModel(.translation)?.displayName ?? ""
                 if firstVisit && !model.isEmpty && !input.isEmpty { translate() }
             } catch { self.error = error.localizedDescription }
         }
@@ -236,7 +236,10 @@ struct TranslationView: View {
         reset()
         do {
             let store = panel.launcher.store
-            let client = try ModelClient(url: store.get("model_url"), name: model, key: store.modelKey())
+            guard try store.selectedModel(.translation)?.displayName == model else {
+                throw LumenError("翻译模型已更改，请重新打开翻译。")
+            }
+            let client = try store.translationClient()
             let instruction = TranslationLanguages.instruction(source: source, target: language)
             request = Task { [input] in
                 do {

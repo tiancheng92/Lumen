@@ -50,7 +50,6 @@ struct TranslationSettings: View {
     @State private var first = ""
     @State private var second = ""
     @State private var saved = ""
-    @State private var model = ""
     @State private var error = ""
 
     var body: some View {
@@ -105,22 +104,12 @@ struct TranslationSettings: View {
                 title: "翻译模型",
                 footer: "翻译时只将文字发送给模型，可能产生费用。画框翻译的截图保留在本机。"
             ) {
-                HStack(spacing: 12) {
-                    Label(model.isEmpty ? "尚未配置大模型" : model, systemImage: "cpu")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(model.isEmpty ? LumenStyle.secondary : LumenStyle.ink)
-                        .lineLimit(1).truncationMode(.middle)
-                    Spacer()
-                    Button("大模型设置…", action: configureModel)
-                        .buttonStyle(LumenButton(.secondary)).controlSize(.small)
-                }
-                .frame(minHeight: SettingsLayout.compactRowHeight + 6)
+                ModelSelectionView(store: store, usage: .translation, configure: configureModel)
             }
         }
         .font(.system(size: 13))
         .onAppear {
             do {
-                model = try store.get("model_name")
                 saved = try store.get("translation_languages")
                 if let languages = TranslationLanguages(rawValue: saved) {
                     first = languages.first

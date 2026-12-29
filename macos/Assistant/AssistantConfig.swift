@@ -19,7 +19,8 @@ struct AssistantConfig: Equatable, Sendable {
     var enabled = false
     var modelURL = "http://127.0.0.1:10086/v1"
     var modelName = ""
-    var allowRemote = false
+    var sourceName = ""
+    var displayName: String { sourceName.isEmpty ? modelName : sourceName + "/" + modelName }
     var reasoningEffort = AssistantReasoningEffort.none
     var voiceEnabled = true
     var speechLocale = "zh_CN"
@@ -43,6 +44,6 @@ struct AssistantConfig: Equatable, Sendable {
             throw LumenError("请检查助手的步数限制和语音语言。")
         }
         _ = try Self.parseVocab(customVocab.joined(separator: "\n"))
-        _ = try AssistantModelClient.baseURL(modelURL, allowRemote: allowRemote)
+        _ = try ModelClient.baseURL(modelURL)
     }
 }

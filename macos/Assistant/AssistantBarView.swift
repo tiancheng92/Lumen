@@ -14,7 +14,7 @@ struct AssistantBarView: View {
                 card.padding(.horizontal, 16).padding(.top, 16).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             HStack(spacing: 8) {
-                mark
+                mark.help(engine.config.displayName)
                 LumenSegments(selection: engine.mode, spacing: 1) { group in
                     ForEach(AssistantMode.allCases, id: \.self) { mode in
                         Button(mode.title) { engine.select(mode) }
@@ -129,6 +129,7 @@ struct AssistantBarView: View {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
                     Label(result.mode.title, systemImage: "sparkles").font(.headline)
+                    Text(verbatim: engine.config.displayName).font(.caption).lineLimit(1).truncationMode(.middle)
                     Spacer()
                     Button("复制") {
                         let board = NSPasteboard.general

@@ -135,8 +135,8 @@ func testModelClient() async throws {
         ("https://api.deepseek.com", ["/models"], [.standard]),
         ("https://api.openai.com/v1", ["/v1/models"], [.standard]),
         ("https://example.org/a%20b/v1", ["/a%20b/v1/models"], [.standard]),
-        ("http://localhost:11434", [catalog + "/user", catalog, "/models"], [.user, .publicCatalog, .standard]),
-        ("http://127.0.0.1:8888/v1", [catalog + "/user", catalog, "/v1/models"], [.user, .publicCatalog, .standard]),
+        ("http://localhost:11434", ["/models"], [.standard]),
+        ("http://127.0.0.1:8888/v1", ["/v1/models"], [.standard]),
         ("https://example.org/api/v1", [catalog + "/user", catalog], [.user, .publicCatalog]),
         ("https://example.org/org/api/v1", ["/org" + catalog + "/user", "/org" + catalog], [.user, .publicCatalog])
     ]

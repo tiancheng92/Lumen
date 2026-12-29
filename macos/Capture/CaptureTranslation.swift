@@ -27,9 +27,7 @@ struct CaptureTranslation: Sendable {
             throw LumenError("请在「设置 → 翻译」中保存常用语言。")
         }
         target = pair.first
-        let model = try store.get("model_name")
-        guard !model.isEmpty else { throw LumenError("请先在「设置 → 大模型」中配置翻译模型。") }
-        client = try ModelClient(url: store.get("model_url"), name: model, key: store.modelKey())
+        client = try store.translationClient()
     }
 
     static func recognize(_ image: CGImage) async throws -> [Block] {

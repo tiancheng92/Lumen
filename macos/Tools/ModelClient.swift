@@ -19,7 +19,8 @@ struct ModelClient: Sendable {
 
     static func baseURL(_ url: String) throws -> URL {
         let address = url.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard var parts = URLComponents(string: address, encodingInvalidCharacters: false),
+        guard url.rangeOfCharacter(from: .controlCharacters) == nil,
+              var parts = URLComponents(string: address, encodingInvalidCharacters: false),
               let host = parts.percentEncodedHost?.lowercased(), !host.isEmpty, !host.contains("%"),
               let scheme = parts.scheme?.lowercased(),
               parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
@@ -60,7 +61,8 @@ struct ModelClient: Sendable {
         let official = ["api.openai.com", "api.deepseek.com"].contains(base.host()?.lowercased() ?? "")
         let standard = base.appending(path: "models")
         var routes: [(URL, ListSource)] = []
-        if !official && (path.isEmpty || path == "/v1" || path.hasSuffix("/api/v1")) {
+        let local = ["localhost", "127.0.0.1", "[::1]"].contains(base.host()?.lowercased() ?? "")
+        if !official && !local && (path.isEmpty || path == "/v1" || path.hasSuffix("/api/v1")) {
             let catalog = path.hasSuffix("/api/v1")
                 ? standard : base.deletingLastPathComponent().appending(path: "api/v1/models")
             routes = [(catalog.appending(path: "user"), .user), (catalog, .publicCatalog)]

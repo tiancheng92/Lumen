@@ -193,31 +193,13 @@ struct AssistantModelClient: Sendable {
     private let key: String
     private let effort: AssistantReasoningEffort
 
-    static func baseURL(_ address: String, allowRemote: Bool) throws -> URL {
-        guard address.rangeOfCharacter(from: .controlCharacters) == nil,
-              let parts = URLComponents(string: address.trimmingCharacters(in: .whitespaces), encodingInvalidCharacters: false),
-              let host = parts.percentEncodedHost?.lowercased(), !host.isEmpty, !host.contains("%") else {
-            throw LumenError("请填写有效的桌面助手服务地址。")
-        }
-        guard allowRemote || ["localhost", "127.0.0.1", "[::1]"].contains(host) else {
-            throw LumenError("桌面助手默认仅允许连接本机模型服务。如需连接远程 HTTPS 服务，请在「设置 → 桌面助手」中明确开启。")
-        }
-        return try ModelClient.baseURL(address)
-    }
-
     init(config: AssistantConfig, key: String, session: URLSession = network) throws {
-        url = try Self.baseURL(config.modelURL, allowRemote: config.allowRemote)
+        url = try ModelClient.baseURL(config.modelURL)
         name = config.modelName.trimmingCharacters(in: .whitespaces)
         guard name.rangeOfCharacter(from: .controlCharacters) == nil else { throw LumenError("模型名称含有无效字符。") }
         self.key = try ModelClient.validatedKey(key)
         effort = config.reasoningEffort
         self.session = session
-    }
-
-    func models() async throws -> [String] {
-        let request = ModelClient.authorizedRequest(url.appending(path: "models"), key: key)
-        let (data, code) = try await ModelClient.send(request, session: session, limit: 64 * 1024)
-        return try ModelClient.parseModels(data, status: code)
     }
 
     func request(_ messages: [AssistantMessage], mode: AssistantMode, tools: [AssistantToolSchema],

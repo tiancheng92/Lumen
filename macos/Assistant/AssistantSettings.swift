@@ -14,18 +14,8 @@ struct AssistantSettings<ShortcutRow: View>: View {
     let register: (Shortcut?, LauncherKey) throws -> Void
     let shortcut: ShortcutRow
     private var engine: AssistantEngine { launcher.assistant }
-    @State private var address = ""
-    @State private var name = ""
-    @State private var key = ""
-    @State private var stored = false
-    @State private var remote = false
-    @State private var warning = false
-    @State private var models: [String] = []
-    @State private var picking = false
     @State private var vocab = ""
     @State private var error: String?
-    @State private var status = ""
-    @State private var request: Task<Void, Never>?
     @State private var speech: AssistantSpeechAvailability = .unsupportedOS
     @State private var progress: Progress?
     @State private var download: Task<Void, Never>?
@@ -71,75 +61,23 @@ struct AssistantSettings<ShortcutRow: View>: View {
         }
         .onAppear {
             let config = engine.config
-            address = config.modelURL
-            name = config.modelName
-            remote = config.allowRemote
-            stored = (try? launcher.store.get("assistant_model_key").isEmpty) == false
             vocab = config.customVocab.joined(separator: "\n")
             refreshPermissions()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in refreshPermissions() }
         .task(id: engine.config.speechLocale) { await refreshSpeech() }
-        .onDisappear { cancelRequest(); download?.cancel(); progress?.cancel(); key = "" }
+        .onDisappear { download?.cancel(); progress?.cancel() }
     }
 
     private var modelCard: some View {
-        SettingsSection(title: "独立模型服务", footer: "与翻译模型分开配置。更换地址需重新填写密钥。测试连接仅发送一条固定短消息。") {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    ForEach(["oMLX", "Ollama", "LM Studio"], id: \.self) { preset in
-                        let port = preset == "oMLX" ? "10086" : preset == "Ollama" ? "11434" : "1234"
-                        Button(preset) { changeAddress("http://127.0.0.1:\(port)/v1") }
-                            .buttonStyle(LumenButton(.secondary)).help("127.0.0.1:" + port)
-                    }
-                }
-                LabeledContent("接口地址") {
-                    TextField("http://127.0.0.1:10086/v1", text: Binding(get: { address }, set: changeAddress))
-                        .textFieldStyle(.plain).padding(8).lumenField().accessibilityLabel("助手接口地址")
-                }
-                LabeledContent("API Key") {
-                    SecureField(stored ? "密钥已保存，留空继续使用" : "无鉴权的本机服务可留空", text: $key)
-                        .textFieldStyle(.plain).padding(8).lumenField().accessibilityLabel("助手 API Key")
-                        .onChange(of: key) { cancelRequest(); models = [] }
-                    if stored {
-                        Button("移除") { stored = false; key = ""; cancelRequest(); status = "保存后移除密钥" }
-                    }
-                }
-                LabeledContent("模型名称") {
-                    TextField("选择模型或输入模型 ID", text: $name)
-                        .textFieldStyle(.plain).padding(8).lumenField().accessibilityLabel("助手模型名称")
-                        .onChange(of: name) { cancelRequest() }
-                    Button("选择") { picking = true }.disabled(models.isEmpty)
-                        .popover(isPresented: $picking) { ModelPicker(models: models, name: $name, picking: $picking) }
-                    Button("刷新") { connect(list: true) }.disabled(request != nil)
-                }
-                Toggle("允许连接远程 HTTPS 服务", isOn: Binding(get: { remote }, set: { enabled in
-                    cancelRequest()
-                    if enabled { warning = true } else { remote = false }
-                })).toggleStyle(.switch)
-                    .alert("允许将桌面观测数据发送到远程服务？", isPresented: $warning) {
-                        Button("取消", role: .cancel) {}
-                        Button("允许远程 HTTPS", role: .destructive) { remote = true }
-                    } message: { Text("开启后，指令、窗口标题、控件文本与截图可能离开本机。请仅连接可信服务。") }
-                if engine.config.allowRemote {
-                    settingsNotice("已保存的配置允许远程 HTTPS。更改地址或关闭远程连接后，请保存配置。")
-                }
-                HStack {
-                    if request != nil { ProgressView().controlSize(.small) }
-                    Text(verbatim: status).font(.caption).foregroundStyle(LumenStyle.secondary)
-                    Spacer()
-                    Button(request == nil ? "测试连接" : "取消") {
-                        if request == nil { connect(list: name.isEmpty) } else { cancelRequest() }
-                    }.buttonStyle(LumenButton(.secondary))
-                    Button("保存配置", action: saveModel).buttonStyle(LumenButton(.primary)).disabled(request != nil)
-                }
-                Divider()
-                Picker("推理强度", selection: setting(\.reasoningEffort)) {
-                    Text("关闭思考 · 推荐").tag(AssistantReasoningEffort.none)
-                    Text("轻度思考").tag(AssistantReasoningEffort.low)
-                }.pickerStyle(.segmented)
-                Text("本机实测关闭思考响应更快，视觉定位更准确。").font(.caption).foregroundStyle(LumenStyle.secondary)
-            }.padding(.vertical, 14)
+        SettingsSection(title: "助手模型", footer: "使用支持工具调用的模型。看屏需支持图像输入，指令和观察结果会发送给所选来源。") {
+            ModelSelectionView(store: launcher.store, usage: .assistant, configure: { launcher.showSettings(.model) },
+                               changed: engine.reloadSettings)
+            Divider()
+            Picker("推理强度", selection: setting(\.reasoningEffort)) {
+                Text("关闭思考 · 推荐").tag(AssistantReasoningEffort.none)
+                Text("轻度思考").tag(AssistantReasoningEffort.low)
+            }.pickerStyle(.segmented).padding(.vertical, 14)
         }
     }
 
@@ -215,66 +153,5 @@ struct AssistantSettings<ShortcutRow: View>: View {
                 try register(key, .assistant)
             } else { try register(nil, .assistant) }
         } catch { self.error = error.localizedDescription }
-    }
-
-    private func changeAddress(_ url: String) {
-        guard address != url else { return }
-        cancelRequest()
-        address = url
-        key = ""
-        stored = false
-        models = []
-    }
-
-    private func credential() throws -> String {
-        if key.isEmpty && stored && address == engine.config.modelURL {
-            guard try launcher.store.get("assistant_model_url") == address else { throw LumenError("请重新打开设置。") }
-            return try launcher.store.assistantModelKey()
-        }
-        return key
-    }
-
-    private func cancelRequest() {
-        request?.cancel()
-        request = nil
-        status = ""
-    }
-
-    private func connect(list: Bool) {
-        cancelRequest()
-        request = Task {
-            defer { if !Task.isCancelled { request = nil } }
-            do {
-                var config = engine.config
-                config.modelURL = address
-                config.modelName = name
-                config.allowRemote = remote
-                let client = try AssistantModelClient(config: config, key: credential())
-                if list {
-                    let ids = try await client.models()
-                    try Task.checkCancellation()
-                    models = ids
-                    status = "找到 \(ids.count) 个模型"
-                    picking = !ids.isEmpty
-                } else {
-                    _ = try await client.complete([AssistantMessage(.user, "请回答 OK")], mode: .ask, tools: [], choice: .none, test: true)
-                    try Task.checkCancellation()
-                    status = "连接成功"
-                }
-            } catch { if !Task.isCancelled { status = error.localizedDescription } }
-        }
-    }
-
-    private func saveModel() {
-        do {
-            let secret = try credential()
-            try launcher.store.saveAssistantModel(url: address, name: name, key: secret, allowRemote: remote)
-            try engine.reloadSettings()
-            address = engine.config.modelURL
-            name = engine.config.modelName
-            key = ""
-            stored = !secret.isEmpty
-            status = "配置已保存"
-        } catch { status = error.localizedDescription }
     }
 }

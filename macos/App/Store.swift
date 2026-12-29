@@ -205,11 +205,16 @@ final class Store {
             "model_url": "https://api.openai.com/v1",
             "model_name": "",
             "model_key": "",
+            "model_source_ids": "",
+            "model_source_name": "",
+            "model_models": "",
+            "translation_model_source": ModelSource.original,
+            "translation_model_name": "",
+            "assistant_model_source": "",
             "assistant_enabled": "0",
             "assistant_model_url": AssistantConfig().modelURL,
             "assistant_model_name": "",
             "assistant_model_key": "",
-            "assistant_allow_remote": "0",
             "assistant_reasoning_effort": "none",
             "assistant_voice_enabled": "1",
             "assistant_speech_locale": "zh_CN",
@@ -1021,6 +1026,143 @@ final class Store {
         try saveWebSession(session, account: "steam")
     }
 
+    private func sourceIDs() throws -> [String] {
+        let ids = try get("model_source_ids").split(separator: ",").map(String.init)
+        guard ids.allSatisfy({ UUID(uuidString: $0) != nil }), Set(ids).count == ids.count else {
+            throw LumenError("模型来源列表无效。")
+        }
+        return ids
+    }
+
+    func modelSources() throws -> [ModelSource] {
+        try ([ModelSource.original] + sourceIDs()).compactMap { id in
+            let model = try get(id + "_name")
+            let url = try get(id + "_url")
+            let label = try get(id + "_source_name")
+            let hasKey = try !get(id + "_key").isEmpty
+            if id == ModelSource.original && model.isEmpty && !hasKey && label.isEmpty { return nil }
+            let models = try get(id + "_models").split(separator: "\n").map(String.init)
+            return ModelSource(id: id, title: label.isEmpty ? ModelSource.suggestedName(url) : label,
+                               url: url, model: model, models: models, hasKey: hasKey)
+        }
+    }
+
+    func sourceKey(_ source: ModelSource) throws -> String {
+        guard try modelSources().contains(where: { $0.id == source.id && $0.url == source.url }) else {
+            throw LumenError("来源配置已更改，请重新选择。")
+        }
+        if source.id == ModelSource.original { return try modelKey() }
+        let stored = try get(source.id + "_key")
+        if stored.isEmpty { return "" }
+        guard let secret = try localKey(source.id), let payload = Data(base64Encoded: stored),
+              let plain = try? open(payload, key: secret, context: Data(source.url.utf8)),
+              let value = String(data: plain, encoding: .utf8) else { throw LumenError("无法解密此来源的密钥。") }
+        return value
+    }
+
+    func selectedModel(_ usage: ModelUsage) throws -> ModelChoice? {
+        let type = usage == .assistant ? "assistant" : "translation"
+        let id = try get(type + "_model_source")
+        guard !id.isEmpty, let source = try modelSources().first(where: { $0.id == id }) else { return nil }
+        let saved = try get(type + "_model_name")
+        let model = saved.isEmpty && usage == .translation ? source.model : saved
+        return model.isEmpty ? nil : ModelChoice(source: source.id, title: source.title, model: model)
+    }
+
+    func translationClient() throws -> ModelClient {
+        guard let choice = try selectedModel(.translation),
+              let source = try modelSources().first(where: { $0.id == choice.source }) else {
+            throw LumenError("请在「设置 → 翻译」选择翻译模型。")
+        }
+        return try ModelClient(url: source.url, name: choice.model, key: sourceKey(source))
+    }
+
+    func selectModel(_ choice: ModelChoice?, for usage: ModelUsage) throws {
+        try transaction {
+            let source = try modelSources().first { $0.id == choice?.source }
+            if let choice, source?.choices.contains(choice) != true { throw LumenError("请选择有效的来源和模型。") }
+            if usage == .assistant {
+                let key = try source.map(sourceKey) ?? ""
+                try set("assistant_model_source", choice?.source ?? "")
+                try writeAssistantModel(url: source?.url ?? AssistantConfig().modelURL, name: choice?.model ?? "", key: key)
+            } else {
+                try set("translation_model_source", choice?.source ?? "")
+                try set("translation_model_name", choice?.model ?? "")
+            }
+        }
+    }
+
+    @discardableResult
+    func saveSource(id: String?, title: String, url: String, model: String, models: [String], key: String,
+                    replacingLegacy: Bool = false) throws -> String {
+        let label = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty, label.count <= 64, !label.contains("/"), label.rangeOfCharacter(from: .controlCharacters) == nil
+        else { throw LumenError("来源名称应为 1 至 64 个字符，不能包含斜杠或控制字符。") }
+        let url = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        _ = try ModelClient(url: url, name: model, key: key)
+        let key = try ModelClient.validatedKey(key)
+        let existing = try modelSources()
+        if let id, !existing.contains(where: { $0.id == id }) { throw LumenError("该来源已被删除。") }
+        guard !existing.contains(where: { $0.id != id && $0.title.caseInsensitiveCompare(label) == .orderedSame }) else {
+            throw LumenError("来源名称已存在，请使用其他名称。")
+        }
+        let source = id ?? (existing.contains { $0.id == ModelSource.original } ? UUID().uuidString : ModelSource.original)
+        try transaction {
+            if source == ModelSource.original {
+                if replacingLegacy {
+                    guard try hasLegacyModelKey() else { throw LumenError("配置已更改，请重新打开大模型设置。") }
+                } else { _ = try modelKey() }
+            } else if id == nil {
+                try set("model_source_ids", (try sourceIDs() + [source]).joined(separator: ","))
+                for suffix in ["_url", "_key", "_name", "_source_name", "_models"] {
+                    try run("INSERT INTO settings(key, value) VALUES(?, '')", [source + suffix])
+                }
+            }
+            let previousURL = try get(source + "_url")
+            let stored = key.isEmpty ? "" : try seal(Data(key.utf8), key: writingKey(source), context: url).base64EncodedString()
+            try set(source + "_source_name", label)
+            try set(source + "_url", url)
+            try set(source + "_key", stored)
+            try set(source + "_name", model)
+            try set(source + "_models", models.filter { $0.rangeOfCharacter(from: .controlCharacters) == nil }.joined(separator: "\n"))
+            if try get("assistant_model_source") == source {
+                // A new destination needs an explicit assistant selection before it can receive desktop data.
+                if previousURL != url { try clearAssistantSource() }
+                else { try writeAssistantModel(url: url, name: get("assistant_model_name"), key: key) }
+            }
+            if try get("translation_model_source") == source, previousURL != url {
+                try set("translation_model_name", "")
+            }
+        }
+        return source
+    }
+
+    private func clearAssistantSource() throws {
+        try set("assistant_model_source", "")
+        try writeAssistantModel(url: AssistantConfig().modelURL, name: "", key: "")
+    }
+
+    func removeSource(id: String) throws {
+        guard try modelSources().contains(where: { $0.id == id }) else { throw LumenError("该来源不存在。") }
+        try transaction {
+            if try get("assistant_model_source") == id { try clearAssistantSource() }
+            if try get("translation_model_source") == id {
+                try set("translation_model_source", "")
+                try set("translation_model_name", "")
+            }
+            if id == ModelSource.original {
+                try set("model_url", "https://api.openai.com/v1")
+                for suffix in ["_key", "_name", "_source_name", "_models"] { try set(id + suffix, "") }
+            } else {
+                try set("model_source_ids", try sourceIDs().filter { $0 != id }.joined(separator: ","))
+                for suffix in ["_url", "_key", "_name", "_source_name", "_models"] {
+                    try run("DELETE FROM settings WHERE key=?", [id + suffix])
+                }
+                try run("DELETE FROM local_keys WHERE account=?", [id])
+            }
+        }
+    }
     func assistantModelKey() throws -> String {
         let stored = try get("assistant_model_key")
         guard !stored.isEmpty else { return "" }
@@ -1033,20 +1175,12 @@ final class Store {
         return value
     }
 
-    func saveAssistantModel(url: String, name: String, key: String, allowRemote: Bool) throws {
-        let url = url.trimmingCharacters(in: .whitespaces)
-        let name = name.trimmingCharacters(in: .whitespaces)
-        _ = try AssistantModelClient.baseURL(url, allowRemote: allowRemote)
-        _ = try ModelClient(url: url, name: name, key: key)
-        let key = try ModelClient.validatedKey(key)
-        try transaction {
-            let stored = key.isEmpty ? "" : try seal(Data(key.utf8), key: writingKey("assistant_model"),
-                                                       context: url).base64EncodedString()
-            try set("assistant_allow_remote", allowRemote ? "1" : "0")
-            try set("assistant_model_url", url)
-            try set("assistant_model_name", name)
-            try set("assistant_model_key", stored)
-        }
+    private func writeAssistantModel(url: String, name: String, key: String) throws {
+        let stored = key.isEmpty ? "" : try seal(Data(key.utf8), key: writingKey("assistant_model"),
+                                                   context: url).base64EncodedString()
+        try set("assistant_model_url", url)
+        try set("assistant_model_name", name)
+        try set("assistant_model_key", stored)
     }
 
     func assistantConfig() throws -> AssistantConfig {
@@ -1056,7 +1190,7 @@ final class Store {
             throw LumenError("桌面助手设置无效。")
         }
         let config = try AssistantConfig(enabled: get("assistant_enabled") == "1", modelURL: get("assistant_model_url"),
-            modelName: get("assistant_model_name"), allowRemote: get("assistant_allow_remote") == "1",
+            modelName: get("assistant_model_name"), sourceName: selectedModel(.assistant)?.title ?? "",
             reasoningEffort: effort, voiceEnabled: get("assistant_voice_enabled") == "1",
             speechLocale: get("assistant_speech_locale"), confirmPolicy: policy, maxSteps: steps,
             customVocab: AssistantConfig.parseVocab(get("assistant_custom_vocab")))
@@ -1067,9 +1201,8 @@ final class Store {
     func saveAssistantConfig(_ config: AssistantConfig) throws {
         try config.validate()
         try transaction {
-            // Only saveAssistantModel can change a key's destination.
-            guard try config.modelURL == get("assistant_model_url"), try config.modelName == get("assistant_model_name"),
-                  try config.allowRemote == (get("assistant_allow_remote") == "1") else {
+            // Only explicit model selection can change a key's destination.
+            guard try config.modelURL == get("assistant_model_url"), try config.modelName == get("assistant_model_name") else {
                 throw LumenError("请单独保存桌面助手模型配置。")
             }
             try set("assistant_enabled", config.enabled ? "1" : "0")

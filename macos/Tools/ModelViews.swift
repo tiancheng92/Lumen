@@ -2,6 +2,11 @@ import SwiftUI
 
 struct ModelSettings: View {
     let store: Store
+    let changed: () throws -> Void
+    @State private var sources = [ModelSource]()
+    @State private var selected: ModelSource?
+    @State private var sourceName = ""
+    @State private var confirmDelete = false
     @State private var address = ""
     @State private var original = ""
     @State private var name = ""
@@ -31,6 +36,9 @@ struct ModelSettings: View {
                 Label("OpenAI 兼容接口", systemImage: "network").font(.system(size: 13.5, weight: .semibold))
                 Spacer()
                 Menu("使用预设") {
+                    Button("oMLX") { preset("http://127.0.0.1:10086/v1", "") }
+                    Button("Ollama") { preset("http://127.0.0.1:11434/v1", "") }
+                    Button("LM Studio") { preset("http://127.0.0.1:1234/v1", "") }
                     Button("DeepSeek · Flash") { preset("https://api.deepseek.com", "deepseek-flash") }
                     Button("DeepSeek · Pro") { preset("https://api.deepseek.com", "deepseek-v4-pro") }
                     Button("OpenAI") { preset("https://api.openai.com/v1", "") }
@@ -39,6 +47,34 @@ struct ModelSettings: View {
                 .padding(.horizontal, 10).frame(height: 26)
                 .background(Color.primary.opacity(0.075), in: LumenStyle.control)
                 .overlay(LumenStyle.control.strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.7))
+            }
+            HStack(spacing: 10) {
+                Menu {
+                    ForEach(sources) { source in
+                        Button(source.title + "/" + source.model) { load(source) }
+                    }
+                } label: {
+                    Label(selected?.title ?? "新来源", systemImage: "server.rack")
+                }
+                .disabled(sources.isEmpty).frame(maxWidth: 240)
+                Spacer()
+                Button { load(nil) } label: { Label("添加来源", systemImage: "plus") }
+                    .buttonStyle(LumenButton(.secondary))
+                if let selected {
+                    Button { confirmDelete = true } label: { Image(systemName: "trash").frame(width: 28, height: 28) }
+                        .buttonStyle(LumenButton(.icon)).accessibilityLabel("删除来源")
+                        .alert("删除来源「" + selected.title + "」？", isPresented: $confirmDelete) {
+                            Button("取消", role: .cancel) {}
+                            Button("删除", role: .destructive) {
+                                do {
+                                    try store.removeSource(id: selected.id)
+                                    try changed()
+                                    sources = try store.modelSources()
+                                    load(sources.first)
+                                } catch { failed = true; status = error.localizedDescription }
+                            }
+                        } message: { Text("此来源的配置及密钥将被移除，正在使用它的功能将清空模型选择。") }
+                }
             }
             if legacy {
                 HStack(spacing: 12) {
@@ -58,6 +94,12 @@ struct ModelSettings: View {
                 .padding(.horizontal, 14).padding(.vertical, 10).lumenCard()
             }
             VStack(spacing: 12) {
+                LabeledContent {
+                    TextField("例如 deepseek 或 oMLX", text: $sourceName)
+                        .textFieldStyle(.plain).padding(.horizontal, 10).frame(height: 30)
+                        .lumenField().accessibilityLabel("来源名称")
+                } label: { fieldLabel("来源名称") }
+                Divider()
                 LabeledContent {
                     TextField("https://api.openai.com/v1", text: Binding(get: { address }, set: changeAddress))
                         .textFieldStyle(.plain)
@@ -166,15 +208,28 @@ struct ModelSettings: View {
         .font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
         .onAppear {
             do {
-                original = try store.get("model_url")
-                address = original
-                name = try store.get("model_name")
-                savedKey = try !store.get("model_key").isEmpty
-                legacy = try store.hasLegacyModelKey()
-                if savedKey && !legacy { fetch() }
+                sources = try store.modelSources()
+                load(sources.first)
             } catch { failed = true; status = error.localizedDescription }
         }
         .onDisappear { resetConnection() }
+    }
+
+    private func load(_ source: ModelSource?) {
+        resetConnection()
+        selected = source
+        sourceName = source?.title ?? ""
+        original = source?.url ?? ""
+        address = original
+        name = source?.model ?? ""
+        key = ""
+        savedKey = source?.hasKey ?? false
+        models = source?.models ?? []
+        legacy = false
+        if source?.id == ModelSource.original {
+            do { legacy = try store.hasLegacyModelKey() }
+            catch { failed = true; status = error.localizedDescription }
+        }
     }
 
     private func fieldLabel(_ title: String) -> some View {
@@ -199,7 +254,9 @@ struct ModelSettings: View {
     }
 
     private func preset(_ url: String, _ model: String) {
+        if let selected, selected.url != url { load(nil) }
         changeAddress(url)
+        if sourceName.isEmpty { sourceName = ModelSource.suggestedName(url) }
         name = model
     }
 
@@ -224,8 +281,8 @@ struct ModelSettings: View {
 
     private func secret() throws -> String {
         guard keepKey else { return key.trimmingCharacters(in: .whitespacesAndNewlines) }
-        guard try store.get("model_url") == address else { throw LumenError("配置已更改，请重新打开大模型设置。") }
-        return try store.modelKey()
+        guard let selected, selected.url == address else { throw LumenError("请重新输入密钥。") }
+        return try store.sourceKey(selected)
     }
 
     private func requestKey() throws -> String {
@@ -291,12 +348,11 @@ struct ModelSettings: View {
         do {
             let secret = try secret()
             _ = try ModelClient(url: url, name: model, key: secret)
-            try store.saveModel(url: url, name: model, key: secret, replacingLegacy: legacy)
-            legacy = false
-            original = url
-            address = original
-            savedKey = !secret.isEmpty
-            key = ""
+            let id = try store.saveSource(id: selected?.id, title: sourceName, url: url, model: model,
+                                          models: models, key: secret, replacingLegacy: legacy)
+            try changed()
+            sources = try store.modelSources()
+            load(sources.first { $0.id == id })
             status = "配置已保存"
         } catch { failed = true; status = error.localizedDescription }
     }
@@ -355,5 +411,75 @@ struct ModelPicker: View {
     private func choose(_ id: String) {
         name = id
         picking = false
+    }
+}
+
+struct ModelSelectionView: View {
+    let store: Store
+    let usage: ModelUsage
+    let configure: () -> Void
+    var changed: () throws -> Void = {}
+    @State private var choices = [ModelChoice]()
+    @State private var current: ModelChoice?
+    @State private var error: String?
+    @State private var picking = false
+    @State private var query = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Button { query = ""; picking = true } label: {
+                    HStack {
+                        Label(current?.displayName ?? "选择来源和模型", systemImage: "cpu")
+                            .lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Image(systemName: "chevron.down")
+                    }
+                }.buttonStyle(LumenButton(.secondary)).disabled(choices.isEmpty)
+                    .help(current?.displayName ?? "请先添加模型来源")
+                    .popover(isPresented: $picking) {
+                        VStack(spacing: 8) {
+                            SettingsSearchField(prompt: "搜索来源或模型", query: $query)
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 2) {
+                                    ForEach(choices.filter { query.isEmpty || $0.displayName.localizedCaseInsensitiveContains(query) },
+                                            id: \.self) { choice in
+                                        Button {
+                                            select(choice)
+                                        } label: {
+                                            HStack {
+                                                Text(verbatim: choice.displayName).lineLimit(1).truncationMode(.middle)
+                                                Spacer()
+                                                if current == choice { Image(systemName: "checkmark") }
+                                            }.padding(8).contentShape(Rectangle())
+                                        }.buttonStyle(.plain).help(choice.displayName)
+                                    }
+                                }
+                            }
+                            if current != nil { Button("清除选择") { select(nil) } }
+                        }.padding(12).frame(width: 380, height: 290)
+                    }
+                Button("管理来源…", action: configure).buttonStyle(LumenButton(.secondary))
+            }
+            if let error { settingsNotice(error, kind: .error) }
+        }.padding(.vertical, 10).onAppear(perform: reload)
+    }
+
+    private func reload() {
+        do {
+            current = try store.selectedModel(usage)
+            choices = try store.modelSources().flatMap(\.choices)
+            if let current, !choices.contains(current) { choices.insert(current, at: 0) }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func select(_ choice: ModelChoice?) {
+        picking = false
+        do {
+            try store.selectModel(choice, for: usage)
+            try changed()
+            error = nil
+            reload()
+        } catch { self.error = error.localizedDescription }
     }
 }

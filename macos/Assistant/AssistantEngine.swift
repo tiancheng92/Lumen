@@ -236,6 +236,7 @@ enum RecoveryAction: Equatable, Sendable {
                 try validate(epoch)
                 guard instruction.utf8.count <= 16384 else { throw LumenError("指令过长，请缩短后重试。") }
                 guard !config.modelName.isEmpty else { throw LumenError("请先选择桌面助手模型。") }
+                guard try store.assistantConfig() == config else { throw LumenError("模型配置已更改，请重新选择。") }
                 let key = try store.assistantModelKey()
                 let client = try session.map { try AssistantModelClient(config: config, key: key, session: $0) }
                     ?? AssistantModelClient(config: config, key: key)
