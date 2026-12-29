@@ -72,7 +72,9 @@ fn prefix(dir: &str) -> String {
 
 #[derive(Default)]
 struct State {
-    folders: BTreeMap<String, Vec<Entry>>,
+    folders: BTreeMap<Arc<str>, usize>,
+    slots: Vec<(Arc<str>, Vec<Entry>)>,
+    free: Vec<usize>,
     order: OnceLock<Vec<(usize, Range<usize>)>>,
     count: usize,
     incomplete: BTreeSet<PathBuf>,
@@ -102,14 +104,58 @@ impl State {
         };
     }
 
-    fn folders_mut(&mut self) -> &mut BTreeMap<String, Vec<Entry>> {
-        // The cached ranges index both the ordered folders and their children.
+    fn ensure_folder(&mut self, key: String) -> usize {
         self.order.take();
-        &mut self.folders
+        if let Some(&slot) = self.folders.get(key.as_str()) {
+            return slot;
+        }
+        let key: Arc<str> = Arc::from(key);
+        let slot = if let Some(slot) = self.free.pop() {
+            self.slots[slot] = (Arc::clone(&key), Vec::new());
+            slot
+        } else {
+            let slot = self.slots.len();
+            self.slots.push((Arc::clone(&key), Vec::new()));
+            slot
+        };
+        self.folders.insert(key, slot);
+        slot
+    }
+
+    pub(super) fn insert_folder(&mut self, key: String, children: Vec<Entry>) {
+        self.order.take();
+        self.count += children.len();
+        if let Some(&slot) = self.folders.get(key.as_str()) {
+            let previous = std::mem::replace(&mut self.slots[slot].1, children);
+            self.count -= previous.len();
+        } else {
+            let key: Arc<str> = Arc::from(key);
+            let slot = if let Some(slot) = self.free.pop() {
+                self.slots[slot] = (Arc::clone(&key), children);
+                slot
+            } else {
+                let slot = self.slots.len();
+                self.slots.push((Arc::clone(&key), children));
+                slot
+            };
+            self.folders.insert(key, slot);
+        }
+    }
+
+    fn build_order(&self) -> Vec<(usize, Range<usize>)> {
+        let sorted: Vec<(&str, usize)> = self
+            .folders
+            .iter()
+            .map(|(k, &slot)| (k.as_ref(), slot))
+            .collect();
+        path_order(&sorted, &self.slots)
     }
 
     fn clear(&mut self) {
-        self.folders_mut().clear();
+        self.order.take();
+        self.folders.clear();
+        self.slots.clear();
+        self.free.clear();
         self.count = 0;
     }
 
@@ -119,14 +165,18 @@ impl State {
             self.errors += 1;
             return;
         };
-        let folders = self.folders_mut();
+        self.order.take();
         if directory {
-            folders.entry(prefix(path)).or_default();
+            let key = prefix(path);
+            if !self.folders.contains_key(key.as_str()) {
+                self.ensure_folder(key);
+            }
         }
-        let children = match folders.get_mut(parent) {
-            Some(children) => children,
-            None => folders.entry(parent.to_owned()).or_default(),
+        let slot = match self.folders.get(parent).copied() {
+            Some(slot) => slot,
+            None => self.ensure_folder(parent.to_owned()),
         };
+        let children = &mut self.slots[slot].1;
         if children.last().is_none_or(|last| last.name() < name) {
             children.push(entry);
         } else {
@@ -146,39 +196,53 @@ impl State {
             self.clear();
             return;
         }
+        self.order.take();
         let (parent, name) = split_path(path);
-        let removed = self.folders_mut().get_mut(parent).and_then(|items| {
+        let removed = self.folders.get(parent).copied().and_then(|slot| {
+            let items = &mut self.slots[slot].1;
             let i = items.binary_search_by(|item| item.name().cmp(name)).ok()?;
             Some(items.remove(i))
         });
         self.count -= usize::from(removed.is_some());
         if root || removed.is_some_and(|entry| entry.directory) {
             // In UTF-8 byte order, all descendants fall between "dir/" and "dir0".
-            self.count -= self
-                .folders_mut()
-                .extract_if(prefix(path)..format!("{path}0"), |_, _| true)
-                .map(|(_, children)| children.len())
-                .sum::<usize>();
+            let start: Arc<str> = Arc::from(prefix(path));
+            let end: Arc<str> = Arc::from(format!("{path}0"));
+            let freed: Vec<usize> = self
+                .folders
+                .extract_if(start..end, |_, _| true)
+                .map(|(_, slot)| slot)
+                .collect();
+            for slot in freed {
+                self.count -= self.slots[slot].1.len();
+                self.slots[slot].1.clear();
+                self.slots[slot].1.shrink_to_fit();
+                self.free.push(slot);
+            }
         }
     }
 }
 
 // Adjacent directories interrupt their parents' filename order: a, a.txt, a/b, a0.
-fn path_order(folders: &[(&String, &Vec<Entry>)]) -> Vec<(usize, Range<usize>)> {
-    let mut order = Vec::with_capacity(folders.len());
+fn path_order(
+    sorted: &[(&str, usize)],
+    slots: &[(Arc<str>, Vec<Entry>)],
+) -> Vec<(usize, Range<usize>)> {
+    let mut order = Vec::with_capacity(sorted.len());
     let mut stack = Vec::new();
-    for i in 0..folders.len() {
+    for i in 0..sorted.len() {
         stack.push((i, 0));
-        while let Some((folder, start)) = stack.last_mut() {
-            let (parent, children) = folders[*folder];
-            let stop = folders
+        while let Some((sorted_idx, start)) = stack.last_mut() {
+            let (parent, slot) = sorted[*sorted_idx];
+            let children = &slots[slot].1;
+            let stop = sorted
                 .get(i + 1)
-                .and_then(|(next, _)| next.strip_prefix(parent.as_str()));
+                .and_then(|(next, _)| next.strip_prefix(parent));
             let end = stop.map_or(children.len(), |name| {
                 *start + children[*start..].partition_point(|entry| entry.name() < name)
             });
             if end > *start {
-                order.push((*folder, *start..end));
+                order.push((slot, *start..end));
             }
             if end < children.len() {
                 *start = end;
@@ -354,6 +418,7 @@ impl FileIndex {
 
             let mut next_save = Instant::now();
             let mut save_at: Option<Instant> = None;
+            let mut parent_interval = Duration::from_secs(1);
             let mut check_at = Instant::now();
             loop {
                 let deadline = save_at.map_or(check_at, |save| save.min(check_at));
@@ -368,19 +433,27 @@ impl FileIndex {
                     };
                 let mut changed = BTreeSet::new();
                 if Instant::now() >= check_at {
+                    let mut rule_changed = false;
                     for (&parent, last) in &mut parents {
                         let current = snapshot::rules(parent);
                         if current != *last {
                             *last = current;
+                            rule_changed = true;
                             changed.extend(roots.iter().filter(|r| r.starts_with(parent)).cloned());
                         }
                     }
-                    if !changed.is_empty()
+                    if rule_changed
                         && let Some(cache) = &mut cache
                     {
                         cache.set_scope(&roots, &blocked, &parents);
                     }
-                    check_at = Instant::now() + Duration::from_secs(1);
+                    // Back off ancestor rule polling while idle, and snap back on any activity.
+                    parent_interval = if rule_changed {
+                        Duration::from_secs(1)
+                    } else {
+                        (parent_interval * 2).min(Duration::from_secs(30))
+                    };
+                    check_at = Instant::now() + parent_interval;
                 }
                 for event in first.into_iter().chain(rx.try_iter()) {
                     let Some(event) = event else { return };
@@ -391,6 +464,8 @@ impl FileIndex {
                     changed.extend(event.paths);
                 }
                 if !changed.is_empty() {
+                    parent_interval = Duration::from_secs(1);
+                    check_at = check_at.min(Instant::now() + parent_interval);
                     refresh(&state, &roots, &blocked, changed);
                     State::edit(&state).revision += 1;
                     // Coalesce bursts and never rewrite a large snapshot for every file event.
@@ -451,10 +526,10 @@ impl FileIndex {
             .fold(0, |a, b| a | b);
         let mut folded = String::new();
         let Ok(state) = self.state.read() else { return };
-        let folders: Vec<_> = state.folders.iter().collect();
-        let order = state.order.get_or_init(|| path_order(&folders));
-        for (folder, range) in order {
-            let (parent, children) = folders[*folder];
+        let order = state.order.get_or_init(|| state.build_order());
+        for &(slot, ref range) in order {
+            let (parent, children) = &state.slots[slot];
+            let parent: &str = parent;
             let children = &children[range.clone()];
             let Some((term, prefix, suffix, name_mask)) = &path_term else {
                 for entry in children {
@@ -546,7 +621,8 @@ impl FileIndex {
     pub fn is_directory(&self, path: &str) -> Option<bool> {
         let (parent, name) = split_path(path);
         let state = self.state.read().ok()?;
-        let items = state.folders.get(parent)?;
+        let &slot = state.folders.get(parent)?;
+        let items = &state.slots[slot].1;
         let i = items.binary_search_by(|item| item.name().cmp(name)).ok()?;
         Some(items[i].directory)
     }
@@ -631,10 +707,7 @@ fn excluded(path: &Path) -> bool {
 
 fn scan(state: &Arc<RwLock<State>>, root: &Path, blocked: &Arc<Exclusions>) {
     if let Some(path) = root.to_str() {
-        State::edit(state)
-            .folders_mut()
-            .entry(prefix(path))
-            .or_default();
+        State::edit(state).ensure_folder(prefix(path));
     }
     let mut batch = Vec::with_capacity(512);
     let flush = |batch: &mut Vec<(String, bool)>| {
@@ -802,6 +875,33 @@ mod tests {
         assert_eq!(item.lowercase_chars, u8::MAX);
         assert_eq!(Entry::new("İ字", false).unwrap().lowercase_chars, 3);
         assert!(Entry::new(&"a".repeat(65536), false).is_none());
+    }
+
+    #[test]
+    fn skip_file_visit_only_when_all_app_hits_beat_the_best_folder() {
+        let mut state = State::default();
+        state.insert("/ab", true);
+        let index = FileIndex {
+            state: Arc::new(RwLock::new(state)),
+            stop: mpsc::channel().0,
+        };
+        let mut catalog = crate::Catalog::default();
+        catalog.apps.push(crate::App {
+            title: "App".into(),
+            path: "/App.app".into(),
+            aliases: vec!["ab".into()],
+        });
+        catalog.usage.insert("/ab".into(), 100);
+        let ticket = TICKET.load(Ordering::Relaxed);
+        let hits = crate::search(&catalog, Some(&index), "ab", 0, 1, ticket);
+        assert_eq!(hits[0].kind, "app");
+        assert!(index.state.read().unwrap().order.get().is_none());
+
+        // A large fuzzy gap can put an app below an exact match with a usage bonus.
+        catalog.apps[0].aliases = vec![format!("a{}b", "x".repeat(1580))];
+        let hits = crate::search(&catalog, Some(&index), "ab", 0, 1, ticket);
+        assert_eq!(hits[0].kind, "folder");
+        assert!(index.state.read().unwrap().order.get().is_some());
     }
 
     #[test]

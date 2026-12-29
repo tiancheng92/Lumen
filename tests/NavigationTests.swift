@@ -271,6 +271,8 @@ import Carbon.HIToolbox
     let editedTLS = tlsBuiltIn.filter { $0 != "domain" } + ["查证书"]
     try launcher.setCommandOption(CommandOption(aliases: editedTLS, inlineTrigger: "sc", inlineEnabled: true, shortcut: nil, enabled: true), for: .tlsInspect)
     precondition(Search.inlineHit(for: "sc") == .tlsInspect)
+    let inlineMatches = try Search.query("SC", scope: .commands, limit: 5, ticket: 0)
+    precondition(inlineMatches.first == .tlsInspect && inlineMatches.filter { $0 == .tlsInspect }.count == 1)
     // Custom inline trigger replaces old built-in inline triggers ("tls", "ssl")
     precondition(Search.inlineHit(for: "tls") == nil && Search.inlineHit(for: "ssl") == nil)
     precondition(launcher.primaryInlineTrigger(for: .tlsInspect) == "sc")

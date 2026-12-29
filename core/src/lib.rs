@@ -205,12 +205,11 @@ fn file_matcher(query: &str) -> impl Fn(&str) -> bool + '_ {
     }
 }
 
-fn fuzzy_file_score(name: &str, query: &str) -> Option<i32> {
-    let q_count = query.chars().count();
+fn fuzzy_file_score(name: &str, q_chars: &[char]) -> Option<i32> {
+    let q_count = q_chars.len();
     if q_count < 2 {
         return None;
     }
-    let q_chars: Vec<char> = query.chars().collect();
     let first_q = q_chars[0];
     let is_sep = |c: char| matches!(c, ' ' | '-' | '_' | '.' | '/' | '(' | '[');
     let max_gaps = (q_count * 2).max(4) as i32;
@@ -258,6 +257,7 @@ fn search(
     const APP_TIER: i32 = 20_000;
     const FOLDER_TIER: i32 = 10_000;
     const FILE_TIER: i32 = 0;
+    const EXACT_FILE_MATCH: i32 = 900;
     let usage = |path: &str| {
         catalog
             .usage
@@ -307,7 +307,14 @@ fn search(
             }
         }
     }
+    // Even an exact folder match with maximum usage cannot displace a tie.
+    let apps_win = !query.is_empty()
+        && hits.len() == limit
+        && hits
+            .peek()
+            .is_some_and(|worst| worst.0.score >= FOLDER_TIER + EXACT_FILE_MATCH + MAX_USAGE);
     if scope != 1
+        && !apps_win
         && let Some(files) = files
     {
         let mut recent = 0;
@@ -330,6 +337,11 @@ fn search(
             let matches = file_matcher(query);
             let allow_fuzzy_file =
                 !query.is_empty() && !query.contains(char::is_whitespace) && !query.contains('/');
+            let q_chars: Vec<char> = if allow_fuzzy_file {
+                query.chars().collect()
+            } else {
+                Vec::new()
+            };
             let mut recent_paths = catalog.usage.keys().map(String::as_str).peekable();
             let mut path = String::new();
             files.visit(query, ticket, |parent, title, name, directory, chars| {
@@ -354,7 +366,7 @@ fn search(
                         as i32)
                 } else {
                     let base = match name.strip_prefix(query) {
-                        Some("") => 900,
+                        Some("") => EXACT_FILE_MATCH,
                         Some(rest) if rest.starts_with('.') => 760,
                         Some(_) => 625,
                         None => {
@@ -392,7 +404,7 @@ fn search(
                 }
                 // Only scan for substrings/subsequence when a match could still enter the result list.
                 if check_terms && !matches(name) {
-                    if allow_fuzzy_file && let Some(fuzzy) = fuzzy_file_score(name, query) {
+                    if allow_fuzzy_file && let Some(fuzzy) = fuzzy_file_score(name, &q_chars) {
                         score = tier + fuzzy - penalty;
                     } else {
                         return;
@@ -905,11 +917,15 @@ mod tests {
 
         // Single-word fuzzy subsequence matching on file names works from 2 letters,
         // trying every separator-bounded occurrence of the first query character.
-        assert!(fuzzy_file_score("screen_annotate_notes.md", "scra").is_some());
-        assert!(fuzzy_file_score("sys_log_screen_annotate.md", "scra").is_some());
-        assert!(fuzzy_file_score("my_report_readme.md", "rdm").is_some());
-        assert!(fuzzy_file_score("readme.md", "rm").is_some());
-        assert!(fuzzy_file_score("readme.md", "rdm").is_some());
+        let fuzzy = |name: &str, query: &str| {
+            let chars: Vec<char> = query.chars().collect();
+            fuzzy_file_score(name, &chars)
+        };
+        assert!(fuzzy("screen_annotate_notes.md", "scra").is_some());
+        assert!(fuzzy("sys_log_screen_annotate.md", "scra").is_some());
+        assert!(fuzzy("my_report_readme.md", "rdm").is_some());
+        assert!(fuzzy("readme.md", "rm").is_some());
+        assert!(fuzzy("readme.md", "rdm").is_some());
         let fuzzy_hits = search(&catalog, Some(&index), "scra", 2, 10, ticket);
         assert_eq!(
             fuzzy_hits.first().map(|h| h.title.as_str()),

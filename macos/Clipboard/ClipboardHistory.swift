@@ -1,6 +1,7 @@
 import AppKit
 import ImageIO
 import Observation
+import os
 
 enum ClipboardStyle: String, CaseIterable { case list, cards }
 
@@ -53,6 +54,8 @@ final class ClipboardHistory {
     @ObservationIgnored private var sensitiveChange: Int?
     private var loaded = false
     private(set) var loading = false
+    private var cleanups = 0
+    var cleaning: Bool { cleanups > 0 }
     @ObservationIgnored private(set) var pending: Task<Void, Never>?
     @ObservationIgnored private var queued = 0
     @ObservationIgnored private var queuedBytes = 0
@@ -72,13 +75,27 @@ final class ClipboardHistory {
     private let candidateLimit = 256
     private(set) var browsing: Bool
     @ObservationIgnored private var searchTask: Task<Void, Never>?
+    @ObservationIgnored private let searchExpiry = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+    @ObservationIgnored private let memoryPressure: DispatchSourceMemoryPressure
     @ObservationIgnored var redactionTask: Task<Void, Never>?
     private(set) var searching = false
+    private var idlePolling = false
+    @ObservationIgnored private var lastActivity = ContinuousClock.now
+    @ObservationIgnored private let idleSeconds: @MainActor () -> TimeInterval
     private let images = ClipboardThumbnails()
     var sessionActive: Bool {
         didSet {
-            if !sessionActive { redactionTask?.cancel() }
-            guard sessionActive != oldValue, enabled else { return }
+            guard sessionActive != oldValue else { return }
+            if sessionActive {
+                markActive()
+                filter()
+            } else {
+                redactionTask?.cancel()
+                stopSearch()
+                store.endClipSearch()
+                images.clear()
+            }
+            guard enabled else { return }
             if sessionActive { change = board.changeCount }
             indexNext()
         }
@@ -94,11 +111,18 @@ final class ClipboardHistory {
         return results.first { $0.id == selectedID } ?? (try? store.summary(selectedID))
     }
 
-    init(store: Store, board: NSPasteboard = .general, browsing: Bool = true, sessionActive: Bool = true) throws {
+    private static func systemIdleSeconds() -> TimeInterval {
+        guard let any = CGEventType(rawValue: UInt32.max) else { return 0 }
+        return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: any)
+    }
+
+    init(store: Store, board: NSPasteboard = .general, browsing: Bool = true, sessionActive: Bool = true,
+         idleSeconds: @escaping @MainActor () -> TimeInterval = ClipboardHistory.systemIdleSeconds) throws {
         self.store = store
         self.board = board
         self.browsing = browsing
         self.sessionActive = sessionActive
+        self.idleSeconds = idleSeconds
         enabled = try store.get("clipboard_enabled") == "1"
         style = try ClipboardStyle(rawValue: store.get("clipboard_style")) ?? .list
         let days = try Int(store.get("clipboard_retention_days")) ?? 0
@@ -107,8 +131,29 @@ final class ClipboardHistory {
         let size = try Int(store.get("clipboard_max_mib")) ?? 0
         limits = ClipboardLimits(count: ClipboardLimits.counts.contains(count) ? count : 0,
                                  mebibytes: ClipboardLimits.sizes.contains(size) ? size : 0)
+        memoryPressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        memoryPressure.setEventHandler { [weak self] in
+            self?.cancelSearchExpiry()
+            self?.store.endClipSearch()
+            self?.images.clear()
+        }
+        memoryPressure.activate()
         if enabled && sessionActive { change = board.changeCount }
         if enabled || retentionDays > 0 || limits.active { load() }
+    }
+
+    deinit {
+        memoryPressure.cancel()
+        searchExpiry.withLock { $0?.cancel(); $0 = nil }
+    }
+
+    private func cancelSearchExpiry() {
+        searchExpiry.withLock { $0?.cancel(); $0 = nil }
+    }
+
+    private func markActive() {
+        lastActivity = .now
+        if idlePolling { idlePolling = false }
     }
 
     // Enqueue before yielding so a second poll, pin or clear cannot overtake an earlier write.
@@ -173,8 +218,11 @@ final class ClipboardHistory {
         change = on ? board.changeCount : nil
         error = nil
         if on {
+            markActive()
             failed.removeAll()
             load()
+        } else if idlePolling {
+            idlePolling = false
         }
         indexNext()
     }
@@ -194,13 +242,12 @@ final class ClipboardHistory {
     func setRetentionDays(_ days: Int, confirming ids: [UUID] = [], now: Date = .now) throws {
         guard Self.retentionOptions.contains(days) else { throw LumenError("不支持此清理周期。") }
         if days > 0 { load() }
-        try afterWrites { [self] in
+        try removeBatch(retentionDays: days) { [self] in
             guard days == 0 || loaded else { throw LumenError("无法加载剪贴板历史，清理设置未更改。") }
             guard expiredIDs(after: days, now: now) == ids else {
                 throw LumenError("剪贴板历史已变化，请重新确认保留时间。")
             }
-            try remove(ids, retentionDays: days)
-            retentionDays = days
+            return ids
         }
     }
 
@@ -209,47 +256,84 @@ final class ClipboardHistory {
             throw LumenError("不支持此剪贴板上限。")
         }
         load()
-        try afterWrites { [self] in
+        try removeBatch(limits: next) { [self] in
             guard loaded, next.excess(in: clips) == ids else {
                 throw LumenError("剪贴板历史已变化或无法读取，请重新确认上限。")
             }
-            try remove(ids, limits: next)
-            limits = next
+            return ids
         }
     }
 
-    private func remove(_ ids: [UUID], retentionDays: Int? = nil, limits: ClipboardLimits? = nil) throws {
-        try store.removeClips(ids, retentionDays: retentionDays, limits: limits)
+    private func removeBatch(retentionDays days: Int? = nil, limits next: ClipboardLimits? = nil,
+                             clearError: Bool = true, automatic: Bool = false,
+                             selecting select: @escaping @MainActor () throws -> [UUID]) rethrows {
+        // Report stale confirmations immediately when idle, otherwise check after earlier writes.
+        let ready = pending == nil ? try select() : nil
+        if ready?.isEmpty == true, days == nil, next == nil { return }
+        let deferIndicator = automatic && ready == nil
+        if !deferIndicator { cleanups += 1 }
+        enqueue { [self] in
+            var counted = !deferIndicator
+            defer { if counted { cleanups -= 1 } }
+            let ids = try ready ?? select()
+            guard !ids.isEmpty || days != nil || next != nil else { return }
+            if !counted {
+                cleanups += 1
+                counted = true
+            }
+            try await store.clipWriter.perform {
+                try $0.removeClips(ids, retentionDays: days, limits: next)
+            }
+            if let days { retentionDays = days }
+            if let next { limits = next }
+            didRemove(ids)
+            if clearError { error = nil }
+        }
+    }
+
+    private func didRemove(_ ids: [UUID]) {
         discard(ids)
+        if clips.isEmpty || ids.count > 64 { images.clear() }
+        else { images.evict(ids) }
         if !ids.isEmpty { filter(preserveSelection: true) }
+        if clips.isEmpty { store.endClipSearch() }
     }
 
     private func discard(_ ids: [UUID]) {
         guard !ids.isEmpty else { return }
         cancelIndexing(ids)
+        if ids.count == clips.count, clips.elementsEqual(ids, by: { $0.id == $1 }) {
+            clips.removeAll()
+            return
+        }
         let removed = Set(ids)
         clips.removeAll { removed.contains($0.id) }
     }
 
-    func removeExpired(now: Date = .now) throws {
+    func removeExpired(now: Date = .now) {
         guard retentionDays > 0 else { return }
-        try afterWrites { [self] in try remove(expiredIDs(after: retentionDays, now: now)) }
+        removeBatch(clearError: false, automatic: true) { [self] in expiredIDs(after: retentionDays, now: now) }
     }
 
     var pollInterval: TimeInterval? {
-        if enabled && sessionActive { return 0.3 }
+        if enabled && sessionActive { return idlePolling ? 1.5 : 0.3 }
         return retentionDays > 0 && clips.last?.pinned == false ? 60 : nil
     }
 
-    func poll(now: Date = .now) {
+    func poll(now: Date = .now, monotonic: ContinuousClock.Instant = .now) {
         if retentionDays > 0 && now >= nextCleanup {
             nextCleanup = now.addingTimeInterval(60)
-            do { try removeExpired(now: now) } catch { self.error = error.localizedDescription }
+            removeExpired(now: now)
         }
         // Leave the version unconsumed under back pressure, so the next poll retries it.
         guard enabled && sessionActive, queuedBytes <= Clip.byteLimit else { return }
         let version = board.changeCount
-        guard change != version else { return }
+        guard change != version else {
+            let idle = lastActivity.duration(to: monotonic) >= .seconds(15) && idleSeconds() >= 15
+            if idle != idlePolling { idlePolling = idle }
+            return
+        }
+        markActive()
         change = version
         if #available(macOS 15.4, *), board.accessBehavior == .alwaysDeny {
             error = "请在系统设置中允许 Lumen 读取剪贴板"
@@ -389,16 +473,16 @@ final class ClipboardHistory {
     func delete(_ item: ClipSummary) throws {
         try afterWrites { [self] in
             let index = resultIDs.firstIndex(of: item.id) ?? 0
-            try remove([item.id])
+            try store.removeClips([item.id])
+            didRemove([item.id])
             if !resultIDs.isEmpty { select(min(index, resultIDs.count - 1)) }
         }
     }
 
     func clear() throws {
-        try afterWrites { [self] in
+        try removeBatch { [self] in
             guard loaded else { throw LumenError("无法加载剪贴板历史，未执行清空操作。") }
-            try remove(clips.map(\.id))
-            error = nil
+            return clips.map(\.id)
         }
     }
 
@@ -468,6 +552,8 @@ final class ClipboardHistory {
     }
 
     func openPanel() {
+        cancelSearchExpiry()
+        markActive()
         browsing = false
         load()
         query = ""
@@ -482,10 +568,23 @@ final class ClipboardHistory {
         query = ""
         kind = nil
         pinnedOnly = false
+        stopSearch()
+        guard sessionActive, store.searchReader != nil || images.hasCachedThumbnails else { return }
+        // Reuse only the revision-checked masks and decoded thumbnails across brief panel visits.
+        let task = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(60))
+            guard !Task.isCancelled else { return }
+            self?.store.endClipSearch()
+            self?.images.clear()
+        }
+        searchExpiry.withLock { $0?.cancel(); $0 = task }
+    }
+
+    private func stopSearch() {
+        cancelSearchExpiry()
         searchTask?.cancel()
         searchTask = nil
         searching = false
-        store.endClipSearch()
         clearResults()
     }
 
@@ -495,7 +594,7 @@ final class ClipboardHistory {
     }
 
     private func filter(preserveSelection: Bool = false, previousQuery: String? = nil) {
-        guard browsing else { return }
+        guard browsing, sessionActive else { return }
         let previous = preserveSelection ? selectedID : nil
         let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
         // A filter change rebuilds the list. Only typing can reuse a completed result.
@@ -616,15 +715,50 @@ final class ClipboardHistory {
     }
 }
 
-private actor ClipboardThumbnails {
+private final class ClipboardThumbnails: @unchecked Sendable {
+    private let cache: NSCache<NSString, CGImage> = {
+        let cache = NSCache<NSString, CGImage>()
+        cache.countLimit = 96
+        cache.totalCostLimit = 24 * 1024 * 1024
+        return cache
+    }()
+    private let keys = OSAllocatedUnfairLock(initialState: [UUID: [String]]())
+
+    var hasCachedThumbnails: Bool { keys.withLock { !$0.isEmpty } }
+
+    func clear() {
+        cache.removeAllObjects()
+        keys.withLock { $0.removeAll() }
+    }
+
+    func evict(_ ids: [UUID]) {
+        let stale = keys.withLock { map -> [String] in
+            var removed: [String] = []
+            for id in ids {
+                if let entries = map.removeValue(forKey: id) { removed.append(contentsOf: entries) }
+            }
+            return removed
+        }
+        for key in stale { cache.removeObject(forKey: key as NSString) }
+    }
+
     func thumbnail(_ reader: Store.ClipReader, id: UUID, size: Int) async -> CGImage? {
+        let rawKey = "\(id.uuidString):\(size)"
+        let key = rawKey as NSString
+        if let cached = cache.object(forKey: key) { return cached }
         guard let data = try? await reader.original(id).imageData else { return nil }
-        return autoreleasepool {
+        let image: CGImage? = autoreleasepool {
             guard !Task.isCancelled, let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
             let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
                                            kCGImageSourceThumbnailMaxPixelSize: size,
                                            kCGImageSourceCreateThumbnailWithTransform: true]
             return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
         }
+        guard let image else { return nil }
+        cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+        keys.withLock { map in
+            if map[id]?.contains(rawKey) != true { map[id, default: []].append(rawKey) }
+        }
+        return image
     }
 }

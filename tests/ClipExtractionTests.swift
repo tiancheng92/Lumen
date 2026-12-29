@@ -39,6 +39,7 @@ import AppKit
     precondition(capture.clips.count == 1 && capture.clips[0].id != persisted[0].id)
     precondition(capture.selected?.extractedText == persisted[0].extractedText && capture.indexingIDs.isEmpty)
     try capture.clear()
+    await capture.finishWrites()
 
     // Simulate closing the app after saving the original but before OCR finishes.
     board.clearContents()

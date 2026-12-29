@@ -32,7 +32,10 @@ final class Lumen: NSObject, NSApplicationDelegate {
         do {
             let directory = URL.applicationSupportDirectory.appending(path: "Lumen", directoryHint: .isDirectory)
             let store = try Store(directory: directory)
-            Task.detached(priority: .utility) { WallpaperVideoConversion.removeAbandoned() }
+            Task.detached(priority: .utility) {
+                WallpaperVideoConversion.removeAbandoned()
+                WallpaperDownloads.removeAbandoned()
+            }
             let launcher = try Launcher(store: store, sessionActive: session.active)
             launcher.refreshApps()
             ScreenshotController.shared.store = store
@@ -174,7 +177,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
         clipboardTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak history] _ in
             MainActor.assumeIsolated { history?.poll() }
         }
-        clipboardTimer?.tolerance = 0.05
+        clipboardTimer?.tolerance = min(interval * 0.4, 0.5)
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -259,6 +262,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
 
     @objc private func appActivated(_ notification: Notification) {
         panel.launcher.keyDisplay.clear()
+        panel.launcher.clipboard.poll()
         panel.launcher.wallpapers.environmentChanged()
         panel.launcher.rememberWindowTarget(notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)
     }

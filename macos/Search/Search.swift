@@ -163,10 +163,9 @@ enum Search {
         return triggers
     }
 
-    static func inlineHit(for command: String) -> Hit? {
+    static func inlineHit(for command: String, options: [String: CommandOption] = commandOptionsSnapshot()) -> Hit? {
         guard command.utf8.count <= commandLimit else { return nil }
         let key = command.lowercased()
-        let options = commandOptionsSnapshot()
         for candidate in inlineBarHits {
             let opt = options[candidate.path] ?? .default
             if activeInlineTriggers(for: candidate, option: opt).contains(key) {
@@ -202,10 +201,61 @@ enum Search {
         return ""
     }
 
+    private struct Candidate {
+        let raw: String
+        let compact: String
+        let lenPenalty: Int
+        let words: [String]
+        let initials: String
+        let compactChars: [Character]
+        let rawChars: [Character]
+        let startPositions: [Int]
+
+        init(_ raw: String) {
+            self.raw = raw
+            let compact = raw.filter { !$0.isWhitespace }
+            self.compact = compact
+            lenPenalty = min(compact.count, 40)
+            if raw.contains(" ") {
+                let parts = raw.split(separator: " ")
+                words = parts.map(String.init)
+                initials = parts.count >= 2 ? String(parts.compactMap(\.first)) : ""
+            } else {
+                words = []
+                initials = ""
+            }
+            compactChars = Array(compact)
+            let chars = Array(raw)
+            rawChars = chars
+            var starts = [0]
+            if chars.count > 1 {
+                for i in 1..<chars.count where chars[i - 1] == " " && chars[i] != " " {
+                    starts.append(i)
+                }
+            }
+            startPositions = starts
+        }
+    }
+
+    private struct TermQuery {
+        let term: String
+        let count: Int
+        let hasCJK: Bool
+        let chars: [Character]
+
+        init(_ term: String) {
+            self.term = term
+            let chars = Array(term)
+            self.chars = chars
+            count = chars.count
+            hasCJK = Search.containsCJK(term)
+        }
+    }
+
     private struct CommandEntry {
         let hit: Hit
         let titleCompact: String
-        let candidates: [String]
+        let candidates: [Candidate]
     }
 
     private static let commands: [CommandEntry] = {
@@ -243,9 +293,9 @@ enum Search {
             let titleLower = hit.title.lowercased()
             let titleCompact = commandTerm(hit.title)
             var seen = Set<String>()
-            var candidates: [String] = []
+            var candidates: [Candidate] = []
             for raw in [titleLower] + aliases.map({ $0.lowercased() }) {
-                if seen.insert(raw).inserted { candidates.append(raw) }
+                if seen.insert(raw).inserted { candidates.append(Candidate(raw)) }
             }
             return CommandEntry(hit: hit, titleCompact: titleCompact, candidates: candidates)
         }
@@ -253,12 +303,13 @@ enum Search {
     private static let windowEntries: [CommandEntry] = WindowCommand.allCases.map { cmd in
         let titleCompact = commandTerm(cmd.title)
         var seen = Set<String>()
-        var candidates: [String] = []
+        var candidates: [Candidate] = []
         for raw in [cmd.title.lowercased(), cmd.rawValue.lowercased()] + cmd.searchAliases {
-            if seen.insert(raw).inserted { candidates.append(raw) }
+            if seen.insert(raw).inserted { candidates.append(Candidate(raw)) }
         }
         return CommandEntry(hit: cmd.hit, titleCompact: titleCompact, candidates: candidates)
     }
+    private static let windowGroupCandidates: [Candidate] = WindowCommand.groupAliases.map(Candidate.init)
     private static let allCommands = commands.map(\.hit) + WindowCommand.allCases.map(\.hit)
 
     private static func commandTerm(_ text: String) -> String {
@@ -274,45 +325,48 @@ enum Search {
 
     static func commandMatchScore(candidate raw: String, titleCompact: String, term: String,
                                   isTitle: Bool, allowFuzzy: Bool) -> Int? {
-        let compact = raw.filter { !$0.isWhitespace }
+        commandMatchScore(candidate: Candidate(raw), titleCompact: titleCompact, query: TermQuery(term),
+                          isTitle: isTitle, allowFuzzy: allowFuzzy)
+    }
+
+    private static func commandMatchScore(candidate: Candidate, titleCompact: String, query: TermQuery,
+                                          isTitle: Bool, allowFuzzy: Bool) -> Int? {
+        let compact = candidate.compact
+        let term = query.term
         guard !compact.isEmpty, !term.isEmpty else { return nil }
-        let lenPenalty = min(compact.count, 40)
+        let lenPenalty = candidate.lenPenalty
         if compact == term {
             return 1000 + (compact == titleCompact ? 20 : 0)
         }
         if compact.hasPrefix(term) {
             return 860 - lenPenalty
         }
-        let hasCJK = containsCJK(term)
-        if raw.contains(" ") {
-            let words = raw.split(separator: " ")
-            for (idx, word) in words.enumerated() where word.hasPrefix(term) {
+        let hasCJK = query.hasCJK
+        if !candidate.words.isEmpty {
+            for (idx, word) in candidate.words.enumerated() where word.hasPrefix(term) {
                 return 780 - min(idx * 12, 60) - lenPenalty
             }
-            if !hasCJK && term.count >= 2 && words.count >= 2 {
-                let initials = String(words.compactMap(\.first))
-                if initials.hasPrefix(term) {
-                    return 720 + (initials == term ? 30 : 0) - lenPenalty
-                }
+            if !hasCJK && query.count >= 2 && !candidate.initials.isEmpty && candidate.initials.hasPrefix(term) {
+                return 720 + (candidate.initials == term ? 30 : 0) - lenPenalty
             }
         }
-        if (hasCJK || term.count >= 2 || isTitle), let range = compact.range(of: term) {
+        if (hasCJK || query.count >= 2 || isTitle), let range = compact.range(of: term) {
             let offset = compact.distance(from: compact.startIndex, to: range.lowerBound)
             if hasCJK {
                 return 700 - min(offset * 8, 120) - lenPenalty
             }
-            if term.count >= 3 {
+            if query.count >= 3 {
                 return 640 - min(offset * 12, 120) - lenPenalty
             }
-            let shortWordBonus = compact.count <= 4 ? 60 : 0
+            let shortWordBonus = candidate.compactChars.count <= 4 ? 60 : 0
             return 540 - min(offset * 16, 160) - lenPenalty + shortWordBonus
         }
         guard allowFuzzy else { return nil }
-        let qChars = Array(term)
+        let qChars = query.chars
         guard qChars.count >= 2 else { return nil }
 
         if hasCJK {
-            let cChars = Array(compact)
+            let cChars = candidate.compactChars
             var ci = 0
             var firstMatch = -1
             var prevMatch = -1
@@ -339,14 +393,10 @@ enum Search {
         }
 
         // Direct letter-by-letter ordered subsequence matching (2+ ASCII letters), anchored at string/word start.
-        let cChars = Array(raw)
-        var startPositions: [Int] = [0]
-        for i in 1..<cChars.count where cChars[i - 1] == " " && cChars[i] != " " {
-            startPositions.append(i)
-        }
+        let cChars = candidate.rawChars
         var best: Int?
         let maxGaps = max(4, qChars.count * 2)
-        for start in startPositions where cChars[start] == qChars[0] {
+        for start in candidate.startPositions where cChars[start] == qChars[0] {
             var ci = start + 1
             var prev = start
             var gaps = 0
@@ -395,18 +445,18 @@ enum Search {
     }
 
     private static func bestScore(for entry: CommandEntry, extraCandidates: [String],
-                                  onlyTitleFromBuiltIn: Bool, term: String, allowFuzzy: Bool) -> Int? {
+                                  onlyTitleFromBuiltIn: Bool, query: TermQuery, allowFuzzy: Bool) -> Int? {
         var best: Int?
         for extra in extraCandidates {
-            if let score = commandMatchScore(candidate: extra, titleCompact: entry.titleCompact,
-                                             term: term, isTitle: false, allowFuzzy: allowFuzzy) {
+            if let score = commandMatchScore(candidate: Candidate(extra), titleCompact: entry.titleCompact,
+                                             query: query, isTitle: false, allowFuzzy: allowFuzzy) {
                 best = best.map { max($0, score + 10) } ?? (score + 10)
             }
         }
         for (idx, candidate) in entry.candidates.enumerated() {
             if idx > 0 && onlyTitleFromBuiltIn { break }
             if let score = commandMatchScore(candidate: candidate, titleCompact: entry.titleCompact,
-                                             term: term, isTitle: idx == 0, allowFuzzy: allowFuzzy) {
+                                             query: query, isTitle: idx == 0, allowFuzzy: allowFuzzy) {
                 best = best.map { max($0, score) } ?? score
             }
         }
@@ -420,12 +470,13 @@ enum Search {
         if term.isEmpty {
             return scope == .commands ? allCommands.filter { options[$0.path]?.enabled ?? true } : []
         }
+        let query = TermQuery(term)
         if scope == .commands || scope == .all {
             if let query = DeveloperTool.query(text) { return [query.tool.hit] }
             if processQuery(text) != nil { return [.processes] }
         } else {
             // In `.apps` scope, keep lightweight app-action commands only (no inline trigger hijacking).
-            guard term.count >= 2 else { return [] }
+            guard query.count >= 2 else { return [] }
             let appScopeHits: [Hit] = [.translate, .uninstall, .switchApps]
             for target in appScopeHits {
                 guard let entry = commands.first(where: { $0.hit == target }) else { continue }
@@ -434,7 +485,7 @@ enum Search {
                 var extras = opt.aliasesCustomized ? opt.aliases.map { $0.lowercased() } : []
                 if opt.inlineEnabled && !opt.inlineTrigger.isEmpty { extras.append(opt.inlineTrigger) }
                 if bestScore(for: entry, extraCandidates: extras, onlyTitleFromBuiltIn: opt.aliasesCustomized,
-                             term: term, allowFuzzy: false) != nil {
+                             query: query, allowFuzzy: false) != nil {
                     return [target]
                 }
             }
@@ -442,26 +493,27 @@ enum Search {
         }
 
         // Window-group keyword expands all 9 window commands on Chinese or 3+ letters ("win", "window").
-        let allowWindowGroup = containsCJK(term) || term.count >= 3
-        let windowGroupScore = allowWindowGroup ? WindowCommand.groupAliases.compactMap {
-            commandMatchScore(candidate: $0, titleCompact: "窗口管理", term: term, isTitle: false, allowFuzzy: false)
+        let allowWindowGroup = query.hasCJK || query.count >= 3
+        let windowGroupScore = allowWindowGroup ? windowGroupCandidates.compactMap {
+            commandMatchScore(candidate: $0, titleCompact: "窗口管理", query: query, isTitle: false, allowFuzzy: false)
         }.max() : nil
 
         var scored: [(hit: Hit, score: Int, order: Int)] = []
         var seen = Set<String>()
         var order = 0
 
+        let inline = inlineHit(for: text, options: options)
         for entry in commands {
             let opt = options[entry.hit.path] ?? .default
             guard opt.enabled else { order += 1; continue }
             var extras = opt.aliasesCustomized ? opt.aliases.map { $0.lowercased() } : []
             if opt.inlineEnabled && !opt.inlineTrigger.isEmpty { extras.append(opt.inlineTrigger) }
             var score = bestScore(for: entry, extraCandidates: extras, onlyTitleFromBuiltIn: opt.aliasesCustomized,
-                                  term: term, allowFuzzy: true)
+                                  query: query, allowFuzzy: true)
             if entry.hit == .brew && !opt.aliasesCustomized && BrewFlow.matches(term) {
                 score = max(score ?? 0, 900)
             }
-            if let inline = inlineHit(for: text), inline == entry.hit,
+            if inline == entry.hit,
                (!opt.aliasesCustomized || !opt.inlineTrigger.isEmpty || opt.aliases.contains { $0.lowercased() == term }) {
                 score = max(score ?? 0, 1020)
             }
@@ -476,7 +528,7 @@ enum Search {
             guard opt.enabled else { order += 1; continue }
             let extras = opt.aliasesCustomized ? opt.aliases.map { $0.lowercased() } : []
             let direct = bestScore(for: entry, extraCandidates: extras, onlyTitleFromBuiltIn: opt.aliasesCustomized,
-                                   term: term, allowFuzzy: true)
+                                   query: query, allowFuzzy: true)
             let score = [direct, windowGroupScore].compactMap { $0 }.max()
             if let score, seen.insert(entry.hit.path).inserted {
                 scored.append((entry.hit, score, order))

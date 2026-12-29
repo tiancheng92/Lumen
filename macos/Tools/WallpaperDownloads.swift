@@ -7,7 +7,90 @@ struct WallpaperDownloads: Sendable {
         let newer: Bool
     }
 
+    struct Backup: Identifiable, Equatable, Sendable {
+        let directory: URL
+        let workshopID: String
+        let modified: Date
+        private let device: dev_t
+        private let inode: ino_t
+        var id: URL { directory }
+
+        fileprivate init?(_ directory: URL, in root: URL) {
+            let parts = directory.lastPathComponent.split(separator: "-", maxSplits: 2, omittingEmptySubsequences: false)
+            guard parts.count == 3, parts[0] == ".previous", let number = UInt64(parts[1]),
+                  number > 0, String(number) == parts[1], UUID(uuidString: String(parts[2])) != nil,
+                  directory.deletingLastPathComponent().standardizedFileURL.path == root.standardizedFileURL.path else { return nil }
+            let fd = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            guard fd >= 0 else { return nil }
+            defer { close(fd) }
+            var info = stat()
+            guard fstat(fd, &info) == 0 else { return nil }
+            self.directory = directory
+            workshopID = String(number)
+            device = info.st_dev
+            inode = info.st_ino
+            modified = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9)
+        }
+
+        func inUse(library: [WallpaperItem], activeIDs: Set<String>) -> Bool {
+            let prefix = directory.standardizedFileURL.path + "/"
+            return library.contains { $0.id.hasPrefix(prefix) } || activeIDs.contains { $0.hasPrefix(prefix) }
+        }
+
+        func sameDirectory(as other: Self) -> Bool {
+            directory == other.directory && workshopID == other.workshopID
+                && device == other.device && inode == other.inode
+        }
+    }
+
+    static let defaultRoot = URL.applicationSupportDirectory.appending(path: "Lumen/Workshop/431960", directoryHint: .isDirectory)
+
     let root: URL
+
+    static func removeAbandoned(in root: URL = defaultRoot) {
+        guard root.resolvingSymlinksInPath().path == root.standardizedFileURL.path else { return }
+        let parent = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard parent >= 0 else { return }
+        defer { close(parent) }
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) else { return }
+        for name in names {
+            guard name.hasPrefix(".download-"), UUID(uuidString: String(name.dropFirst(".download-".count))) != nil else { continue }
+            let fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { continue }
+            close(fd)
+            try? FileManager.default.removeItem(at: root.appending(path: name, directoryHint: .isDirectory))
+        }
+    }
+
+    func previousVersions() async throws -> [Backup] {
+        guard root.resolvingSymlinksInPath().path == root.standardizedFileURL.path else {
+            throw LumenError("工坊目录不能是符号链接。")
+        }
+        let entries: [URL]
+        do {
+            entries = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [])
+        } catch CocoaError.fileReadNoSuchFile { return [] }
+        var versions = [Backup]()
+        for entry in entries where entry.lastPathComponent.hasPrefix(".previous-") {
+            try Task.checkCancellation()
+            if let version = Backup(entry, in: root) { versions.append(version) }
+        }
+        return versions.sorted { $0.modified > $1.modified }
+    }
+
+    func canImport(_ backup: Backup) async -> Bool {
+        Backup(backup.directory, in: root)?.sameDirectory(as: backup) == true && Self.checked(backup.directory) != nil
+    }
+
+    func trash(_ backup: Backup, library: [WallpaperItem], activeIDs: Set<String>,
+               move: @Sendable (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }) async throws {
+        try Task.checkCancellation()
+        guard !backup.inUse(library: library, activeIDs: activeIDs),
+              Backup(backup.directory, in: root)?.sameDirectory(as: backup) == true else {
+            throw LumenError("旧版正在使用或目录已更改，请重新检查。")
+        }
+        try move(backup.directory)
+    }
 
     static func checked(_ directory: URL) -> WallpaperItem? {
         guard directory.resolvingSymlinksInPath().path == directory.standardizedFileURL.path,

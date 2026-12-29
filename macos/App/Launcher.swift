@@ -836,6 +836,7 @@ final class Launcher {
         do {
             guard let target, target != .current, !target.isTerminated else { throw LumenError(WindowAccess.noWindow) }
             try windows.run(command, pid: target.processIdentifier)
+            wallpapers.environmentChanged()
             WindowHint.dismiss()
             hide()
             if NSApp.isActive { target.activate() }

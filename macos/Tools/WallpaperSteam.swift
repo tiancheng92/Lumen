@@ -76,7 +76,10 @@ struct WallpaperSteamEvent: Decodable, Sendable {
     private(set) var finishing = false
     private(set) var subscribed = Set<String>()
     private(set) var subscribing: (item: Item, onImport: (@MainActor (URL) -> Void)?)?
-    private(set) var backups: [String: URL] = [:]
+    private(set) var backups: [WallpaperDownloads.Backup] = []
+    private(set) var managingBackup = false
+    @ObservationIgnored private var backupScan = UUID()
+    @ObservationIgnored private var backupTask: Task<Void, Never>?
     private(set) var local: [String: WallpaperDownloads.Local] = [:]
     private var task: Task<Void, Never>?
     var signingIn: Bool { !loggedIn && task != nil }
@@ -92,7 +95,7 @@ struct WallpaperSteamEvent: Decodable, Sendable {
     let pages: WallpaperWorkshopPage.Cache
     private let makeProcess: @MainActor () async throws -> Process
 
-    init(store: Store, root: URL = URL.applicationSupportDirectory.appending(path: "Lumen/Workshop/431960", directoryHint: .isDirectory),
+    init(store: Store, root: URL = WallpaperDownloads.defaultRoot,
          makeProcess: @escaping @MainActor () async throws -> Process = {
              let process = Process()
              process.executableURL = try await WallpaperRuntime.steamExecutable()
@@ -119,6 +122,9 @@ struct WallpaperSteamEvent: Decodable, Sendable {
         generation = UUID()
         task?.cancel()
         task = nil
+        backupTask?.cancel()
+        backupTask = nil
+        managingBackup = false
         transfer?.finish()
         transfer = nil
         session?.stop()
@@ -145,6 +151,101 @@ struct WallpaperSteamEvent: Decodable, Sendable {
         let status = await files.inspect(items, library: library)
         guard !Task.isCancelled, token == generation else { return }
         local = status
+        await refreshBackups()
+    }
+
+    private func refreshBackups() async {
+        let token = generation, scan = UUID()
+        backupScan = scan
+        do {
+            let versions = try await files.previousVersions()
+            guard !Task.isCancelled, token == generation, scan == backupScan else { return }
+            backups = versions
+        } catch {
+            guard !Task.isCancelled, token == generation, scan == backupScan else { return }
+            message = "无法读取工坊旧版，请检查目录权限。"
+        }
+    }
+
+    func startImportBackup(_ backup: WallpaperDownloads.Backup, onImport: @escaping @MainActor (URL) -> Void) {
+        guard !managingBackup else { return }
+        backupTask = Task { [weak self] in
+            await self?.importBackup(backup, onImport: onImport)
+        }
+    }
+
+    func importBackup(_ backup: WallpaperDownloads.Backup, onImport: @MainActor (URL) -> Void) async {
+        guard !managingBackup, backups.contains(backup), SessionActivity.current.active else { return }
+        managingBackup = true
+        defer { managingBackup = false }
+        let token = generation
+        let valid = await files.canImport(backup)
+        guard !Task.isCancelled, token == generation, backups.contains(backup), SessionActivity.current.active else { return }
+        guard valid else {
+            message = "旧版已更改或入口无效，请在访达中检查。"
+            await refreshBackups()
+            return
+        }
+        onImport(backup.directory)
+    }
+
+    func startTrashBackup(_ backup: WallpaperDownloads.Backup, library: [WallpaperItem], activeIDs: Set<String>) {
+        guard !managingBackup else { return }
+        backupTask = Task { [weak self] in
+            await self?.trashBackup(backup, library: library, activeIDs: activeIDs)
+        }
+    }
+
+    func trashBackup(_ backup: WallpaperDownloads.Backup, library: [WallpaperItem], activeIDs: Set<String>) async {
+        guard !managingBackup, backups.contains(backup), SessionActivity.current.active else { return }
+        managingBackup = true
+        defer { managingBackup = false }
+        let token = generation
+        do {
+            try await files.trash(backup, library: library, activeIDs: activeIDs)
+            guard !Task.isCancelled, token == generation else { return }
+            message = "已将所选旧版移到废纸篓。"
+        } catch {
+            guard !Task.isCancelled, token == generation else { return }
+            message = (error as? LumenError)?.message ?? "无法将旧版移到废纸篓，请检查目录权限。"
+        }
+        await refreshBackups()
+    }
+
+    func startTrashUnusedBackups(library: [WallpaperItem], activeIDs: Set<String>) {
+        guard !managingBackup else { return }
+        backupTask = Task { [weak self] in
+            await self?.trashUnusedBackups(library: library, activeIDs: activeIDs)
+        }
+    }
+
+    func trashUnusedBackups(library: [WallpaperItem], activeIDs: Set<String>,
+                            move: @Sendable (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }) async {
+        let targets = backups.filter { !$0.inUse(library: library, activeIDs: activeIDs) }
+        guard !managingBackup, !targets.isEmpty, SessionActivity.current.active else { return }
+        managingBackup = true
+        defer { managingBackup = false }
+        let token = generation
+        var removed = 0, failedCount = 0
+        for backup in targets {
+            guard !Task.isCancelled, token == generation, SessionActivity.current.active else { return }
+            do {
+                try await files.trash(backup, library: library, activeIDs: activeIDs, move: move)
+                removed += 1
+            } catch {
+                if Task.isCancelled || error is CancellationError { return }
+                failedCount += 1
+            }
+        }
+        guard !Task.isCancelled, token == generation else { return }
+        if failedCount == 0 {
+            message = "已将 \(removed) 个未使用的旧版移到废纸篓。"
+        } else if removed == 0 {
+            message = "无法将未使用的旧版移到废纸篓，请检查目录权限或使用状态。"
+        } else {
+            message = "已移到废纸篓 \(removed) 个旧版，另有 \(failedCount) 个未能移除。"
+        }
+        await refreshBackups()
     }
 
     func check(_ items: [Item]) {
@@ -371,10 +472,10 @@ struct WallpaperSteamEvent: Decodable, Sendable {
                     message = "正在校验作品…"
                     let (destination, backup) = try await files.install(item, from: scratch)
                     try Task.checkCancellation()
-                    backups[item.id] = backup
                     local[item.id] = .init(directory: destination, damaged: false, newer: false)
                     message = backup == nil ? "已下载 \(item.title)" : "已更新并保留旧版。"
                     onImport?(destination)
+                    if backup != nil { await refreshBackups() }
                     return
                 }
             }

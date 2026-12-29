@@ -55,6 +55,13 @@ import SQLite3
     precondition(rebuilt.selected?.pinned == true && rebuilt.selected?.searchDetails == image.extractedText)
     let thumbnail = await rebuilt.thumbnail(for: image.id, maxPixelSize: 96)
     precondition(thumbnail?.width == 96)
+    // Cached thumbnails survive without re-reading the DB until cleared on session lock.
+    let cachedThumbnail = await rebuilt.thumbnail(for: image.id, maxPixelSize: 96)
+    precondition(cachedThumbnail === thumbnail)
+    rebuilt.sessionActive = false
+    rebuilt.sessionActive = true
+    let reloadedThumbnail = await rebuilt.thumbnail(for: image.id, maxPixelSize: 96)
+    precondition(reloadedThumbnail?.width == 96 && reloadedThumbnail !== thumbnail)
     let renewed = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
     try rebuilt.pin(rebuilt.selected!, now: renewed)
     exec("DELETE FROM clipboard_index")
@@ -79,9 +86,19 @@ import SQLite3
     precondition(!history.copy(history.selected!, plain: false) && board.changeCount == version)
     history.closePanel()
     precondition(history.query.isEmpty && history.results.isEmpty && history.selected == nil)
+    let deadline = renewed.addingTimeInterval(86_400)
+    exec("CREATE TRIGGER refuse_delete BEFORE DELETE ON clipboard BEGIN SELECT RAISE(ABORT, 'rollback'); END")
+    try history.setRetentionDays(1, confirming: [image.id], now: deadline)
+    await history.finishWrites()
+    precondition(history.error != nil && history.retentionDays == 30 && history.clips.count == 1)
+    expectEqual(try store.get("clipboard_retention_days"), "30")
+    exec("DROP TRIGGER refuse_delete")
     try history.setRetentionDays(1)
+    await history.finishWrites()
+    precondition(history.error == nil && history.retentionDays == 1)
     precondition(history.clips.count == 1 && history.clips[0].date == renewed)
-    try history.removeExpired(now: renewed.addingTimeInterval(86_400))
+    history.removeExpired(now: deadline)
+    await history.finishWrites()
     precondition(history.clips.isEmpty && history.results.isEmpty)
     for table in ["clipboard", "clipboard_index", "clipboard_summary", "clipboard_search"] {
         var statement: OpaquePointer?

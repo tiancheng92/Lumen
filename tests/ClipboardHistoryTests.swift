@@ -1,4 +1,5 @@
 import AppKit
+import os
 
 extension ClipboardHistory {
     func recordAndWait(_ clip: Clip) async throws {
@@ -83,6 +84,7 @@ extension ClipboardHistory {
         expectEqual(history.resultCount, 1)
         history.query = ""
         try history.clear()
+        await history.finishWrites()
     }
     let sample = " 模拟字段\n"
     try history.copySensitive(sample)
@@ -232,6 +234,9 @@ extension ClipboardHistory {
     try restored.delete(ClipSummary(email))
     precondition(restored.selectedID == color.id)
     try restored.clear()
+    precondition(restored.cleaning && restored.pending != nil && !restored.clips.isEmpty)
+    await restored.finishWrites()
+    precondition(!restored.cleaning && restored.error == nil && restored.store.searchReader == nil)
     precondition(restored.clips.isEmpty && restored.results.isEmpty && restored.selected == nil)
     try restored.setEnabled(false)
     let reopened = try ClipboardHistory(store: openStore(), board: board)
@@ -250,8 +255,8 @@ extension ClipboardHistory {
         try await reopened.recordAndWait(due)
         try await reopened.recordAndWait(later)
         let boundary = due.date.addingTimeInterval(Double(days) * 86_400)
-        try reopened.removeExpired(now: boundary.addingTimeInterval(1))
-        precondition(reopened.clips.count == 3)
+        reopened.removeExpired(now: boundary.addingTimeInterval(1))
+        precondition(reopened.pending == nil && reopened.clips.count == 3)
         let expired = reopened.expiredIDs(after: days, now: boundary)
         expectEqual(expired, [due.id])
         do {
@@ -261,8 +266,12 @@ extension ClipboardHistory {
         expectEqual(reopened.clips.count, 3)
         expectEqual(try reopened.store.get("clipboard_retention_days"), "0")
         try reopened.setRetentionDays(days, confirming: expired, now: boundary)
+        precondition(reopened.cleaning && reopened.retentionDays == 0)
+        await reopened.finishWrites()
         precondition(reopened.clips.map(\.id) == [pinned.id, later.id])
-        try reopened.removeExpired(now: boundary.addingTimeInterval(1))
+        reopened.removeExpired(now: boundary.addingTimeInterval(1))
+        precondition(reopened.cleaning)
+        await reopened.finishWrites()
         precondition(reopened.clips.map(\.id) == [pinned.id] && reopened.results.map(\.id) == [pinned.id])
     }
     do {
@@ -296,11 +305,14 @@ extension ClipboardHistory {
     precondition(afterRestart.selected?.date == unpinned && afterRestart.clips.first?.date == unpinned)
     let version = board.changeCount
     let deadline = unpinned.addingTimeInterval(30 * 86_400)
-    try paused.removeExpired(now: deadline.addingTimeInterval(-1))
+    paused.removeExpired(now: deadline.addingTimeInterval(-1))
+    await paused.finishWrites()
     precondition(paused.clips.count == 1)
     paused.poll(now: deadline)
+    await paused.finishWrites()
     precondition(paused.clips.isEmpty && board.changeCount == version)
     try paused.setRetentionDays(0)
+    await paused.finishWrites()
     precondition(paused.pollInterval == nil)
     let old = fixture("永不清理")
     try await paused.recordAndWait(old)
@@ -357,6 +369,9 @@ extension ClipboardHistory {
     } catch is LumenError {}
     precondition(!reloaded.limits.active && reloaded.clips.count == count + 1)
     try reloaded.setLimits(limited, confirming: overflow)
+    precondition(reloaded.cleaning && !reloaded.limits.active)
+    await reloaded.finishWrites()
+    precondition(!reloaded.cleaning && reloaded.limits == limited)
     precondition(reloaded.clips.count == 101 && reloaded.clips.first?.id == pinnedID)
     let newest = fixture("newest item")
     try await reloaded.recordAndWait(newest)
@@ -373,6 +388,7 @@ extension ClipboardHistory {
     expectEqual(capped.clips.count, 100)
     precondition(capped.store.databaseBytes > 0)
     try capped.setLimits(ClipboardLimits())
+    await capped.finishWrites()
     let reader = try capped.store.clipReader(search: true)
     let same = try capped.store.clipReader(search: true)
     let previewReader = try capped.store.clipReader()
@@ -392,9 +408,30 @@ extension ClipboardHistory {
     expectEqual(try await reader.matches("distinctive", within: nil), [added.id])
     try writer.removeClips([added.id])
     expectEqual(try await reader.matches("distinctive", within: nil), [])
+    // Deleting the newest row and inserting a new clip can reuse SQLite's max rowid.
+    let reused = fixture("reused rowid payload")
+    try writer.saveClip(reused)
+    expectEqual(try await reader.matches("distinctive", within: nil), [])
+    expectEqual(try await reader.matches("reused", within: nil), [reused.id])
+    try writer.removeClips([reused.id])
+    capped.openPanel()
+    capped.query = "newest"
+    try await waitForSearch(capped)
+    expectEqual(capped.resultIDs, [next.id])
     capped.closePanel()
-    let reset = try capped.store.clipReader(search: true)
-    precondition(reset !== reader)
+    precondition(capped.results.isEmpty && capped.query.isEmpty && capped.store.searchReader === reader)
+    try await capped.recordAndWait(added)
+    capped.openPanel()
+    capped.query = "distinctive"
+    try await waitForSearch(capped)
+    expectEqual(capped.resultIDs, [added.id])
+    precondition(capped.store.searchReader === reader)
+    capped.sessionActive = false
+    precondition(capped.store.searchReader == nil && capped.results.isEmpty && !capped.searching)
+    capped.sessionActive = true
+    try await waitForSearch(capped)
+    expectEqual(capped.resultIDs, [added.id])
+    precondition(capped.store.searchReader !== reader)
     print("Clipboard quotas, pins, confirmation, independent readers and cache invalidation OK")
 }
 
@@ -460,4 +497,36 @@ extension ClipboardHistory {
     expectEqual(persisted.map(\.text), ["after clear"])
     expectEqual(history.clips.map(\.id), persisted.map(\.id))
     precondition(history.error == nil && !history.loading)
+
+    let confirmed = history.expiredIDs(after: 1, now: .distantFuture)
+    copy("arrived before confirmation")
+    history.poll()
+    try history.setRetentionDays(1, confirming: confirmed, now: .distantFuture)
+    await history.finishWrites()
+    precondition(history.error != nil && !history.cleaning && history.retentionDays == 30)
+    expectEqual(try store.get("clipboard_retention_days"), "30")
+    expectEqual(try store.loadClips().count, 2)
+
+    // Automatic expiration must neither clear unrelated errors nor flicker cleaning while idle writes run.
+    let preservedError = history.error
+    history.removeExpired(now: Date(timeIntervalSince1970: 0))
+    precondition(!history.cleaning)
+    history.removeExpired(now: .distantFuture)
+    await history.finishWrites()
+    precondition(history.clips.isEmpty && history.error == preservedError)
+
+    // Idle polling backs off after inactivity and snaps back on input or new copies.
+    let simulatedIdle = OSAllocatedUnfairLock<TimeInterval>(initialState: 0)
+    let idleBoard = NSPasteboard.withUniqueName()
+    defer { idleBoard.releaseGlobally() }
+    let idleHistory = try ClipboardHistory(store: store, board: idleBoard, browsing: false,
+                                           idleSeconds: { simulatedIdle.withLock { $0 } })
+    await idleHistory.finishWrites()
+    precondition(idleHistory.pollInterval == 0.3)
+    simulatedIdle.withLock { $0 = 20 }
+    idleHistory.poll(monotonic: .now + .seconds(20))
+    precondition(idleHistory.pollInterval == 1.5)
+    simulatedIdle.withLock { $0 = 0 }
+    idleHistory.poll(monotonic: .now + .seconds(21))
+    precondition(idleHistory.pollInterval == 0.3)
 }

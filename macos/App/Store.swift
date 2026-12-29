@@ -34,7 +34,7 @@ final class Store {
         }
     }
     private var reader: ClipReader?
-    private var searchReader: ClipReader?
+    private(set) var searchReader: ClipReader?
     private(set) lazy var clipWriter = ClipWriter(path: path)
 
     init(directory: URL, legacyKey: @escaping (String) throws -> SymmetricKey = Store.keychainKey) throws {
@@ -57,9 +57,10 @@ final class Store {
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOFOLLOW
         guard sqlite3_open_v2(path, &db, flags, nil) == SQLITE_OK else { throw error }
         try files.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        sqlite3_busy_timeout(db, 1000)
+        sqlite3_busy_timeout(db, 5000)
         try run("PRAGMA foreign_keys=ON")
         try run("PRAGMA journal_mode=WAL")
+        try run("PRAGMA synchronous=NORMAL")
         try transaction { try initializeSchema() }
         var version: Int32 = 0
         try run("PRAGMA user_version") { version = sqlite3_column_int($0, 0) }
@@ -132,13 +133,24 @@ final class Store {
                 )
                 """)
         }
-        // Masks follow clipboard_search row order, including changes from other connections.
-        try run("CREATE TABLE IF NOT EXISTS clipboard_search_revision(id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL)")
-        try run("INSERT OR IGNORE INTO clipboard_search_revision VALUES(1, 0)")
-        for operation in ["INSERT", "UPDATE", "DELETE"] {
+        // Masks follow clipboard_search rowids, including changes from other connections.
+        try run("CREATE TABLE IF NOT EXISTS clipboard_search_revision(id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL, mutations INTEGER NOT NULL DEFAULT 0)")
+        var hasMutationsColumn = false
+        try run("SELECT 1 FROM pragma_table_info('clipboard_search_revision') WHERE name='mutations'") { _ in hasMutationsColumn = true }
+        if !hasMutationsColumn {
+            try run("ALTER TABLE clipboard_search_revision ADD COLUMN mutations INTEGER NOT NULL DEFAULT 0")
+            try run("DROP TRIGGER IF EXISTS clipboard_search_UPDATE")
+            try run("DROP TRIGGER IF EXISTS clipboard_search_DELETE")
+        }
+        try run("INSERT OR IGNORE INTO clipboard_search_revision(id, revision, mutations) VALUES(1, 0, 0)")
+        try run("""
+            CREATE TRIGGER IF NOT EXISTS clipboard_search_INSERT AFTER INSERT ON clipboard_search
+            BEGIN UPDATE clipboard_search_revision SET revision=revision+1; END
+            """)
+        for operation in ["UPDATE", "DELETE"] {
             try run("""
                 CREATE TRIGGER IF NOT EXISTS clipboard_search_\(operation) AFTER \(operation) ON clipboard_search
-                BEGIN UPDATE clipboard_search_revision SET revision=revision+1; END
+                BEGIN UPDATE clipboard_search_revision SET revision=revision+1, mutations=mutations+1; END
                 """)
         }
         let translationLanguages = "zh:en"
@@ -215,8 +227,11 @@ final class Store {
         legacyKey = { _ in throw LumenError("后台任务不能访问钥匙串。") }
         let flags = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE
         guard sqlite3_open_v2(path, &db, flags | SQLITE_OPEN_NOFOLLOW, nil) == SQLITE_OK else { throw error }
-        sqlite3_busy_timeout(db, 1000)
-        if !readOnly { try run("PRAGMA foreign_keys=ON") }
+        sqlite3_busy_timeout(db, 5000)
+        if !readOnly {
+            try run("PRAGMA foreign_keys=ON")
+            try run("PRAGMA synchronous=NORMAL")
+        }
     }
 
     deinit { sqlite3_close(db) }
@@ -237,6 +252,23 @@ final class Store {
                 sqlite3_bind_blob64(stmt, Int32(args.count + 1), $0.baseAddress, UInt64($0.count), transient)
             }
             guard code == SQLITE_OK else { throw error }
+        }
+        while true {
+            switch sqlite3_step(stmt) {
+            case SQLITE_ROW: try row(stmt)
+            case SQLITE_DONE: return
+            default: throw error
+            }
+        }
+    }
+
+    private func run(_ sql: String, intArgs: [Int64],
+                     row: (OpaquePointer) throws -> Void = { _ in }) throws {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw error }
+        defer { sqlite3_finalize(stmt) }
+        for (i, value) in intArgs.enumerated() {
+            guard sqlite3_bind_int64(stmt, Int32(i + 1), value) == SQLITE_OK else { throw error }
         }
         while true {
             switch sqlite3_step(stmt) {
@@ -691,10 +723,14 @@ final class Store {
     }
 
     actor ClipReader {
+        private static let maxMasks = 100_000 // <= 4 MiB with 8-byte rowid + 32-byte mask
         fileprivate let path: String
         fileprivate let key: SymmetricKey
         private var connection: Store?
         private var version: Int64?
+        private var mutations: Int64?
+        private var complete = false
+        private var rowids: [Int64] = []
         private var masks: [LumenClipMask] = []
 
         fileprivate init(path: String, key: SymmetricKey) {
@@ -719,63 +755,120 @@ final class Store {
         }
 
         func matches(_ term: String, within candidates: [UUID]?) throws -> Set<UUID> {
-            try Self.scan(database(), term: term, candidates: candidates, key: key, version: &version, masks: &masks)
+            try Self.scan(database(), term: term, candidates: candidates, key: key,
+                          version: &version, mutations: &mutations, complete: &complete,
+                          rowids: &rowids, masks: &masks)
+        }
+
+        @discardableResult
+        private static func matchRow(_ store: Store, row: OpaquePointer, idColumn: Int32, payloadColumn: Int32,
+                                     key: SymmetricKey, context: inout [UInt8], prefixLength: Int,
+                                     query: OpaquePointer, matches: inout Set<UUID>,
+                                     computeMask: Bool = false) throws -> LumenClipMask? {
+            try autoreleasepool {
+                guard let id = sqlite3_column_text(row, idColumn), sqlite3_column_bytes(row, idColumn) == 36 else {
+                    throw store.invalidClip
+                }
+                context.withUnsafeMutableBytes { buffer in
+                    buffer.baseAddress!.advanced(by: prefixLength).copyMemory(from: id, byteCount: 36)
+                }
+                guard let bytes = sqlite3_column_blob(row, payloadColumn) else { throw store.invalidClip }
+                let sealed = UnsafeRawBufferPointer(start: bytes, count: Int(sqlite3_column_bytes(row, payloadColumn)))
+                guard let data = try? store.open(sealed, key: key, context: context) else { throw store.invalidClip }
+                var computed: LumenClipMask?
+                let found = data.withUnsafeBytes { raw in
+                    let text = raw.bindMemory(to: UInt8.self).baseAddress
+                    if computeMask { computed = lumen_clip_mask(text, UInt(raw.count)) }
+                    return lumen_clip_matches(text, UInt(raw.count), query)
+                }
+                if found, let uuid = UUID(uuidString: String(cString: id)) { matches.insert(uuid) }
+                return computed
+            }
         }
 
         private static func scan(_ store: Store, term: String, candidates: [UUID]?, key: SymmetricKey,
-                                 version: inout Int64?, masks: inout [LumenClipMask]) throws -> Set<UUID> {
+                                 version: inout Int64?, mutations: inout Int64?, complete: inout Bool,
+                                 rowids: inout [Int64], masks: inout [LumenClipMask]) throws -> Set<UUID> {
             try Task.checkCancellation()
             guard candidates?.isEmpty != true, !term.utf8.contains(0), let query = lumen_clip_query(term) else { return [] }
             defer { lumen_clip_query_free(query) }
             var matches = Set<UUID>()
-            var sql = "SELECT id,payload FROM clipboard_search"
-            if let candidates {
-                let slots = Array(repeating: "?", count: candidates.count).joined(separator: ",")
-                sql += " WHERE id IN (\(slots))"
-            } else {
-                sql += " ORDER BY rowid"
-                // Read the revision and scan rows in one WAL snapshot.
-                try store.run("BEGIN")
-            }
-            defer { if candidates == nil { try? store.run("ROLLBACK") } }
-            if candidates == nil {
-                var current: Int64?
-                try store.run("SELECT revision FROM clipboard_search_revision WHERE id=1") { row in
-                    current = sqlite3_column_int64(row, 0)
-                }
-                guard let current else { throw store.invalidClip }
-                if version != current {
-                    masks.removeAll(keepingCapacity: true)
-                    version = current
-                }
-            }
             var context = Array("clipboard_search:".utf8)
             let prefixLength = context.count
             context += [UInt8](repeating: 0, count: 36)
-            var index = 0
-            try store.run(sql, candidates?.map(\.uuidString) ?? []) { row in
-                try Task.checkCancellation()
-                let i = index
-                index += 1
-                if candidates == nil, i < masks.count, !lumen_clip_candidate(masks[i], query) { return }
-                try autoreleasepool {
-                    guard let id = sqlite3_column_text(row, 0), sqlite3_column_bytes(row, 0) == 36 else {
-                        throw store.invalidClip
-                    }
-                    context.withUnsafeMutableBytes { buffer in
-                        buffer.baseAddress!.advanced(by: prefixLength).copyMemory(from: id, byteCount: 36)
-                    }
-                    let data = try store.decrypt(row, key: key, context: context)
-                    let found = data.withUnsafeBytes { bytes in
-                        let text = bytes.bindMemory(to: UInt8.self).baseAddress
-                        if candidates == nil, i == masks.count, i < 131_072 { // 4 MiB maximum
-                            masks.append(lumen_clip_mask(text, UInt(bytes.count)))
-                        }
-                        return lumen_clip_matches(text, UInt(bytes.count), query)
-                    }
-                    if found, let uuid = UUID(uuidString: String(cString: id)) { matches.insert(uuid) }
+
+            if let candidates {
+                let slots = Array(repeating: "?", count: candidates.count).joined(separator: ",")
+                try store.run("SELECT id,payload FROM clipboard_search WHERE id IN (\(slots))", candidates.map(\.uuidString)) { row in
+                    try Task.checkCancellation()
+                    try matchRow(store, row: row, idColumn: 0, payloadColumn: 1, key: key,
+                                 context: &context, prefixLength: prefixLength, query: query, matches: &matches)
+                }
+                return matches
+            }
+
+            // Read the revision and scan rows in one WAL snapshot.
+            try store.run("BEGIN")
+            defer { try? store.run("ROLLBACK") }
+            var currentRev: Int64?
+            var currentMut: Int64?
+            try store.run("SELECT revision, mutations FROM clipboard_search_revision WHERE id=1") { row in
+                currentRev = sqlite3_column_int64(row, 0)
+                currentMut = sqlite3_column_int64(row, 1)
+            }
+            guard let currentRev, let currentMut else { throw store.invalidClip }
+
+            if mutations != currentMut {
+                rowids.removeAll(keepingCapacity: true)
+                masks.removeAll(keepingCapacity: true)
+                complete = false
+                mutations = currentMut
+                version = currentRev
+            } else if version != currentRev {
+                // Only INSERTs occurred since last scan; existing rowids and masks remain valid.
+                complete = false
+                version = currentRev
+            }
+
+            // Check cached masks in memory and fetch only candidate rowids from SQLite.
+            var candidateRowids: [Int64] = []
+            for i in 0..<masks.count {
+                if (i & 1023) == 0 { try Task.checkCancellation() }
+                if lumen_clip_candidate(masks[i], query) {
+                    candidateRowids.append(rowids[i])
                 }
             }
+            for start in stride(from: 0, to: candidateRowids.count, by: 256) {
+                try Task.checkCancellation()
+                let batch = candidateRowids[start..<min(start + 256, candidateRowids.count)]
+                let slots = Array(repeating: "?", count: batch.count).joined(separator: ",")
+                try store.run("SELECT id,payload FROM clipboard_search WHERE rowid IN (\(slots))", intArgs: Array(batch)) { row in
+                    try Task.checkCancellation()
+                    try matchRow(store, row: row, idColumn: 0, payloadColumn: 1, key: key,
+                                 context: &context, prefixLength: prefixLength, query: query, matches: &matches)
+                }
+            }
+
+            guard !complete else { return matches }
+
+            var overflowed = false
+            let tailSQL = rowids.isEmpty
+                ? "SELECT rowid,id,payload FROM clipboard_search ORDER BY rowid"
+                : "SELECT rowid,id,payload FROM clipboard_search WHERE rowid > ? ORDER BY rowid"
+            let tailArgs = rowids.last.map { [$0] } ?? []
+            try store.run(tailSQL, intArgs: tailArgs) { row in
+                try Task.checkCancellation()
+                let rowid = sqlite3_column_int64(row, 0)
+                let canCache = masks.count < Self.maxMasks
+                if !canCache { overflowed = true }
+                if let mask = try matchRow(store, row: row, idColumn: 1, payloadColumn: 2, key: key,
+                                           context: &context, prefixLength: prefixLength, query: query,
+                                           matches: &matches, computeMask: canCache) {
+                    rowids.append(rowid)
+                    masks.append(mask)
+                }
+            }
+            complete = !overflowed
             return matches
         }
     }
@@ -832,21 +925,32 @@ final class Store {
     func removeClips(_ ids: [UUID], retentionDays: Int? = nil, limits: ClipboardLimits? = nil) throws {
         guard !ids.isEmpty || retentionDays != nil || limits != nil else { return }
         if !ids.isEmpty && verifiedClipKey == nil { _ = try loadHeaders() }
-        try transaction {
-            if let retentionDays { try set("clipboard_retention_days", String(retentionDays)) }
-            if let limits {
-                try set("clipboard_max_count", String(limits.count))
-                try set("clipboard_max_mib", String(limits.mebibytes))
+        if retentionDays != nil || limits != nil {
+            try transaction {
+                if let retentionDays { try set("clipboard_retention_days", String(retentionDays)) }
+                if let limits {
+                    try set("clipboard_max_count", String(limits.count))
+                    try set("clipboard_max_mib", String(limits.mebibytes))
+                }
+                try deleteRows(ids)
             }
-            try deleteRows(ids)
+            return
+        }
+        // Release the WAL writer lock between chunks so UI writes are never starved during bulk clears.
+        for start in stride(from: 0, to: ids.count, by: 1024) {
+            let chunk = ids[start..<min(start + 1024, ids.count)]
+            try transaction { try deleteRows(chunk) }
         }
     }
 
-    private func deleteRows(_ ids: [UUID]) throws {
-        for start in stride(from: 0, to: ids.count, by: 256) {
-            let batch = ids[start..<min(start + 256, ids.count)]
+    private func deleteRows(_ ids: some RandomAccessCollection<UUID>) throws {
+        var cursor = ids.startIndex
+        while cursor < ids.endIndex {
+            let next = ids.index(cursor, offsetBy: 256, limitedBy: ids.endIndex) ?? ids.endIndex
+            let batch = ids[cursor..<next]
             let slots = Array(repeating: "?", count: batch.count).joined(separator: ",")
             try run("DELETE FROM clipboard WHERE local=1 AND id IN (\(slots))", batch.map(\.uuidString))
+            cursor = next
         }
     }
 

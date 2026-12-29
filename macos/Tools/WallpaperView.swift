@@ -64,7 +64,7 @@ struct WallpaperView: PanelPage {
             }.lumenPageHeader()
             Divider()
             if workshop {
-                WallpaperWorkshop(steam: flow.steam, library: flow.settings.library,
+                WallpaperWorkshop(steam: flow.steam, library: flow.settings.library, importing: flow.importing,
                                   activeIDs: Set(flow.displays.compactMap { $0.playing })) { url in
                     flow.importItems([url])
                 }.padding(16)

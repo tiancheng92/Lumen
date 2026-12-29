@@ -120,6 +120,7 @@ import os
     try await wallpaperSteamTests(in: folder.appending(path: "steam"), fresh: item, existing: existing)
     let db = folder.appending(path: "pages")
     let store = try Store(directory: db)
+    try await workshopBackupTests(store: store, root: folder.appending(path: "versions"), item: item, source: destination)
     let pages = WallpaperWorkshopPage.Cache(store: store)
     let home = WallpaperWorkshopPage.url(text: "", kind: "", page: 1)
     let now = Date.now
@@ -134,6 +135,87 @@ import os
     let saved = try store.get("steam_workshop_home")
     try store.set("steam_workshop_home", saved.replacingOccurrences(of: item.id, with: "../bad"))
     precondition(WallpaperWorkshopPage.Cache(store: store).entry(for: home) == nil)
+}
+
+@MainActor private func workshopBackupTests(store: Store, root: URL, item: WallpaperSteam.Item, source: URL) async throws {
+    let fm = FileManager.default
+    let files = WallpaperDownloads(root: root)
+    let steam = WallpaperSteam(store: store, root: root)
+    await steam.inspect([], library: [])
+    precondition(steam.backups.isEmpty && steam.message == nil)
+    var expected = Set<String>()
+    for version in 1...4 {
+        let scratch = try await files.stage()
+        let staged = scratch.appending(path: item.id)
+        try fm.copyItem(at: source, to: staged)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: Double(version))], ofItemAtPath: staged.path)
+        let (_, old) = try await files.install(item, from: scratch)
+        if let old { expected.insert(old.standardizedFileURL.path) }
+        try fm.removeItem(at: scratch)
+    }
+    let current = root.appending(path: item.id)
+    let prefix = ".previous-\(item.id)-"
+    try fm.createSymbolicLink(at: root.appending(path: prefix + UUID().uuidString), withDestinationURL: current)
+    try Data().write(to: root.appending(path: prefix + UUID().uuidString))
+    for invalid in [prefix + "invalid", ".previous-001-\(UUID())", ".download-\(UUID())"] {
+        try fm.createDirectory(at: root.appending(path: invalid), withIntermediateDirectories: false)
+    }
+    await steam.inspect([item], library: [])
+    precondition(steam.local[item.id]?.damaged == false && steam.backups.count == 3)
+    steam.stop()
+    await steam.inspect([], library: [])
+    precondition(Set(steam.backups.map { $0.directory.standardizedFileURL.path }) == expected)
+    expectEqual(steam.backups.map { $0.modified.timeIntervalSince1970 }, [3, 2, 1])
+    let selected = steam.backups[1]
+    // Inspecting a backup folder in Finder creates .DS_Store and changes directory mtime without changing inode.
+    try Data([0]).write(to: selected.directory.appending(path: ".DS_Store"))
+    var imported: URL?
+    await steam.importBackup(selected) { imported = $0 }
+    precondition(imported == selected.directory)
+    let entry = try WallpaperItem.read(selected.directory)
+    for (library, active) in [([entry], Set<String>()), ([], Set([entry.id]))] {
+        do {
+            try await files.trash(selected, library: library, activeIDs: active) { _ in
+                preconditionFailure("Moved a referenced backup")
+            }
+            preconditionFailure("Accepted an in-use backup")
+        } catch is LumenError {}
+    }
+    let trash = root.appending(path: "mock-trash")
+    try await files.trash(selected, library: [], activeIDs: []) { try FileManager.default.moveItem(at: $0, to: trash) }
+    await steam.inspect([], library: [])
+    precondition(steam.backups.count == 2 && WallpaperDownloads.checked(current) != nil)
+    try fm.copyItem(at: trash, to: selected.directory)
+    do {
+        try await files.trash(selected, library: [], activeIDs: []) { _ in preconditionFailure("Moved a replacement") }
+        preconditionFailure("Accepted a stale backup")
+    } catch is LumenError {}
+    // External removal refreshes the backup list when import fails.
+    await steam.inspect([], library: [])
+    precondition(steam.backups.count == 3)
+    let vanished = steam.backups[0]
+    try fm.removeItem(at: vanished.directory)
+    imported = nil
+    await steam.importBackup(vanished) { imported = $0 }
+    precondition(imported == nil && steam.backups.count == 2)
+    // Bulk cleanup removes unused backups while preserving in-use entries.
+    let kept = try WallpaperItem.read(steam.backups[0].directory)
+    let trashedCount = OSAllocatedUnfairLock(initialState: 0)
+    await steam.trashUnusedBackups(library: [kept], activeIDs: []) { url in
+        trashedCount.withLock { $0 += 1 }
+        try FileManager.default.removeItem(at: url)
+    }
+    precondition(trashedCount.withLock { $0 } == 1 && steam.backups.count == 1
+                 && steam.backups[0].directory.standardizedFileURL.path == kept.directory.standardizedFileURL.path)
+    // Abandoned download staging folders are cleaned up without touching valid entries or symlinks.
+    let abandoned = root.appending(path: ".download-\(UUID())")
+    try fm.createDirectory(at: abandoned, withIntermediateDirectories: false)
+    let symlinkedDownload = root.appending(path: ".download-\(UUID())")
+    try fm.createSymbolicLink(at: symlinkedDownload, withDestinationURL: current)
+    WallpaperDownloads.removeAbandoned(in: root)
+    precondition(!fm.fileExists(atPath: abandoned.path) && fm.fileExists(atPath: current.path))
+    precondition((try? fm.attributesOfItem(atPath: symlinkedDownload.path)[.type] as? FileAttributeType) == .typeSymbolicLink)
+    precondition(WallpaperDownloads.checked(current) != nil)
 }
 
 @MainActor private func wallpaperSteamTests(in directory: URL, fresh: WallpaperSteam.Item, existing: WallpaperSteam.Item) async throws {

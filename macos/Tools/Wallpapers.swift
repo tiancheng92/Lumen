@@ -107,6 +107,7 @@ final class Wallpapers {
     @ObservationIgnored let steam: WallpaperSteam
     @ObservationIgnored private var scan: Task<Void, Never>?
     @ObservationIgnored private var monitor: Task<Void, Never>?
+    @ObservationIgnored private var monitorWake: (id: UUID, signal: AsyncStream<Void>.Continuation)?
     @ObservationIgnored private var event: Task<Void, Never>?
     @ObservationIgnored private var releasePlayers: Task<Void, Never>?
     @ObservationIgnored private var pendingSave: Task<Void, Never>?
@@ -135,6 +136,8 @@ final class Wallpapers {
         if !value {
             event?.cancel()
             monitor?.cancel()
+            monitorWake?.signal.finish()
+            monitorWake = nil
             output.cancel()
             leave()
             if brief, !output.locked, !output.recovery, displays.contains(where: { $0.player != nil }),
@@ -254,8 +257,13 @@ final class Wallpapers {
         event?.cancel()
         event = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(130)) } catch { return }
-            self?.monitorPlayback()
+            self?.wakeMonitor()
         }
+    }
+
+    private func wakeMonitor() {
+        if let monitorWake { monitorWake.signal.yield() }
+        else { monitorPlayback() }
     }
 
     func leave() {
@@ -704,8 +712,34 @@ final class Wallpapers {
         }
     }
 
+    struct WindowGesture {
+        var drags: UInt32
+
+        mutating func released(drags current: UInt32, clicks: Int) -> Bool {
+            defer { drags = current }
+            return current != drags || clicks == 2
+        }
+    }
+
+    private func observeWindowGestures() -> Any? {
+        // Only wake on release, without delivering every drag event to Lumen.
+        var gesture = WindowGesture(drags: CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDragged))
+        return NSEvent.addGlobalMonitorForEvents(matching: .leftMouseUp) { [weak self] event in
+            let drags = CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDragged)
+            if gesture.released(drags: drags, clicks: event.clickCount) { self?.environmentChanged() }
+        }
+    }
+
+    static func nextIdleChecks(previous: [CGDirectDisplayID: Double]?, current: [CGDirectDisplayID: Double],
+                               idleChecks: Int) -> Int {
+        guard let previous, previous == current else { return 0 }
+        return min(idleChecks + 1, 6)
+    }
+
     private func monitorPlayback() {
         monitor?.cancel()
+        monitorWake?.signal.finish()
+        monitorWake = nil
         guard active else { monitor = nil; return }
         routeSound()
         let targets = displays.filter {
@@ -715,38 +749,55 @@ final class Wallpapers {
         }
         guard !targets.isEmpty else { monitor = nil; return }
         let ids = targets.compactMap { plan($0).smartPause ? $0.number : nil }
+        let (wakes, wake) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let wakeID = UUID()
+        monitorWake = (wakeID, wake)
         monitor = Task { [weak self] in
             var previousHidden: [CGDirectDisplayID: Double]?
             var idleChecks = 0
-            while !Task.isCancelled {
+            var gestures: Any?
+            var iterator = wakes.makeAsyncIterator()
+            defer {
+                if let gestures { NSEvent.removeMonitor(gestures) }
+                wake.finish()
+                if self?.monitorWake?.id == wakeID { self?.monitorWake = nil }
+            }
+            while !Task.isCancelled, self != nil {
                 let front = ids.isEmpty ? nil : NSWorkspace.shared.frontmostApplication?.processIdentifier
                 let (hidden, poll) = await Self.hiddenDisplays(ids, front: front)
                 guard !Task.isCancelled else { return }
-                if let previousHidden, previousHidden == hidden {
-                    idleChecks = min(idleChecks + 1, 6)
-                } else {
-                    idleChecks = 0
+                if poll, gestures == nil {
+                    gestures = self?.observeWindowGestures()
+                } else if !poll, let token = gestures {
+                    NSEvent.removeMonitor(token)
+                    gestures = nil
                 }
+                idleChecks = Self.nextIdleChecks(previous: previousHidden, current: hidden, idleChecks: idleChecks)
                 previousHidden = hidden
                 for display in targets {
                     self?.tick(display, coverage: hidden[display.number] ?? 0)
                     guard !Task.isCancelled else { return }
                 }
                 let deadline = targets.compactMap(\.deadline).min()
-                guard let wake = Self.nextWake(poll: poll, deadline: deadline, now: .now,
-                                               smartPause: !ids.isEmpty, idleChecks: idleChecks) else { return }
+                guard let deadlineWake = Self.nextWake(poll: poll, deadline: deadline, now: .now,
+                                                       smartPause: !ids.isEmpty, idleChecks: idleChecks) else { return }
                 // Coalesce background checks inside the existing response window. Never advance a rotation.
                 let slack: Duration = deadline == nil
                     ? (poll ? (idleChecks >= 3 ? .milliseconds(250) : .milliseconds(80)) : .milliseconds(400))
                     : .zero
-                try? await Task.sleep(until: wake - slack, tolerance: slack, clock: .continuous)
+                let timer = Task {
+                    try? await Task.sleep(until: deadlineWake - slack, tolerance: slack, clock: .continuous)
+                    if !Task.isCancelled { wake.yield() }
+                }
+                _ = await iterator.next()
+                timer.cancel()
             }
         }
     }
 
     static func nextWake(poll: Bool, deadline: ContinuousClock.Instant?, now: ContinuousClock.Instant,
                          smartPause: Bool = false, idleChecks: Int = 0) -> ContinuousClock.Instant? {
-        // Back off polling while window coverage is steady; environmentChanged resets immediately.
+        // Back off polling while window coverage is steady; environmentChanged wakes without losing steady backoff.
         let interval = idleChecks < 3 ? 2 : idleChecks < 6 ? 4 : 8
         let check = poll ? now + .seconds(interval) : smartPause ? now + .seconds(10) : nil
         guard let deadline else { return check }

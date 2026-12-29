@@ -91,6 +91,7 @@ struct ClipboardView: View {
                     .font(.system(size: 15, weight: .medium)).frame(width: 30, height: 30)
             }
             .buttonStyle(LumenButton(.icon))
+            .disabled(history.cleaning)
             .accessibilityLabel(cards ? "切换到 Raycast 列表" : "切换到 Paste 卡片")
             .help(cards ? "切换到 Raycast 列表" : "切换到 Paste 卡片")
             Button { panel.launcher.showSettings(.clipboard) } label: {
@@ -256,6 +257,8 @@ struct ClipboardView: View {
                 Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.orange).help(error)
             } else if history.loading {
                 Label("正在加载历史…", systemImage: "clock").foregroundStyle(.secondary)
+            } else if history.cleaning {
+                Label("正在清理历史…", systemImage: "clock").foregroundStyle(.secondary)
             } else if history.searching {
                 Label("正在搜索…", systemImage: "magnifyingglass").foregroundStyle(.secondary)
             } else {

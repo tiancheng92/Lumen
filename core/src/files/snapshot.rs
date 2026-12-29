@@ -210,11 +210,7 @@ impl Snapshot {
             children.sort_unstable_by(|a, b| a.name().cmp(b.name()));
             children.dedup_by(|a, b| a.name() == b.name());
             children.shrink_to_fit();
-            let mut index = State::edit(state);
-            index.count += children.len();
-            if let Some(previous) = index.folders_mut().insert(prefix(dir.to_str()?), children) {
-                index.count -= previous.len();
-            }
+            State::edit(state).insert_folder(prefix(dir.to_str()?), children);
         }
         Some(dirty)
     }
@@ -244,8 +240,9 @@ impl Snapshot {
         }
         let mut data = self.started.to_le_bytes().to_vec();
         let Ok(index) = state.read() else { return };
-        for (prefix, children) in &index.folders {
-            let dir = if prefix == "/" {
+        for (prefix, &slot) in &index.folders {
+            let children = &index.slots[slot].1;
+            let dir = if prefix.as_ref() == "/" {
                 "/"
             } else {
                 prefix.trim_end_matches('/')

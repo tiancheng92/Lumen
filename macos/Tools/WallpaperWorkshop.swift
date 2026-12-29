@@ -254,6 +254,7 @@ struct WallpaperWorkshopPage: Codable, Sendable {
 struct WallpaperWorkshop: View {
     let steam: WallpaperSteam
     let library: [WallpaperItem]
+    let importing: Bool
     let activeIDs: Set<String>
     let onImport: @MainActor (URL) -> Void
     @State private var search = ""
@@ -263,8 +264,13 @@ struct WallpaperWorkshop: View {
     @State private var result: WallpaperWorkshopPage?
     @State private var failure: String?
     @State private var retry = 0
+    @State private var pendingTrash: WallpaperDownloads.Backup?
+    @State private var confirmTrashUnused = false
     private var url: URL { WallpaperWorkshopPage.url(text: term, kind: kind, page: page) }
     private var items: [WallpaperWorkshopPage.Item] { result?.items ?? [] }
+    private var unusedBackupCount: Int {
+        steam.backups.count { !$0.inUse(library: library, activeIDs: activeIDs) }
+    }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -278,6 +284,18 @@ struct WallpaperWorkshop: View {
                         Text(WallpaperWorkshopPage.kinds[key]!).tag(key)
                     }
                 }.labelsHidden().frame(width: 96).onChange(of: kind) { page = 1 }
+                if !steam.backups.isEmpty {
+                    Menu("旧版 \(steam.backups.count)") {
+                        backupActions(steam.backups)
+                        if unusedBackupCount >= 2 {
+                            Divider()
+                            Button("清理全部未使用旧版（\(unusedBackupCount)）…", role: .destructive) {
+                                confirmTrashUnused = true
+                            }.disabled(importing || steam.managingBackup)
+                        }
+                    }
+                    .fixedSize().help("查看、入库或清理工坊旧版")
+                }
                 if !steam.loggedIn && !steam.signingIn {
                     Button(steam.hasSession ? "重试登录" : "扫码登录 Steam") { steam.login() }
                 }
@@ -349,6 +367,24 @@ struct WallpaperWorkshop: View {
             }.font(.system(size: 12)).controlSize(.small)
         }
         .buttonStyle(LumenButton(.secondary))
+        .alert("将这个旧版移到废纸篓？", isPresented: Binding(
+            get: { pendingTrash != nil }, set: { if !$0 { pendingTrash = nil } }
+        ), presenting: pendingTrash) { backup in
+            Button("取消", role: .cancel) {}
+            Button("移到废纸篓", role: .destructive) {
+                steam.startTrashBackup(backup, library: library, activeIDs: activeIDs)
+            }
+        } message: { backup in
+            Text("\(backupLabel(backup))\n仅移动所选的旧版目录，保留当前版本及其他旧版。")
+        }
+        .alert("清理全部未使用的旧版？", isPresented: $confirmTrashUnused) {
+            Button("取消", role: .cancel) {}
+            Button("全部移到废纸篓", role: .destructive) {
+                steam.startTrashUnusedBackups(library: library, activeIDs: activeIDs)
+            }
+        } message: {
+            Text("将把 \(unusedBackupCount) 个未入库且未使用的旧版移到废纸篓。当前版本和已入库旧版不受影响。")
+        }
         .onAppear { steam.login(onlyIfSaved: true) }
         .task(id: "\(url.absoluteString)#\(retry)") { await load(url) }
         .task(id: items.map(\.id) + [steam.loggedIn ? "online" : "offline"]) {
@@ -356,6 +392,27 @@ struct WallpaperWorkshop: View {
         }
         .onChange(of: steam.loggedIn) { _, active in if active { steam.check(items) } }
         .onDisappear { steam.stop() }
+    }
+
+    private func backupLabel(_ backup: WallpaperDownloads.Backup) -> String {
+        let id = backup.workshopID
+        let title = items.first { $0.id == id }?.title ?? library.first { $0.directory.lastPathComponent == id }?.title
+        return "\(title.map { "\($0) · " } ?? "")\(id) · \(backup.modified.formatted(date: .numeric, time: .standard))"
+    }
+
+    private func backupActions(_ versions: [WallpaperDownloads.Backup]) -> some View {
+        ForEach(versions) { backup in
+            let inUse = backup.inUse(library: library, activeIDs: activeIDs)
+            let disabled = inUse || importing || steam.managingBackup
+            Menu(backupLabel(backup)) {
+                Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([backup.directory]) }
+                Button(inUse ? "已入库或正在使用" : "作为独立壁纸入库") {
+                    steam.startImportBackup(backup, onImport: onImport)
+                }.disabled(disabled)
+                Button("移到废纸篓…", role: .destructive) { pendingTrash = backup }
+                    .disabled(disabled)
+            }
+        }
     }
 
     private func searchItems() {
@@ -447,10 +504,12 @@ struct WallpaperWorkshop: View {
                         steam.download(item, onImport: onImport)
                     }.buttonStyle(LumenButton(subscribed || local != nil ? .primary : .secondary))
                 }
-                if let backup = steam.backups[item.id] {
-                    Button { NSWorkspace.shared.activateFileViewerSelecting([backup]) } label: {
+                let versions = steam.backups.filter { $0.workshopID == item.id }
+                if !versions.isEmpty {
+                    Menu { backupActions(versions) } label: {
                         Image(systemName: "clock.arrow.circlepath")
-                    }.buttonStyle(.plain).help("显示已保留的旧版").accessibilityLabel("显示已保留的旧版")
+                    }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .help("管理旧版").accessibilityLabel("管理 \(versions.count) 个旧版")
                 }
             }.controlSize(.small)
         }.padding(7).lumenCard().accessibilityElement(children: .contain)

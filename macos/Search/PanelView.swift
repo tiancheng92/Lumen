@@ -185,7 +185,7 @@ extension Hit {
     }
 }
 
-private struct ResultRow: View {
+private struct ResultRow: View, Equatable {
     static let height: CGFloat = 38
     let hit: Hit
     let selected: Bool
@@ -199,6 +199,14 @@ private struct ResultRow: View {
     let fileRevision: UInt?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovered = false
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.hit == rhs.hit && lhs.selected == rhs.selected && lhs.running == rhs.running &&
+            lhs.favorite == rhs.favorite && lhs.aliasHint == rhs.aliasHint &&
+            lhs.shortcutKey == rhs.shortcutKey && lhs.statusText == rhs.statusText &&
+            lhs.statusActive == rhs.statusActive && lhs.showKind == rhs.showKind &&
+            lhs.fileRevision == rhs.fileRevision
+    }
 
     var body: some View {
         let command = hit.commandDetails
@@ -524,7 +532,7 @@ private struct ResultButton: View {
                       statusText: status?.text,
                       statusActive: status?.active ?? false,
                       showKind: launcher.scope == .all || (launcher.scope == .files && hit.kind != .command),
-                      fileRevision: hit.kind == .file || hit.kind == .folder ? launcher.status.revision : nil)
+                      fileRevision: hit.kind == .file || hit.kind == .folder ? launcher.status.revision : nil).equatable()
         }
         .buttonStyle(.plain).focusable(false)
         .overlay {

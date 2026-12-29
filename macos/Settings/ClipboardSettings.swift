@@ -12,6 +12,14 @@ struct ClipboardSettings<Shortcut: View>: View {
     @State private var pendingLimits: (value: ClipboardLimits, ids: [UUID])?
     @State private var canPaste = false
 
+    private var busy: Bool { history.loading || history.cleaning }
+
+    private var historyStatus: String {
+        if history.loading { return "正在加载历史…" }
+        if history.cleaning { return "正在清理历史…" }
+        return "本机已保存 \(history.clips.count) 条\(history.enabled ? "" : " · 已暂停")"
+    }
+
     private func update(_ work: () throws -> Void) {
         do { try work(); error = nil }
         catch { self.error = error.localizedDescription }
@@ -114,6 +122,7 @@ struct ClipboardSettings<Shortcut: View>: View {
                     }
                 }
             }
+            .disabled(busy).opacity(busy ? 0.55 : 1)
             VStack(spacing: 0) {
                 if history.hasLegacyClips {
                     HStack(spacing: 12) {
@@ -127,7 +136,7 @@ struct ClipboardSettings<Shortcut: View>: View {
                             else { history.load(migratingWith: current) }
                         }
                         .buttonStyle(LumenButton(.secondary)).controlSize(.small)
-                        .disabled(history.loading)
+                        .disabled(busy)
                         .alert("迁移并按当前设置清理历史？", isPresented: Binding(
                             get: { pendingMigration != nil }, set: { if !$0 { pendingMigration = nil } }
                         ), presenting: pendingMigration) { pending in
@@ -146,11 +155,11 @@ struct ClipboardSettings<Shortcut: View>: View {
                     Divider()
                 }
                 HStack(spacing: 10) {
-                    settingsCaption("记录剪贴板历史", history.loading ? "正在加载历史…" : "本机已保存 \(history.clips.count) 条\(history.enabled ? "" : " · 已暂停")")
+                    settingsCaption("记录剪贴板历史", historyStatus)
                     Spacer()
                     Button("清空历史…") { confirmClear = true }
                         .buttonStyle(LumenButton(.secondary)).controlSize(.small)
-                        .disabled(history.loading || history.clips.isEmpty)
+                        .disabled(busy || history.clips.isEmpty)
                         .alert("清空剪贴板历史？", isPresented: $confirmClear) {
                             Button("取消", role: .cancel) {}
                             Button("清空历史", role: .destructive) { update { try history.clear() } }
@@ -164,13 +173,14 @@ struct ClipboardSettings<Shortcut: View>: View {
                     }))
                     .labelsHidden().toggleStyle(.switch).tint(LumenStyle.primary)
                     .accessibilityLabel("记录剪贴板历史")
+                    .disabled(history.cleaning)
                 }
                 .padding(.vertical, 8)
                 .frame(minHeight: SettingsLayout.rowHeight)
                 Divider()
-                retentionPicker.disabled(history.loading).opacity(history.loading ? 0.55 : 1)
+                retentionPicker.disabled(busy).opacity(busy ? 0.55 : 1)
                 Divider()
-                limitPickers.disabled(history.loading).opacity(history.loading ? 0.55 : 1)
+                limitPickers.disabled(busy).opacity(busy ? 0.55 : 1)
                 Divider()
                 shortcut
                 Divider()
