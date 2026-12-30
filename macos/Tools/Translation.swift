@@ -122,7 +122,7 @@ struct TranslationView: View {
             do {
                 let store = panel.launcher.store
                 languages = try TranslationLanguages(rawValue: store.get("translation_languages"))
-                model = try store.selectedModel(.translation)?.displayName ?? ""
+                model = try store.selectedTranslationModel()?.displayName ?? ""
                 if firstVisit && !model.isEmpty && !input.isEmpty { translate() }
             } catch { self.error = error.localizedDescription }
         }

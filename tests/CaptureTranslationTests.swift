@@ -11,7 +11,7 @@ import AppKit
     } catch is LumenError {}
     try store.saveSource(id: nil, title: "本地", url: "http://127.0.0.1:1", key: "")
     let source = try store.modelSources()[0]
-    try store.selectModel(ModelChoice(source: source, model: "test"), for: .translation)
+    try store.selectTranslationModel(ModelChoice(source: source, model: "test"))
     for pair in ["zh:en", "ja:fr", "en:zh"] {
         try store.set("translation_languages", pair)
         let translator = try CaptureTranslation(store: store)

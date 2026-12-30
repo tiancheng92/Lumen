@@ -230,7 +230,6 @@ struct CommandSettings: View {
 
     private func launcherKey(for hit: Hit) -> LauncherKey? {
         if let capture = hit.captureKey { return capture }
-        if hit == .assistant { return .assistant }
         if hit == .lockScreen { return .lockScreen }
         return nil
     }

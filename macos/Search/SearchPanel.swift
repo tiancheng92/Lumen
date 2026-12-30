@@ -160,7 +160,6 @@ final class SearchPanel: NSPanel {
     }
 
     private func showPage(_ next: (any PanelPage)?, restoring: NSView? = nil) {
-        if launcher.assistant.state != .idle { launcher.assistant.abort(reason: .closed) }
         let opening = !isPresented
         let continuingHistory = restoring is NSHostingView<ClipboardView>
         let previousFrame = frame
@@ -477,10 +476,6 @@ final class SearchPanel: NSPanel {
             if let shortcut = Shortcut(event: event) {
                 if launcher.handleScreenShortcut(shortcut, repeating: event.isARepeat) { return }
                 if launcher.handleCommandShortcut(shortcut, repeating: event.isARepeat) { return }
-                if shortcut == launcher.binding(for: .assistant) {
-                    if !event.isARepeat { launcher.toggleAssistant() }
-                    return
-                }
                 if shortcut == launcher.binding(for: .clipboard) {
                     if !event.isARepeat { toggleClipboard() }
                     return

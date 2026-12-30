@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 @MainActor
 func testInlineTranslation(_ launcher: Launcher) {
@@ -24,6 +25,7 @@ func testInlineTranslation(_ launcher: Launcher) {
 func testTranslation() throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: directory) }
+    try testModelSources(directory.appendingPathComponent("sources"))
     let store = try Store(directory: directory)
     let initial = try store.get("translation_languages")
     precondition(initial == "zh:en")
@@ -57,6 +59,64 @@ func testTranslation() throws {
     let automatic = TranslationLanguages.instruction(source: "", target: pair.direction("你好").target)
     precondition(automatic.contains("自动识别") && automatic.contains("英语"))
     print("Translation language selection, detection, overrides and SQLite persistence OK")
+}
+
+private func testModelSources(_ directory: URL) throws {
+    let endpoint = "https://api.deepseek.com"
+    let localURL = "http://127.0.0.1:10086/v1"
+    let fixture = try Store(directory: directory)
+    try fixture.saveSource(id: nil, title: "deepseek", url: endpoint, key: "old")
+    expectEqual(try fixture.selectedTranslationModel(), nil)
+    let originalCipher = try fixture.get("model_key")
+
+    // Reopen a pre-source database, including its encrypted credential.
+    var db: OpaquePointer?
+    precondition(sqlite3_open(directory.appendingPathComponent("Lumen.sqlite3").path, &db) == SQLITE_OK)
+    let previous = """
+        DELETE FROM settings WHERE key IN ('model_source_name', 'model_source_ids', 'translation_model_source', 'translation_model_name');
+        INSERT INTO settings VALUES('model_name','deepseek-flash');
+        """
+    precondition(sqlite3_exec(db, previous, nil, nil, nil) == SQLITE_OK)
+    sqlite3_close(db)
+    let store = try Store(directory: directory)
+    expectEqual(try store.get("model_key"), originalCipher)
+    expectEqual(try store.selectedTranslationModel()?.displayName, "deepseek/deepseek-flash")
+    let id = try store.saveSource(id: nil, title: "oMLX", url: localURL, key: "new")
+    let sources = try store.modelSources()
+    expectEqual(sources.map(\.title), ["deepseek", "oMLX"])
+    let local = sources[1]
+    for invalid in ["DeepSeek", "", "a/b", "a\0b", String(repeating: "a", count: 65)] {
+        do { try store.saveSource(id: nil, title: invalid, url: endpoint, key: ""); preconditionFailure() }
+        catch is LumenError {}
+    }
+    for invalid in ["", " ", "model\0extra", "model\nextra"] {
+        do { try store.selectTranslationModel(ModelChoice(source: local, model: invalid)); preconditionFailure() }
+        catch is LumenError {}
+    }
+    expectEqual(try store.selectedTranslationModel()?.source, sources[0])
+    try store.selectTranslationModel(ModelChoice(source: local, model: " team/qwen "))
+    let reopened = try Store(directory: directory)
+    expectEqual(try reopened.selectedTranslationModel()?.displayName, "oMLX/team/qwen")
+    let request = try reopened.translationModel().client.request(instruction: "test", text: "text", purpose: .translation)
+    let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+    expectEqual(body["model"] as? String, "team/qwen")
+    expectEqual(request.url?.absoluteString, localURL + "/chat/completions")
+    expectEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer new")
+
+    try store.saveSource(id: ModelSource.original, title: "云端", url: endpoint, key: "rotated")
+    expectEqual(try store.selectedTranslationModel()?.source, local)
+    try store.saveSource(id: id, title: "oMLX", url: "https://changed.invalid", key: "")
+    expectEqual(try store.selectedTranslationModel(), nil)
+    do { try store.selectTranslationModel(ModelChoice(source: local, model: "stale")); preconditionFailure() }
+    catch is LumenError {}
+    try store.selectTranslationModel(ModelChoice(source: store.modelSources()[0], model: "deepseek-flash"))
+    try store.removeSource(id: ModelSource.original)
+    expectEqual(try store.modelSources().map(\.id), [id])
+    try store.removeSource(id: id)
+    try store.saveSource(id: nil, title: "Local", url: localURL, key: "")
+    let afterDeletion = try Store(directory: directory)
+    expectEqual(try afterDeletion.selectedTranslationModel(), nil)
+    expectEqual(try afterDeletion.modelKey(), "")
 }
 
 private final class ModelResponseStub: URLProtocol {
@@ -122,7 +182,8 @@ func testModelClient() async throws {
     }
     for value in ["", "https://", "file:///etc/hosts", "http://127.0.0.1.example.org", "http://10.0.0.1",
                   "http://localhost@example.org", "https://\(token)@example.org", "https://example.org?key=\(token)",
-                  "https://example.org#\(token)", "http://localhost:65536"] {
+                  "https://example.org#\(token)", "http://localhost:0", "http://localhost:65536",
+                  "https://%6cocalhost", "http://localhost\n"] {
         try mustFail { _ = try client(value) }
         try mustFail { _ = try ModelClient.modelRequests(url: value, key: token) }
     }

@@ -3,7 +3,6 @@ import os
 // Only fixed event names, numeric status codes and allowlisted helper stages go into the log.
 enum LumenLog {
     private static let subsystem = "local.lumen.launcher"
-    static let assistant = Logger(subsystem: subsystem, category: "assistant")
     static let ocr = Logger(subsystem: subsystem, category: "ocr")
     static let passwords = Logger(subsystem: subsystem, category: "passwords")
     static let index = Logger(subsystem: subsystem, category: "index")

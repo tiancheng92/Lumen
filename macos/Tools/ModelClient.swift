@@ -56,7 +56,7 @@ struct ModelClient: Sendable {
         return key
     }
 
-    static func authorizedRequest(_ endpoint: URL, key: String) -> URLRequest {
+    private static func authorizedRequest(_ endpoint: URL, key: String) -> URLRequest {
         var request = URLRequest(url: endpoint)
         if !key.isEmpty { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         return request
@@ -105,7 +105,7 @@ struct ModelClient: Sendable {
         return request
     }
 
-    static func checkStatus(_ status: Int) throws {
+    private static func checkStatus(_ status: Int) throws {
         switch status {
         case 200...299: break
         case 300...399: throw LumenError("已阻止重定向，请填写模型服务的最终 API 地址。")
@@ -152,11 +152,11 @@ struct ModelClient: Sendable {
         }
     }
 
-    // Each task has one receiver. Only the session's serial delegate queue mutates the byte count.
+    // Each task has one receiver. Only the session's serial delegate queue mutates data.
     private final class Receiver: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         let limit: Int
         let result = AsyncThrowingStream<(Data, HTTPURLResponse), Error>.makeStream()
-        private var received = 0
+        private var data = Data()
 
         init(limit: Int) { self.limit = limit }
 
@@ -174,15 +174,12 @@ struct ModelClient: Sendable {
         }
 
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
-            guard chunk.count <= limit - received else {
+            guard chunk.count <= limit - data.count else {
                 result.continuation.finish(throwing: ResponseTooLarge(limit: limit))
                 dataTask.cancel()
                 return
             }
-            received += chunk.count
-            if let http = dataTask.response as? HTTPURLResponse {
-                result.continuation.yield((chunk, http))
-            }
+            data.append(chunk)
         }
 
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -190,7 +187,7 @@ struct ModelClient: Sendable {
             guard let http = task.response as? HTTPURLResponse else {
                 return result.continuation.finish(throwing: LumenError("模型服务响应无效。"))
             }
-            if received == 0 { result.continuation.yield((Data(), http)) }
+            result.continuation.yield((data, http))
             result.continuation.finish()
         }
     }
@@ -224,7 +221,7 @@ struct ModelClient: Sendable {
     private static let completions = session(timeout: 60)
     private static let catalog = session(timeout: 10)
 
-    static func session(timeout: TimeInterval) -> URLSession {
+    private static func session(timeout: TimeInterval) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.urlCredentialStorage = nil
@@ -239,8 +236,7 @@ struct ModelClient: Sendable {
         return (data, response.statusCode)
     }
 
-    static func sendResponse(_ request: URLRequest, session: URLSession, limit: Int,
-                             onChunk: ((Data, HTTPURLResponse) throws -> Bool)? = nil) async throws -> (Data, HTTPURLResponse) {
+    static func sendResponse(_ request: URLRequest, session: URLSession, limit: Int) async throws -> (Data, HTTPURLResponse) {
         try Task.checkCancellation()
         let receiver = Receiver(limit: limit)
         let task = session.dataTask(with: request)
@@ -249,17 +245,11 @@ struct ModelClient: Sendable {
         defer { task.cancel() }
         do {
             return try await withTaskCancellationHandler {
-                var body = Data()
-                var response: HTTPURLResponse?
-                for try await (chunk, http) in receiver.result.stream {
+                for try await result in receiver.result.stream {
                     try Task.checkCancellation()
-                    response = http
-                    body.append(chunk)
-                    if try onChunk?(chunk, http) == true { break }
+                    return result
                 }
-                try Task.checkCancellation()
-                guard let response else { throw LumenError("模型服务响应无效。") }
-                return (body, response)
+                throw CancellationError()
             } onCancel: { task.cancel() }
         } catch {
             if Task.isCancelled || error is CancellationError || (error as? URLError)?.code == .cancelled { throw CancellationError() }

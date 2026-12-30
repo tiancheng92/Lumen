@@ -22,9 +22,8 @@ import AppKit
         } catch let error as LumenError {
             expectEqual(launcher.hotkeys[.search]?.error, error.message)
         }
-        expectEqual(attempts, LauncherKey.allCases.filter { $0 != .assistant && (raw == original || $0 != .search) })
-        precondition(launcher.binding(for: .assistant) == nil)
-        for action in LauncherKey.allCases where action != .search && action != .assistant {
+        expectEqual(attempts, LauncherKey.allCases.filter { raw == original || $0 != .search })
+        for action in LauncherKey.allCases where action != .search {
             expectEqual(launcher.binding(for: action), action.fallback)
         }
         expectEqual(try store.get(LauncherKey.search.setting), raw)

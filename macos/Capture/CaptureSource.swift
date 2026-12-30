@@ -31,7 +31,7 @@ struct CaptureSource {
         return false
     }
 
-    static func shareableContent() async throws -> SCShareableContent {
+    private static func shareableContent() async throws -> SCShareableContent {
         try Task.checkCancellation()
         guard CGPreflightScreenCaptureAccess() else {
             throw LumenError("请在「系统设置 → 隐私与安全性」中允许 Lumen 录制屏幕。")
@@ -77,7 +77,7 @@ struct CaptureSource {
     }
 
     // WindowServer supplies the front-to-back order that ScreenCaptureKit doesn't guarantee.
-    static func orderedWindows(_ windows: [SCWindow]) -> [SCWindow] {
+    private static func orderedWindows(_ windows: [SCWindow]) -> [SCWindow] {
         let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
         let items = list as? [[String: Any]] ?? []
         var byID: [CGWindowID: SCWindow] = [:]
@@ -210,7 +210,7 @@ struct CaptureSource {
         }
     }
 
-    static func capture(_ filter: SCContentFilter, region: CGRect? = nil, fitting limit: CGSize? = nil) async throws -> CGImage {
+    private static func capture(_ filter: SCContentFilter, region: CGRect? = nil, fitting limit: CGSize? = nil) async throws -> CGImage {
         try Task.checkCancellation()
         let config = SCStreamConfiguration()
         if let region { config.sourceRect = region }

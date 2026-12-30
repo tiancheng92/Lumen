@@ -2,7 +2,6 @@ import SwiftUI
 
 struct ModelSettings: View {
     let store: Store
-    let changed: () throws -> Void
     @State private var sources = [ModelSource]()
     @State private var selected: ModelSource?
     @State private var sourceName = ""
@@ -56,11 +55,10 @@ struct ModelSettings: View {
                                 Button("删除", role: .destructive) {
                                     do {
                                         try store.removeSource(id: selected.id)
-                                        try changed()
                                         try reload()
                                     } catch { fail(error) }
                                 }
-                            } message: { Text("此来源和 Token 将被移除，使用它的功能会清空模型选择。") }
+                            } message: { Text("此来源和 Token 将被移除，如果翻译正在使用此来源，所选模型也会被清除。") }
                     }
                 }
             }
@@ -114,9 +112,9 @@ struct ModelSettings: View {
                     }
                 } label: { fieldLabel("Token") }
             }.padding(16).lumenCard()
-            settingsNotice("在「翻译」和「桌面助手」中分别选择模型。测试连接只请求模型列表。", kind: .info)
+            settingsNotice("在「翻译」中选择模型。测试连接只请求模型列表。", kind: .info)
             if let selected, address != selected.url {
-                settingsNotice("更换 Base URL 需要重新填写 Token。保存后，使用此来源的功能需重新选择模型。")
+                settingsNotice("更换 Base URL 需要重新填写 Token。如果翻译正在使用此来源，保存后需重新选择模型。")
             }
             HStack(spacing: 10) {
                 if test != nil { ProgressView().controlSize(.small) }
@@ -207,7 +205,6 @@ struct ModelSettings: View {
         resetTest()
         do {
             let id = try store.saveSource(id: selected?.id, title: sourceName, url: address, key: secret(), replacingLegacy: legacy)
-            try changed()
             try reload(id: id)
             status = "来源已保存"
         } catch { fail(error) }
@@ -216,12 +213,9 @@ struct ModelSettings: View {
 
 struct ModelSelectionView: View {
     let store: Store
-    let usage: ModelUsage
     let configure: () -> Void
-    var changed: () throws -> Void = {}
     @State private var sources = [ModelSource]()
     @State private var current: ModelChoice?
-    @State private var pendingRemote: ModelChoice?
     @State private var error: String?
     @State private var picking = false
     @State private var test: Task<Void, Never>?
@@ -261,37 +255,19 @@ struct ModelSelectionView: View {
             if let error { settingsNotice(error, kind: .error) }
         }.padding(.vertical, 10)
             .onAppear { do { try reload() } catch { self.error = error.localizedDescription } }
-            .onDisappear { pendingRemote = nil; resetTest() }
-            .alert("确认将桌面助手连接到远程服务？", isPresented: Binding(
-                get: { pendingRemote != nil }, set: { if !$0 { pendingRemote = nil } }
-            ), presenting: pendingRemote) { choice in
-                Button("取消", role: .cancel) {}
-                Button("确认使用远程来源") { apply(choice) }
-            } message: { choice in
-                let host = URL(string: choice.source.url)?.host() ?? "远程服务"
-                Text(verbatim: "使用远程来源「\(choice.source.title)」时，你的指令、窗口控件文本与屏幕截图可能会发送到 \(host)。如更注重隐私，建议选择本机模型（如 oMLX / Ollama）。")
-            }
+            .onDisappear { resetTest() }
     }
 
     private func reload() throws {
-        current = try store.selectedModel(usage)
+        current = try store.selectedTranslationModel()
         sources = try store.modelSources()
     }
 
     private func select(_ choice: ModelChoice?) {
         picking = false
         resetTest()
-        if let choice, choice.requiresRemoteConfirmation(for: usage) {
-            pendingRemote = choice
-            return
-        }
-        apply(choice)
-    }
-
-    private func apply(_ choice: ModelChoice?) {
         do {
-            try store.selectModel(choice, for: usage)
-            try changed()
+            try store.selectTranslationModel(choice)
             try reload()
         } catch { self.error = error.localizedDescription }
     }
@@ -308,22 +284,9 @@ struct ModelSelectionView: View {
         test = Task {
             do {
                 try Task.checkCancellation()
-                guard try store.selectedModel(usage) == choice else { throw LumenError("模型配置已更改，请重新选择。") }
-                switch usage {
-                case .assistant:
-                    let config = try store.assistantConfig()
-                    let client = try AssistantModelClient(config: config, key: store.assistantModelKey())
-                    let tools = AssistantTools.schemas(for: .act).filter { $0.name == "finish_task" }
-                    let reply = try await client.complete([AssistantMessage(.user, "Call finish_task with summary OK.")],
-                        mode: .act, tools: tools, choice: .required,
-                        effort: config.reasoningEffort.resolvedEffort(mode: .act, recovering: false), test: true)
-                    guard reply.toolCalls.first?.name == "finish_task" else {
-                        throw LumenError("模型已响应，但没有按要求调用工具。")
-                    }
-                case .translation:
-                    let model = try store.translationModel()
-                    _ = try await model.client.complete(instruction: "Reply with OK only.", text: "ping", purpose: .connectionTest)
-                }
+                guard try store.selectedTranslationModel() == choice else { throw LumenError("模型配置已更改，请重新选择。") }
+                let model = try store.translationModel()
+                _ = try await model.client.complete(instruction: "Reply with OK only.", text: "ping", purpose: .connectionTest)
                 try Task.checkCancellation()
                 tested = true
             } catch {

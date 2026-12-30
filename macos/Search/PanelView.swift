@@ -96,7 +96,6 @@ private struct SearchField: NSViewRepresentable {
 extension Hit {
     var commandColor: Color {
         switch self {
-        case .assistant: LumenStyle.accent
         case .recording, .uninstall, .cloudMusic, .quitLumen: Color(red: 0.75, green: 0.24, blue: 0.31)
         case .translate, .imageTranslation, .google: Color(red: 0.04, green: 0.45, blue: 0.46)
         case .ipLookup: Color(red: 0.06, green: 0.48, blue: 0.68)
@@ -116,7 +115,6 @@ extension Hit {
         if let tool = developerTool { return (tool.icon, tool.help, "打开工具") }
         switch self {
         case .screenshot: return ("viewfinder", "截取区域、窗口或整个屏幕", "开始截图")
-        case .assistant: return ("sparkles", "用文字或语音执行操作、标注屏幕或提问", "唤起桌面助手")
         case .recording: return ("record.circle", "选择应用、区域或全屏后，按回车开始录制", "录屏")
         case .keyDisplay: return ("keyboard", "在桌面右下角显示按键。录屏时请用工具栏的「按键」开关", "切换按键显示")
         case .ocr: return ("text.viewfinder", "框选后将截图固定在原处，可选取并复制图中文字", "框选识别文字")
@@ -157,7 +155,6 @@ extension Hit {
         }
         switch self {
         case .screenshot: return "capture"
-        case .assistant: return "ai · assistant"
         case .recording: return "record"
         case .keyDisplay: return "keycast"
         case .ocr: return "ocr"
@@ -456,8 +453,6 @@ extension Launcher {
             let globalShortcut: String?
             if let key = hit.captureKey {
                 globalShortcut = binding(for: key)?.title
-            } else if hit == .assistant {
-                globalShortcut = binding(for: .assistant)?.title
             } else if hit == .lockScreen {
                 globalShortcut = binding(for: .lockScreen)?.title
             } else if hit == .switchApps {

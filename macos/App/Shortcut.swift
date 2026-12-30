@@ -42,7 +42,7 @@ enum HotkeyState {
 }
 
 enum LauncherKey: UInt32, CaseIterable {
-    case search = 1, clipboard, capture, imageTranslation, lockScreen, ocr, document, recording, assistant = 9
+    case search = 1, clipboard, capture, imageTranslation, lockScreen, ocr, document, recording
 
     var setting: String {
         switch self {
@@ -54,7 +54,6 @@ enum LauncherKey: UInt32, CaseIterable {
         case .ocr: "ocr_hotkey"
         case .document: "document_hotkey"
         case .recording: "recording_hotkey"
-        case .assistant: "assistant_hotkey"
         }
     }
 
@@ -76,7 +75,6 @@ enum LauncherKey: UInt32, CaseIterable {
         case .lockScreen: Shortcut(key: kVK_ANSI_L, flags: cmdKey)!
         case .ocr: Shortcut(key: kVK_ANSI_O, flags: controlKey | cmdKey)!
         case .document: Shortcut(key: kVK_ANSI_D, flags: controlKey | cmdKey)!
-        case .assistant: Shortcut(key: kVK_ANSI_A, flags: controlKey | optionKey)!
         case .recording: Shortcut(key: kVK_ANSI_R, flags: controlKey | cmdKey)!
         }
     }
@@ -91,7 +89,6 @@ enum LauncherKey: UInt32, CaseIterable {
         case .ocr: "框选 OCR"
         case .document: "文档矫正"
         case .recording: "录屏"
-        case .assistant: "桌面助手"
         }
     }
 
@@ -101,7 +98,7 @@ enum LauncherKey: UInt32, CaseIterable {
         case .imageTranslation: .translation
         case .ocr: .ocr
         case .document: .document
-        case .search, .clipboard, .lockScreen, .recording, .assistant: nil
+        case .search, .clipboard, .lockScreen, .recording: nil
         }
     }
 }
@@ -250,8 +247,8 @@ struct ShortcutRecorder: View {
     private static var current: ShortcutRecorder?
     static var isRecording: Bool { current != nil }
 
-    init(shortcut: Shortcut?, onChange: @escaping (Shortcut) -> Void, label: String = "唤起快捷键", defaultTitle: String? = nil) {
-        title = shortcut?.title ?? defaultTitle
+    init(shortcut: Shortcut?, onChange: @escaping (Shortcut) -> Void, label: String = "唤起快捷键") {
+        title = shortcut?.title
         self.onChange = onChange
         self.label = label
         onDoubleTap = nil

@@ -28,10 +28,4 @@ struct ModelChoice: Equatable, Sendable {
     let source: ModelSource
     let model: String
     var displayName: String { source.title + "/" + model }
-
-    func requiresRemoteConfirmation(for usage: ModelUsage) -> Bool {
-        usage == .assistant && !ModelClient.isLoopback(source.url)
-    }
 }
-
-enum ModelUsage { case translation, assistant }

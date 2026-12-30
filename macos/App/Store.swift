@@ -207,23 +207,9 @@ final class Store {
             "model_source_ids": "",
             "model_source_name": "",
             "translation_model_source": "",
-            "translation_model_name": "",
-            "assistant_model_source": "",
-            "assistant_enabled": "0",
-            "assistant_interrupt_hotkey": "doubleEsc",
-            "assistant_model_url": AssistantConfig().modelURL,
-            "assistant_model_name": "",
-            "assistant_model_key": "",
-            "assistant_reasoning_effort": AssistantConfig().reasoningEffort.rawValue,
-            "assistant_voice_enabled": "1",
-            "assistant_speech_locale": "zh_CN",
-            "assistant_microphone_uid": "",
-            "assistant_confirm_policy": "balanced",
-            "assistant_max_steps": "8",
-            "assistant_custom_vocab": ""
+            "translation_model_name": ""
         ]
         for action in LauncherKey.allCases { defaults[action.setting] = action.fallback.rawValue }
-        defaults[LauncherKey.assistant.setting] = ""
         for command in WindowCommand.allCases { defaults[command.setting] = command.defaultShortcut?.rawValue ?? "" }
         // The single model in older releases was used only for translation.
         try run("UPDATE OR IGNORE settings SET key='translation_model_name' WHERE key='model_name'")
@@ -1064,35 +1050,29 @@ final class Store {
         return value
     }
 
-    func selectedModel(_ usage: ModelUsage) throws -> ModelChoice? {
-        let type = usage == .assistant ? "assistant" : "translation"
-        let id = try get(type + "_model_source")
+    func selectedTranslationModel() throws -> ModelChoice? {
+        let id = try get("translation_model_source")
         guard !id.isEmpty, let source = try modelSources().first(where: { $0.id == id }) else { return nil }
-        let model = try get(type + "_model_name")
+        let model = try get("translation_model_name")
         return model.isEmpty ? nil : ModelChoice(source: source, model: model)
     }
 
     func translationModel() throws -> (client: ModelClient, displayName: String) {
-        guard let choice = try selectedModel(.translation) else {
+        guard let choice = try selectedTranslationModel() else {
             throw LumenError("请在「设置 → 翻译」选择翻译模型。")
         }
         let client = try ModelClient(url: choice.source.url, name: choice.model, key: sourceKey(choice.source))
         return (client, choice.displayName)
     }
 
-    func selectModel(_ choice: ModelChoice?, for usage: ModelUsage) throws {
+    func selectTranslationModel(_ choice: ModelChoice?) throws {
         try transaction {
             let source = choice?.source
             let key = try source.map(sourceKey) ?? ""
             let name = choice?.model.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if let source { _ = try ModelClient(url: source.url, name: name, key: key) }
-            if usage == .assistant {
-                try set("assistant_model_source", source?.id ?? "")
-                try writeAssistantModel(url: source?.url ?? AssistantConfig().modelURL, name: name, key: key)
-            } else {
-                try set("translation_model_source", source?.id ?? "")
-                try set("translation_model_name", name)
-            }
+            try set("translation_model_source", source?.id ?? "")
+            try set("translation_model_name", name)
         }
     }
 
@@ -1127,11 +1107,6 @@ final class Store {
             try set(source + "_source_name", label)
             try set(source + "_url", url)
             try set(source + "_key", stored)
-            if try get("assistant_model_source") == source {
-                // A new destination needs an explicit assistant selection before it can receive desktop data.
-                if previousURL != url { try clearAssistantSource() }
-                else { try writeAssistantModel(url: url, name: get("assistant_model_name"), key: key) }
-            }
             if try get("translation_model_source") == source, previousURL != url {
                 try set("translation_model_source", "")
                 try set("translation_model_name", "")
@@ -1140,15 +1115,9 @@ final class Store {
         return source
     }
 
-    private func clearAssistantSource() throws {
-        try set("assistant_model_source", "")
-        try writeAssistantModel(url: AssistantConfig().modelURL, name: "", key: "")
-    }
-
     func removeSource(id: String) throws {
         guard try modelSources().contains(where: { $0.id == id }) else { throw LumenError("该来源不存在。") }
         try transaction {
-            if try get("assistant_model_source") == id { try clearAssistantSource() }
             if try get("translation_model_source") == id {
                 try set("translation_model_source", "")
                 try set("translation_model_name", "")
@@ -1164,62 +1133,6 @@ final class Store {
                 }
             }
             try run("DELETE FROM local_keys WHERE account=?", [id])
-        }
-    }
-
-    func assistantModelKey() throws -> String {
-        let stored = try get("assistant_model_key")
-        guard !stored.isEmpty else { return "" }
-        let url = try get("assistant_model_url")
-        guard let secret = try localKey("assistant_model"), let payload = Data(base64Encoded: stored),
-              let plain = try? open(payload, key: secret, context: Data(url.utf8)),
-              let value = String(data: plain, encoding: .utf8) else {
-            throw LumenError("无法解密桌面助手密钥，请重新输入。")
-        }
-        return value
-    }
-
-    private func writeAssistantModel(url: String, name: String, key: String) throws {
-        let stored = key.isEmpty ? "" : try seal(Data(key.utf8), key: writingKey("assistant_model"),
-                                                   context: url).base64EncodedString()
-        try set("assistant_model_url", url)
-        try set("assistant_model_name", name)
-        try set("assistant_model_key", stored)
-    }
-
-    func assistantConfig() throws -> AssistantConfig {
-        guard let steps = try Int(get("assistant_max_steps")),
-              let effort = try AssistantReasoningEffort(rawValue: get("assistant_reasoning_effort")),
-              let policy = try AssistantConfirmPolicy(rawValue: get("assistant_confirm_policy")) else {
-            throw LumenError("桌面助手设置无效。")
-        }
-        let config = try AssistantConfig(enabled: get("assistant_enabled") == "1",
-            interruptShortcut: Shortcut(rawValue: get("assistant_interrupt_hotkey")), modelURL: get("assistant_model_url"),
-            modelName: get("assistant_model_name"), sourceName: selectedModel(.assistant)?.source.title ?? "",
-            reasoningEffort: effort, voiceEnabled: get("assistant_voice_enabled") == "1",
-            speechLocale: get("assistant_speech_locale"), microphoneUID: get("assistant_microphone_uid"),
-            confirmPolicy: policy, maxSteps: steps,
-            customVocab: AssistantConfig.parseVocab(get("assistant_custom_vocab")))
-        try config.validate()
-        return config
-    }
-
-    func saveAssistantConfig(_ config: AssistantConfig) throws {
-        try config.validate()
-        try transaction {
-            // Only explicit model selection can change a key's destination.
-            guard try config.modelURL == get("assistant_model_url"), try config.modelName == get("assistant_model_name") else {
-                throw LumenError("请单独保存桌面助手模型配置。")
-            }
-            try set("assistant_enabled", config.enabled ? "1" : "0")
-            try set("assistant_interrupt_hotkey", config.interruptShortcut?.rawValue ?? "doubleEsc")
-            try set("assistant_reasoning_effort", config.reasoningEffort.rawValue)
-            try set("assistant_voice_enabled", config.voiceEnabled ? "1" : "0")
-            try set("assistant_speech_locale", config.speechLocale)
-            try set("assistant_microphone_uid", config.microphoneUID)
-            try set("assistant_confirm_policy", config.confirmPolicy.rawValue)
-            try set("assistant_max_steps", String(config.maxSteps))
-            try set("assistant_custom_vocab", config.customVocab.joined(separator: "\n"))
         }
     }
 

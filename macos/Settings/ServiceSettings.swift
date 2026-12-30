@@ -104,7 +104,7 @@ struct TranslationSettings: View {
                 title: "翻译模型",
                 footer: "翻译时只将文字发送给模型，可能产生费用。画框翻译的截图保留在本机。"
             ) {
-                ModelSelectionView(store: store, usage: .translation, configure: configureModel)
+                ModelSelectionView(store: store, configure: configureModel)
             }
         }
         .font(.system(size: 13))
