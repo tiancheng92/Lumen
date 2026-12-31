@@ -141,6 +141,11 @@ final class WindowManager {
     private(set) var conflicts: Set<WindowCommand> = []
     private var keys: [WindowCommand: EventHotKeyRef] = [:]
     @ObservationIgnored private weak var motion: WindowMotion?
+    @ObservationIgnored private var snapshot: WindowSnapshot?
+    @ObservationIgnored private var snapshotTask: Task<Void, Never>?
+    @ObservationIgnored private var captureAccess: Task<Bool, Never>?
+    @ObservationIgnored private var startingWindow: WindowSnapshot.Source?
+    @ObservationIgnored private var preparing: pid_t?
     @ObservationIgnored private var lastTile: (window: WindowAccess, target: CGRect)?
     @ObservationIgnored private var native: (window: WindowAccess, target: CGRect, bounds: CGRect)?
     @ObservationIgnored private var lastChrome: (app: NSRunningApplication, element: AXUIElement, bounds: ChromeBounds)?
@@ -278,6 +283,92 @@ final class WindowManager {
             (frame.minY == target.minY || (frame.maxY == target.maxY && target.maxY == display.height))
     }
 
+    // Only the outer edges of the desktop can hide the excess without spilling onto another display.
+    nonisolated static func slideSize(from frame: CGRect, to target: CGRect, edge: CGPoint) -> CGSize {
+        let right = frame.maxX >= edge.x && target.maxX == edge.x && frame.minX != target.minX
+        let bottom = frame.maxY >= edge.y && target.maxY == edge.y && frame.minY != target.minY
+        return CGSize(width: right ? max(frame.width, target.width) : 0,
+                      height: bottom ? max(frame.height, target.height) : 0)
+    }
+
+    func modifiersChanged(_ flags: Int) {
+        guard snapshot?.target == nil, motion == nil else { return }
+        guard flags != 0, !keys.isEmpty, let app = NSWorkspace.shared.frontmostApplication, app != .current,
+              KeyDisplay.canShow(for: app.processIdentifier, bundle: app.bundleIdentifier, recordingApp: nil) else {
+            dismissSnapshot()
+            return
+        }
+        let chords = keys.keys.compactMap { shortcuts[$0]?.modifiers }.filter { $0.nonzeroBitCount >= 2 }
+        if chords.contains(UInt32(flags)) {
+            prime(pid: app.processIdentifier)
+        } else if snapshotTask == nil, flags == controlKey || flags == optionKey,
+                  chords.contains(where: { $0 & UInt32(flags) != 0 }) {
+            prime(pid: app.processIdentifier, listOnly: true)
+        } else {
+            dismissSnapshot()
+        }
+    }
+
+    func prime(pid: pid_t, listOnly: Bool = false, window: WindowAccess? = nil) {
+        guard preparing == nil, snapshot == nil, motion == nil, native == nil, AXIsProcessTrusted(),
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              !IsSecureEventInputEnabled(), SessionActivity.current.active,
+              let app = NSRunningApplication(processIdentifier: pid),
+              KeyDisplay.canShow(for: pid, bundle: app.bundleIdentifier, recordingApp: nil) else { return }
+        // A single modifier only checks existing permission, never reading any windows.
+        let access = captureAccess ?? Task.detached(priority: .userInitiated) { CGPreflightScreenCaptureAccess() }
+        captureAccess = access
+        if !listOnly { preparing = pid }
+        snapshotTask?.cancel()
+        // Start reading pixels while the first Chrome Apple event verifies the window ID.
+        let original = listOnly ? nil : window.flatMap(WindowSnapshot.Source.init)
+        startingWindow = original
+        snapshotTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let allowed = await access.value
+            guard !Task.isCancelled else { return }
+            var ready: WindowSnapshot?
+            if allowed, !listOnly, !IsSecureEventInputEnabled(), SessionActivity.current.active {
+                var source = original
+                if source == nil { source = await self?.captureSource(pid) }
+                if let source { ready = await WindowSnapshot.prepare(source, moving: original != nil) }
+            }
+            await self?.use(ready, keepAccess: allowed && listOnly)
+        }
+    }
+
+    private func captureSource(_ pid: pid_t) -> WindowSnapshot.Source? {
+        guard !Task.isCancelled, !IsSecureEventInputEnabled(), SessionActivity.current.active else { return nil }
+        return try? startingWindow ?? WindowSnapshot.Source(WindowAccess(pid: pid, timeout: 0.025))
+    }
+
+    private func use(_ ready: WindowSnapshot?, keepAccess: Bool) async {
+        defer { if !Task.isCancelled { dismissSnapshot() } }
+        guard !Task.isCancelled, native == nil else { return }
+        if let ready {
+            if let motion {
+                guard let duration = try? await motion.adopt(ready), !Task.isCancelled else { return }
+                snapshot = ready
+                try? await Task.sleep(for: .seconds(duration + 0.01))
+                return
+            }
+            guard startingWindow == nil else { return }
+            snapshot = ready
+        } else if !keepAccess {
+            return
+        }
+        try? await Task.sleep(for: .milliseconds(300))
+    }
+
+    func dismissSnapshot() {
+        preparing = nil
+        captureAccess = nil
+        startingWindow = nil
+        snapshotTask?.cancel()
+        snapshotTask = nil
+        snapshot?.dismiss()
+        snapshot = nil
+    }
+
     func run(_ command: WindowCommand, pid: pid_t) throws {
         let previous = motion
         let window = try WindowAccess(pid: pid)
@@ -285,8 +376,10 @@ final class WindowManager {
         let frames = Self.visibleFrames(screens)
         // Cycle from the requested tile, but start the next animation at the actual frame.
         if let native, !CFEqual(native.window.element, window.element) { self.native = nil }
+        let slide = previous?.slideBounds(for: window)
+        if let snapshot, snapshot.currentFrame(for: window, sliding: slide != nil) != window.frame { dismissSnapshot() }
         let adjusted = lastTile.flatMap { $0.window.adjustedTarget($0.target, for: window) }
-        let reference = native?.target ?? previous?.destination(for: window) ?? adjusted ?? window.frame
+        let reference = native?.target ?? adjusted ?? snapshot?.target ?? previous?.destination(for: window) ?? window.frame
         let (target, bounds) = try layout(command, frame: reference, screens: frames, resizable: window.resizable)
         guard target != reference else { return }
         lastTile = nil
@@ -294,12 +387,39 @@ final class WindowManager {
             previous.interrupt(for: window)
             motion = nil
             try window.refreshFrame()
+            if snapshot == nil { dismissSnapshot() }
         }
-        if native != nil || (window.frame.origin != target.origin && window.frame.size != target.size),
+        // A slow capture never delays the first frame of a command.
+        if let snapshot, native == nil, snapshot.canReach(target), !IsSecureEventInputEnabled(),
+           !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            snapshotTask?.cancel()
+            let duration = snapshot.show(window, from: window.frame, target: target)
+            snapshotTask = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(duration + 0.01)) } catch { return }
+                self?.dismissSnapshot()
+            }
+            try animate(window, to: target, in: bounds, snapshot: snapshot)
+            return
+        }
+        if snapshot != nil || (preparing != nil && preparing != pid) || native != nil { dismissSnapshot() }
+        let continuingSlide = slide == bounds && bounds.contains(window.frame.origin) && !bounds.contains(window.frame)
+        if native != nil || continuingSlide || (window.frame.origin != target.origin && window.frame.size != target.size),
            !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
            let app = NSRunningApplication(processIdentifier: pid) {
             let chrome = app.bundleIdentifier == "com.google.Chrome"
             if chrome, native == nil {
+                if bounds.contains(window.frame) || continuingSlide, let primary = screens.first {
+                    let desktop = screens.reduce(CGRect.null) { $0.union($1.frame) }
+                    let edge = CGPoint(x: desktop.maxX, y: primary.frame.maxY - desktop.minY)
+                    window.slideSize = Self.slideSize(from: window.frame, to: target, edge: edge)
+                    if window.slideSize != .zero,
+                       WindowAccess.slidingFrame(target, minimum: window.slideSize).size == window.frame.size {
+                        window.slide = true
+                        try animate(window, to: target, in: bounds)
+                        return
+                    }
+                }
+                if preparing == nil { prime(pid: pid, window: window) }
                 // A Chrome window ID is stable only within the same application instance and AX window.
                 let cached = lastChrome.flatMap { $0.app == app && CFEqual($0.element, window.element) ? $0.bounds : nil }
                 if let selected = window.selectChromeWindow(pid: pid, target: target, reusing: cached) {
@@ -307,6 +427,7 @@ final class WindowManager {
                     try animate(window, to: target, in: bounds)
                     return
                 }
+                window.slideSize = .zero
                 lastChrome = nil
             }
             // Separate AX writes can expose a gap for one frame along a fixed right or bottom edge.
@@ -384,7 +505,8 @@ final class WindowManager {
         return true
     }
 
-    private func animate(_ window: WindowAccess, to target: CGRect, in bounds: CGRect) throws {
+    private func animate(_ window: WindowAccess, to target: CGRect, in bounds: CGRect,
+                         snapshot: WindowSnapshot? = nil) throws {
         guard target != window.frame else { return }
         window.prepare()
         lastTile = (window, target)
@@ -395,12 +517,18 @@ final class WindowManager {
             try window.apply(target, in: bounds)
             return
         }
-        let next = WindowMotion(window: window, target: target, bounds: bounds, screen: screens[index])
-        motion = next
+        let next = WindowMotion(window: window, target: target, bounds: bounds, screen: screens[index], snapshot: snapshot)
         next.start()
+        // Start real movement first. Never wait for permission checks or pixels on a cold shortcut.
+        if snapshot == nil, self.snapshot == nil {
+            if preparing == nil { prime(pid: window.pid, window: window) }
+            else if preparing == window.pid, startingWindow == nil { startingWindow = WindowSnapshot.Source(window) }
+        }
+        motion = next
     }
 
     func stopAnimation() {
+        dismissSnapshot()
         native = nil
         lastTile = nil
         lastChrome = nil
@@ -436,26 +564,59 @@ private final class WindowMotion: Thread, @unchecked Sendable {
     private let bounds: CGRect
     private let duration: TimeInterval
     private let chromeMotion: Bool
-    private static let chromeRate = 100
+    private var snapshot: WindowSnapshot?
+    private let started = CACurrentMediaTime()
     private let lock = NSLock()
     private var done = false
     private var runLoop: CFRunLoop?
     private var link: CADisplayLink!
     private var previousTick: CFTimeInterval?
+    private var joined = false
+    private var coverTicks = 0
     private var elapsed: CFTimeInterval = 0
 
-    @MainActor init(window: WindowAccess, target: CGRect, bounds: CGRect, screen: NSScreen) {
+    @MainActor init(window: WindowAccess, target: CGRect, bounds: CGRect, screen: NSScreen, snapshot: WindowSnapshot?) {
         self.window = window
         self.target = target
         self.bounds = bounds
+        self.snapshot = snapshot
         duration = WindowManager.duration(from: window.frame, to: target)
         chromeMotion = window.usesChromeBounds
         super.init()
         name = "Lumen Window Motion"
         qualityOfService = .userInteractive
         link = screen.displayLink(target: self, selector: #selector(tick))
-        let hz = Float(chromeMotion ? min(Self.chromeRate, screen.maximumFramesPerSecond) : screen.maximumFramesPerSecond)
-        if hz > 0 { link.preferredFrameRateRange = CAFrameRateRange(minimum: hz, maximum: hz, preferred: hz) }
+        let hz = Float(screen.maximumFramesPerSecond)
+        if hz > 0 {
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: hz, maximum: hz, preferred: hz)
+            if snapshot == nil { elapsed = 1 / Double(hz) }
+        }
+    }
+
+    // An in-flight write can own the lock. Retry only while the animation is still starting.
+    @MainActor func adopt(_ next: WindowSnapshot) async throws -> TimeInterval {
+        while CACurrentMediaTime() - started < min(0.108, duration / 2) {
+            try Task.checkCancellation()
+            // Committing the panel can take a refresh. Keep the real window moving meanwhile.
+            if let from = try tryAdopt(next) { return next.show(window, from: from, target: target) }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        throw CancellationError()
+    }
+
+    @MainActor private func tryAdopt(_ next: WindowSnapshot) throws -> CGRect? {
+        // AX and WindowServer queries can each take a refresh. Don't block the display link on them.
+        guard !IsSecureEventInputEnabled(), !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              next.canReach(target), window.isFocused,
+              let current = next.currentFrame(for: window) else { throw CancellationError() }
+        guard lock.try() else { return nil }
+        defer { lock.unlock() }
+        // Asynchronous Chrome events can still be queued when the panel takes over.
+        guard !done, snapshot == nil,
+              window.frame.union(window.last).insetBy(dx: -1, dy: -1).contains(current) else { throw CancellationError() }
+        snapshot = next
+        joined = true
+        return chromeMotion ? current : window.last
     }
 
     override func main() {
@@ -465,6 +626,7 @@ private final class WindowMotion: Thread, @unchecked Sendable {
         }
         lock.withLock { runLoop = CFRunLoopGetCurrent() }
         link.add(to: .current, forMode: .default)
+        if elapsed > 0 { updateFrame() }
         // A sleeping or disconnected display may stop delivering frames.
         let deadline = Date().addingTimeInterval(0.45)
         while !lock.withLock({ done }) && Date() < deadline {
@@ -474,30 +636,43 @@ private final class WindowMotion: Thread, @unchecked Sendable {
     }
 
     @objc private func tick(_ link: CADisplayLink) {
+        // The first callback can predate the overlay's first presentation, especially during handoff.
+        if lock.withLock({ snapshot != nil }) {
+            coverTicks += 1
+            if coverTicks >= (joined ? 4 : 3) { finish() }
+            if !joined || coverTicks > 1 { return }
+        }
+        // Let a clipped slide reach its last position one refresh before shrinking the real window.
+        if elapsed >= duration { finish(); return }
         // Don't jump across several frames when a slow resize misses a refresh.
         let interval = link.targetTimestamp - link.timestamp
-        if chromeMotion {
-            // Chrome batches bounds updates. Never catch up in a burst after a reply.
-            elapsed += max(interval, 1 / Double(Self.chromeRate))
-        } else {
-            let step = link.targetTimestamp - (previousTick ?? link.timestamp)
-            let split = window.frame.origin != target.origin && window.frame.size != target.size
-            elapsed += min(max(0, step), split ? interval : interval * 1.5)
-            previousTick = link.targetTimestamp
-            // Let the preceding refresh finish before issuing separate AX move and resize writes.
-            if split {
-                let delay = link.timestamp + min(interval / 2, 0.0025) - CACurrentMediaTime()
-                if delay > 0 { Thread.sleep(forTimeInterval: delay) }
-            }
+        let step = link.targetTimestamp - (previousTick ?? link.timestamp)
+        let split = !chromeMotion && window.slideSize == .zero &&
+            window.frame.origin != target.origin && window.frame.size != target.size
+        elapsed += min(max(0, step), split ? interval : interval * 1.5)
+        previousTick = link.targetTimestamp
+        // Let the preceding refresh finish before issuing AX writes.
+        if !chromeMotion {
+            let delay = link.timestamp + min(interval / 3, 0.0023) - CACurrentMediaTime()
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
         }
+        updateFrame()
+    }
+
+    private func updateFrame() {
         let progress = elapsed / duration
-        guard progress < 1 else { finish(); return }
+        guard progress < 1 || (!chromeMotion && window.slideSize != .zero) else { finish(); return }
         do {
             try lock.withLock {
-                guard !done else { return }
-                try window.move(to: target, in: bounds, progress: progress)
+                guard !done, snapshot == nil || (joined && coverTicks <= 1) else { return }
+                let frame = progress < 1 ? target : CGRect(origin: target.origin, size: window.last.size)
+                try window.move(to: frame, in: bounds, progress: progress)
             }
         } catch { finish(error: error) }
+    }
+
+    func slideBounds(for next: WindowAccess) -> CGRect? {
+        window.slideSize != .zero && CFEqual(next.element, window.element) ? bounds : nil
     }
 
     func destination(for next: WindowAccess) -> CGRect? {
@@ -515,9 +690,16 @@ private final class WindowMotion: Thread, @unchecked Sendable {
             done = true
             defer { window.restore() }
             guard applyTarget else { return runLoop }
+            var frame: CGRect?
+            defer {
+                if let snapshot {
+                    let actual = frame, request = ObjectIdentifier(window)
+                    DispatchQueue.main.async { snapshot.landed(actual, request: request) }
+                }
+            }
             do {
                 if let error, !chromeMotion { throw error }
-                try window.apply(target, in: bounds)
+                frame = try window.apply(target, in: bounds)
             } catch {
                 LumenLog.window.error("Window animation failed, code \((error as NSError).code)")
                 let message = error.localizedDescription

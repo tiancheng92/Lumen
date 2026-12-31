@@ -95,6 +95,9 @@ final class WallpaperDisplay: Identifiable {
 
 @MainActor @Observable
 final class Wallpapers {
+    private enum Wake { case environment, timer }
+    nonisolated private static let pauseCoverage = 0.9
+
     private let store: Store
     private let widgets: Widgets
     private var active = false
@@ -107,9 +110,9 @@ final class Wallpapers {
     @ObservationIgnored let steam: WallpaperSteam
     @ObservationIgnored private var scan: Task<Void, Never>?
     @ObservationIgnored private var monitor: Task<Void, Never>?
-    @ObservationIgnored private var monitorWake: (id: UUID, signal: AsyncStream<Void>.Continuation)?
+    @ObservationIgnored private var monitorWake: (id: UUID, signal: AsyncStream<Wake>.Continuation)?
     @ObservationIgnored private var event: Task<Void, Never>?
-    @ObservationIgnored private var releasePlayers: Task<Void, Never>?
+    @ObservationIgnored private var suspendedPressure: DispatchSourceMemoryPressure?
     @ObservationIgnored private var pendingSave: Task<Void, Never>?
     @ObservationIgnored private var queuedImports = [URL]()
     @ObservationIgnored private var countdowns = [String: Duration]()
@@ -128,10 +131,10 @@ final class Wallpapers {
         } catch { message = "无法读取壁纸配置，请重新导入壁纸。" }
     }
 
-    func setActive(_ value: Bool, brief: Bool = false) {
-        let resuming = releasePlayers != nil
-        releasePlayers?.cancel()
-        releasePlayers = nil
+    func setActive(_ value: Bool, keepPlayers: Bool = false) {
+        let resuming = suspendedPressure != nil
+        suspendedPressure?.cancel()
+        suspendedPressure = nil
         active = value
         if !value {
             event?.cancel()
@@ -140,18 +143,21 @@ final class Wallpapers {
             monitorWake = nil
             output.cancel()
             leave()
-            if brief, !output.locked, !output.recovery, displays.contains(where: { $0.player != nil }),
+            if keepPlayers, !output.locked, !output.recovery, displays.contains(where: { $0.player != nil }),
                displays.allSatisfy({ $0.pending == nil && $0.retry == nil }) {
                 for display in displays {
                     display.pauseCountdown()
                     display.player?.setPaused(true)
                     (display.player as? WallpaperScene)?.setSoundEnabled(false)
                 }
-                releasePlayers = Task { [weak self] in
-                    do { try await Task.sleep(for: .seconds(30)) } catch { return }
-                    self?.releasePlayers = nil
-                    self?.refreshDisplays()
+                // Keep the paused scene across a long lock unless macOS needs the memory.
+                let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+                pressure.setEventHandler { [weak self] in
+                    guard let self, !active else { return }
+                    setActive(false)
                 }
+                suspendedPressure = pressure
+                pressure.activate()
                 return
             }
         } else {
@@ -177,7 +183,7 @@ final class Wallpapers {
     }
 
     func refreshDisplays(resuming: Bool = false) {
-        guard releasePlayers == nil else { return }
+        guard suspendedPressure == nil else { return }
         var old = displays
         var toStart = [WallpaperDisplay]()
         displays = active ? NSScreen.screens.compactMap { screen in
@@ -255,6 +261,10 @@ final class Wallpapers {
             return p.smartPause && !p.paused && p.current != nil
         }) else { return }
         event?.cancel()
+        if displays.contains(where: { $0.covered && !plan($0).paused }) {
+            wakeMonitor()
+            return
+        }
         event = Task { [weak self] in
             do { try await Task.sleep(for: .milliseconds(130)) } catch { return }
             self?.wakeMonitor()
@@ -262,7 +272,7 @@ final class Wallpapers {
     }
 
     private func wakeMonitor() {
-        if let monitorWake { monitorWake.signal.yield() }
+        if let monitorWake { monitorWake.signal.yield(.environment) }
         else { monitorPlayback() }
     }
 
@@ -749,12 +759,13 @@ final class Wallpapers {
         }
         guard !targets.isEmpty else { monitor = nil; return }
         let ids = targets.compactMap { plan($0).smartPause ? $0.number : nil }
-        let (wakes, wake) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let (wakes, wake) = AsyncStream<Wake>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let wakeID = UUID()
         monitorWake = (wakeID, wake)
         monitor = Task { [weak self] in
             var previousHidden: [CGDirectDisplayID: Double]?
             var idleChecks = 0
+            var attempt = 0
             var gestures: Any?
             var iterator = wakes.makeAsyncIterator()
             defer {
@@ -772,7 +783,10 @@ final class Wallpapers {
                     NSEvent.removeMonitor(token)
                     gestures = nil
                 }
-                idleChecks = Self.nextIdleChecks(previous: previousHidden, current: hidden, idleChecks: idleChecks)
+                let retry = Self.resumeDelay(coverage: hidden, attempt: attempt)
+                if retry == nil || hidden != previousHidden {
+                    idleChecks = Self.nextIdleChecks(previous: previousHidden, current: hidden, idleChecks: idleChecks)
+                }
                 previousHidden = hidden
                 for display in targets {
                     self?.tick(display, coverage: hidden[display.number] ?? 0)
@@ -780,26 +794,33 @@ final class Wallpapers {
                 }
                 let deadline = targets.compactMap(\.deadline).min()
                 guard let deadlineWake = Self.nextWake(poll: poll, deadline: deadline, now: .now,
-                                                       smartPause: !ids.isEmpty, idleChecks: idleChecks) else { return }
+                                                       smartPause: !ids.isEmpty, idleChecks: idleChecks, retry: retry) else { return }
                 // Coalesce background checks inside the existing response window. Never advance a rotation.
-                let slack: Duration = deadline == nil
+                let slack: Duration = deadline == nil && retry == nil
                     ? (poll ? (idleChecks >= 3 ? .milliseconds(250) : .milliseconds(80)) : .milliseconds(400))
                     : .zero
                 let timer = Task {
                     try? await Task.sleep(until: deadlineWake - slack, tolerance: slack, clock: .continuous)
-                    if !Task.isCancelled { wake.yield() }
+                    if !Task.isCancelled { wake.yield(.timer) }
                 }
-                _ = await iterator.next()
+                attempt = await iterator.next() == .environment ? 0 : attempt + 1
                 timer.cancel()
             }
         }
     }
 
+    // Unlock and Space transitions can still cover the desktop for the first few samples.
+    static func resumeDelay(coverage: [CGDirectDisplayID: Double], attempt: Int) -> Duration? {
+        let delays = [80, 120, 200, 400]
+        guard delays.indices.contains(attempt), coverage.values.contains(where: { $0 >= pauseCoverage }) else { return nil }
+        return .milliseconds(delays[attempt])
+    }
+
     static func nextWake(poll: Bool, deadline: ContinuousClock.Instant?, now: ContinuousClock.Instant,
-                         smartPause: Bool = false, idleChecks: Int = 0) -> ContinuousClock.Instant? {
+                         smartPause: Bool = false, idleChecks: Int = 0, retry: Duration? = nil) -> ContinuousClock.Instant? {
         // Back off polling while window coverage is steady; environmentChanged wakes without losing steady backoff.
         let interval = idleChecks < 3 ? 2 : idleChecks < 6 ? 4 : 8
-        let check = poll ? now + .seconds(interval) : smartPause ? now + .seconds(10) : nil
+        let check = retry.map { now + $0 } ?? (poll ? now + .seconds(interval) : smartPause ? now + .seconds(10) : nil)
         guard let deadline else { return check }
         let rotation = deadline > now ? deadline : now + .seconds(2)
         return check.map { min($0, rotation) } ?? rotation
@@ -807,7 +828,7 @@ final class Wallpapers {
 
     private func tick(_ display: WallpaperDisplay, coverage: Double) {
         let p = plan(display)
-        let hidden = coverage >= 0.9
+        let hidden = coverage >= Self.pauseCoverage
         let oldCoverage = display.coverage
         display.coverage = coverage
         if display.covered != hidden || (p.current.flatMap { p.rendering[$0] }.map {
@@ -859,7 +880,7 @@ final class Wallpapers {
     }
 
     nonisolated static func covered(_ screen: CGRect, by windows: [(bounds: CGRect, layer: Int)]) -> Bool {
-        coverage(screen, by: windows) >= 0.9
+        coverage(screen, by: windows) >= pauseCoverage
     }
 
     nonisolated static func coverage(_ screen: CGRect, by windows: [(bounds: CGRect, layer: Int)]) -> Double {

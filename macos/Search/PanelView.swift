@@ -98,7 +98,7 @@ extension Hit {
         switch self {
         case .recording, .uninstall, .cloudMusic, .quitLumen: Color(red: 0.75, green: 0.24, blue: 0.31)
         case .translate, .imageTranslation, .google: Color(red: 0.04, green: 0.45, blue: 0.46)
-        case .ipLookup: Color(red: 0.06, green: 0.48, blue: 0.68)
+        case .ipLookup, .resources: Color(red: 0.06, green: 0.48, blue: 0.68)
         case .tlsInspect: Color(red: 0.08, green: 0.56, blue: 0.42)
         case .whoisLookup, .yunshu: Color(red: 0.16, green: 0.44, blue: 0.78)
         case .screenAnnotate: Color(red: 0.88, green: 0.34, blue: 0.24)
@@ -127,6 +127,7 @@ extension Hit {
         case .uninstall: return ("trash", "先预览应用及关联文件，确认后移到废纸篓", "选择应用")
         case .brew: return ("server.rack", "查看和控制本机 Homebrew 服务", "管理服务")
         case .processes: return ("waveform.path.ecg", "按名称、PID 或端口查找进程", "查看进程")
+        case .resources: return ("chart.xyaxis.line", "按应用和进程查看 CPU、GPU、内存、功率、网络和磁盘趋势", "查看监控")
         case .passwords: return ("lock.shield", "查找登录或密码，打开并填充或复制字段", "搜索 1Password")
         case .google: return ("globe", "在默认浏览器中用 Google 搜索", "输入搜索词")
         case .ipLookup: return ("network", "查询指定 IP 或本机出口 IP 地域信息，并展示本机内网 IP", "查询 IP")
@@ -167,6 +168,7 @@ extension Hit {
         case .uninstall: return "uninstall"
         case .brew: return "brew · services"
         case .processes: return "ps · port"
+        case .resources: return "monitor · zyjk"
         case .passwords: return "1p"
         case .google: return nil
         case .ipLookup: return "myip"

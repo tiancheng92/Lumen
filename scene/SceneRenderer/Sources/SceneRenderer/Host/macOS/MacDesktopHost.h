@@ -58,6 +58,7 @@ void  SceneRendererMacDesktopPresentMetalFrame(void* handle, void* texture,
                                                std::uint32_t source_height);
 // Borrowed CAMetalLayer pointer used to create VK_EXT_metal_surface.
 void* SceneRendererMacDesktopMetalLayer(void* handle);
+bool SceneRendererMacDesktopTiming(void* handle, double* fps, double* gpu_ms);
 std::uint32_t SceneRendererMacDesktopPixelWidth(void* handle);
 std::uint32_t SceneRendererMacDesktopPixelHeight(void* handle);
 std::uint32_t SceneRendererMacDesktopMaxFPS(void* handle);

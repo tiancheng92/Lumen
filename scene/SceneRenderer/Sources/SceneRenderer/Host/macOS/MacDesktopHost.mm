@@ -1,4 +1,6 @@
 #import "MacDesktopHost.h"
+#include "../../Gpu/Metal/MetalBridge.h"
+#import <objc/runtime.h>
 
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CGWindowLevel.h>
@@ -33,6 +35,18 @@ using MeasuredMetalLayer = CAMetalLayer;
 #endif
 
 @interface SceneRendererWallpaperWindow : NSPanel
+@end
+
+// Each display owns a short sample. Late callbacks keep only their own counters alive.
+@interface SRFrameSample : NSObject {
+@public
+    std::atomic<double> start;
+    double gpuTime;
+    unsigned presented;
+    unsigned completed;
+}
+@end
+@implementation SRFrameSample
 @end
 
 @implementation SceneRendererWallpaperWindow
@@ -1288,6 +1302,59 @@ extern "C" void* SceneRendererMacDesktopMetalLayer(void* handle) {
     return host != nullptr && host->surface_layer != nil
                ? (__bridge void*)host->surface_layer
                : nullptr;
+}
+
+static std::atomic<double> sampleDeadline { 0 };
+static constexpr double sampleLifetime = 3;
+
+static void ObserveFrame(const void* buffer, const void* frame) {
+    const auto now = CACurrentMediaTime();
+    if (now >= sampleDeadline.load(std::memory_order_relaxed)) return;
+    id<CAMetalDrawable> drawable = (__bridge id<CAMetalDrawable>)frame;
+    SRFrameSample* sample = objc_getAssociatedObject(drawable.layer, &sampleDeadline);
+    if (!sample || now - sample->start.load(std::memory_order_relaxed) >= sampleLifetime) return;
+    id<MTLCommandBuffer> command = (__bridge id<MTLCommandBuffer>)buffer;
+    [command addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        const double start = done.GPUStartTime;
+        const double elapsed = done.GPUEndTime - start;
+        if (done.status == MTLCommandBufferStatusCompleted && start > 0 && elapsed > 0 && std::isfinite(elapsed)) {
+            @synchronized(sample) {
+                sample->gpuTime += elapsed;
+                ++sample->completed;
+            }
+        }
+    }];
+    [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+        if (shown.presentedTime > 0) {
+            @synchronized(sample) { ++sample->presented; }
+        }
+    }];
+}
+
+extern "C" bool SceneRendererMacDesktopTiming(void* handle, double* fps, double* gpu_ms) {
+    auto* host = static_cast<MacDesktopHost*>(handle);
+    if (!host || !host->surface_layer || !fps || !gpu_ms) return false;
+    @autoreleasepool {
+        SRFrameSample* sample = objc_getAssociatedObject(host->surface_layer, &sampleDeadline);
+        if (!sample) {
+            sample = [[[SRFrameSample alloc] init] autorelease];
+            objc_setAssociatedObject(host->surface_layer, &sampleDeadline, sample, OBJC_ASSOCIATION_RETAIN);
+        }
+        const auto now = CACurrentMediaTime();
+        sampleDeadline.store(now + sampleLifetime, std::memory_order_relaxed);
+        lumen_metal_observe(ObserveFrame);
+        @synchronized(sample) {
+            const double elapsed = now - sample->start.exchange(now, std::memory_order_relaxed);
+            const bool valid = elapsed >= 0.25 && elapsed < sampleLifetime && sample->completed;
+            if (valid) {
+                *fps = sample->presented / elapsed;
+                *gpu_ms = 1000 * sample->gpuTime / sample->completed;
+            }
+            sample->presented = sample->completed = 0;
+            sample->gpuTime = 0;
+            return valid;
+        }
+    }
 }
 
 extern "C" std::uint32_t SceneRendererMacDesktopPixelWidth(void* handle) {

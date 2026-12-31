@@ -1,5 +1,15 @@
 use super::*;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
+
+type FrameProbe = extern "C" fn(*const c_void, *const c_void);
+static FRAME_PROBE: OnceLock<FrameProbe> = OnceLock::new();
+
+#[unsafe(no_mangle)]
+extern "C" fn lumen_metal_observe(probe: Option<FrameProbe>) {
+    if let Some(probe) = probe {
+        let _ = FRAME_PROBE.set(probe);
+    }
+}
 
 const PRESENT: &str = r#"
 #include <metal_stdlib>
@@ -669,6 +679,12 @@ impl Context {
             if !direct {
                 encode_present(surface.as_ref()?)?;
             }
+            if let Some(probe) = FRAME_PROBE.get() {
+                probe(
+                    Retained::as_ptr(&command).cast(),
+                    Retained::as_ptr(&drawable).cast(),
+                );
+            }
             let drawable = ProtocolObject::from_ref(&*drawable);
             if direct && presentation_time.is_finite() && presentation_time > 0.0 {
                 command.presentDrawable_atTime(drawable, presentation_time);
@@ -681,6 +697,12 @@ impl Context {
             if let Some(mirror_drawable) = mirror_layer.nextDrawable() {
                 let mirror_tex = mirror_drawable.texture();
                 encode_present(&mirror_tex)?;
+                if let Some(probe) = FRAME_PROBE.get() {
+                    probe(
+                        Retained::as_ptr(&command).cast(),
+                        Retained::as_ptr(&mirror_drawable).cast(),
+                    );
+                }
                 let drawable = ProtocolObject::from_ref(&*mirror_drawable);
                 command.presentDrawable(drawable);
                 presented_mirrors.push(*mirror_id);

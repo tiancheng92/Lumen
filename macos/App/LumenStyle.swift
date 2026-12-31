@@ -189,7 +189,7 @@ private struct LumenChoice: ViewModifier {
     }
 }
 
-private extension CAAnimation {
+extension CAAnimation {
     func matchRefreshRate(of screen: NSScreen?) {
         guard let hz = screen?.maximumFramesPerSecond, hz > 60 else { return }
         preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: Float(hz), preferred: Float(hz))

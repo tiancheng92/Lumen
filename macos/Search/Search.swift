@@ -44,6 +44,7 @@ struct Hit: Decodable, Sendable, Equatable {
     static let calculation = Hit(title: "计算器", path: "lumen:calculation", kind: .command)
     static let brew = Hit(title: "管理 Homebrew 服务", path: "lumen:brew-services", kind: .command)
     static let processes = Hit(title: "进程与端口", path: "lumen:processes", kind: .command)
+    static let resources = Hit(title: "资源监控", path: "lumen:resources", kind: .command)
     static let passwords = Hit(title: "搜索 1Password", path: "lumen:1password", kind: .command)
     static let google = Hit(title: "Google 搜索", path: "lumen:google", kind: .command)
     static let ipLookup = Hit(title: "IP 地域查询", path: "lumen:ip-lookup", kind: .command)
@@ -101,6 +102,8 @@ enum Search {
     static let uninstallAliases = ["卸载应用", "卸载app", "卸载软件", "uninstallapplications", "xiezai"]
     private static let processAliases = [Hit.processes.title, "进程", "进程管理", "ps", "process", "processes", "kill", "jincheng"]
     static let portAliases = ["端口", "端口号", "port", "ports", "duankou"]
+    static let resourceAliases = ["监控", "资源监视器", "性能监控", "进程监控", "ziyuanjiankong",
+                                  "zyjk", "monitor", "resources", "cpu", "gpu", "内存", "功耗", "网络流量"]
 
     private static let commandOptionsLock = OSAllocatedUnfairLock(initialState: [String: CommandOption]())
 
@@ -283,6 +286,7 @@ enum Search {
                      "brew服务", "homebrew服务", "管理homebrew服务", "brew services",
                      "homebrew services", "manage services"]),
             (.processes, processAliases + portAliases),
+            (.resources, resourceAliases),
             (.uninstall, uninstallAliases + ["uninstall app", "uninstall applications"]),
             (.passwords, passwordAliases),
             (.lockScreen, lockScreenAliases + ["lock screen"]),

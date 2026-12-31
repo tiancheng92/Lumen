@@ -249,6 +249,10 @@ import Metal
     precondition(Wallpapers.nextWake(poll: true, deadline: later, now: instant, idleChecks: 5) == instant + .seconds(4))
     precondition(Wallpapers.nextWake(poll: true, deadline: later, now: instant, idleChecks: 6) == instant + .seconds(8))
     precondition(Wallpapers.nextWake(poll: true, deadline: instant + .seconds(1), now: instant) == instant + .seconds(1))
+    precondition(Wallpapers.nextWake(poll: false, deadline: nil, now: instant, smartPause: true,
+                                     retry: .milliseconds(80)) == instant + .milliseconds(80))
+    precondition(Wallpapers.nextWake(poll: true, deadline: instant + .milliseconds(40), now: instant,
+                                     idleChecks: 6, retry: .milliseconds(80)) == instant + .milliseconds(40))
     var gesture = Wallpapers.WindowGesture(drags: 100)
     precondition(!gesture.released(drags: 100, clicks: 1))
     precondition(gesture.released(drags: 124, clicks: 1))
@@ -256,6 +260,11 @@ import Metal
     precondition(gesture.released(drags: 124, clicks: 2))
     precondition(gesture.released(drags: 0, clicks: 1))
     let steady: [CGDirectDisplayID: Double] = [1: 1.0]
+    precondition(Wallpapers.resumeDelay(coverage: [:], attempt: 0) == nil)
+    precondition(Wallpapers.resumeDelay(coverage: [1: 0.89], attempt: 0) == nil)
+    precondition(Wallpapers.resumeDelay(coverage: [1: 0, 2: 0.9], attempt: 0) == .milliseconds(80))
+    precondition((0...5).compactMap { Wallpapers.resumeDelay(coverage: steady, attempt: $0) }
+                 == [.milliseconds(80), .milliseconds(120), .milliseconds(200), .milliseconds(400)])
     precondition(Wallpapers.nextIdleChecks(previous: nil, current: steady, idleChecks: 6) == 0)
     precondition(Wallpapers.nextIdleChecks(previous: steady, current: steady, idleChecks: 6) == 6)
     precondition(Wallpapers.nextIdleChecks(previous: steady, current: [1: 0.4], idleChecks: 6) == 0)
@@ -307,12 +316,12 @@ import Metal
         precondition(afterDrag.plan(screen).rendering[movie.id]?.brightness == 0.5)
         let warm = PausedWallpaper()
         screen.player = warm
-        active.setActive(false, brief: true)
+        active.setActive(false, keepPlayers: true)
         active.refreshDisplays()
         precondition(warm.paused && !warm.stopped)
         active.setActive(true)
         precondition(!warm.paused && !warm.stopped)
-        active.setActive(false, brief: true)
+        active.setActive(false, keepPlayers: true)
         screen.frame.size.width += 1
         active.refreshDisplays()
         precondition(warm.paused && !warm.stopped)
@@ -320,7 +329,7 @@ import Metal
         precondition(warm.paused && warm.stopped && active.displays.first !== screen)
         let second = PausedWallpaper()
         active.displays.first!.player = second
-        active.setActive(false, brief: true)
+        active.setActive(false, keepPlayers: true)
         active.setActive(false)
         precondition(second.stopped && active.displays.isEmpty)
         active.setActive(true)
@@ -351,6 +360,9 @@ import Metal
         await restored.pending?.value
         guard let shared = restored.player as? WallpaperVideo else { preconditionFailure("Missing shared video") }
         precondition(shared.layer.player != nil && shared.layer.player === peer.layer.player)
+        active.setActive(false, keepPlayers: true)
+        active.setActive(true)
+        precondition(restored.player === shared && shared.layer.player?.rate == 0 && active.plan(restored).paused)
         if #available(macOS 26, *) { shared.layer.preferredDynamicRange = .constrainedHigh }
         else { shared.layer.wantsExtendedDynamicRangeContent = true }
         active.refreshDisplays()

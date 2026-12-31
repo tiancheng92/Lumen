@@ -8,11 +8,15 @@ import Carbon.HIToolbox
         precondition(scope.next(backwards: false).next(backwards: true) == scope)
     }
     let commands = try Search.query("", scope: .commands, limit: 1, ticket: 0)
-    precondition(commands.count == 31 + WindowCommand.allCases.count && commands.allSatisfy { $0.kind == .command })
+    precondition(commands.count == 32 + WindowCommand.allCases.count && commands.allSatisfy { $0.kind == .command })
     let savedKeyDisplay = try launcher.store.get("desktop_show_keys")
     precondition(savedKeyDisplay == "0" && !launcher.keyDisplay.enabled)
     precondition(Set(commands.map(\.path)).count == commands.count && !commands.contains(.calculation))
     precondition(commands.filter { $0 == .processes }.count == 1)
+    for term in ["资源监控", "monitor", "zyjk", "cpu", "gpu", "功耗", "网络流量"] {
+        let matches = try Search.query(term, scope: .commands, limit: 1, ticket: 0)
+        precondition(matches.first == .resources, term)
+    }
     precondition(commands.filter { $0 == .document }.count == 1)
     lumen_request(0)
     for command in commands {

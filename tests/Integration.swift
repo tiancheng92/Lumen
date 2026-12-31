@@ -833,6 +833,7 @@ enum Integration {
             try await testCodeHighlight()
             try await testProcessInspector()
             try await testProcessFlow()
+            try testResourceMonitor(base.appendingPathComponent("resources"))
             precondition(FullDiskAccess.status(for: EPERM) == .unavailable)
             precondition(FullDiskAccess.status(for: EACCES) == .unavailable)
             precondition(FullDiskAccess.status(for: ENOENT) == .unknown)

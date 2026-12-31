@@ -21,6 +21,7 @@ final class Launcher {
     private(set) var passwordAccounts: [String]
     let brew = BrewFlow()
     let processes = ProcessFlow()
+    let resources: ResourceMonitor
     let ipLookup = IPLookupFlow()
     let music: CloudMusicPlayer
     let wallpapers: Wallpapers
@@ -78,6 +79,7 @@ final class Launcher {
 
     init(store: Store, board: NSPasteboard = .general, sessionActive: Bool = true) throws {
         self.store = store
+        resources = try ResourceMonitor(store: store, active: sessionActive)
         attendance = AttendanceReminder(store: store)
         music = CloudMusicPlayer(store: store)
         widgets = try Widgets(store: store)
@@ -901,6 +903,7 @@ final class Launcher {
             }
             else if hit == .uninstall { showUninstall(nil) }
             else if hit == .brew, let panel { panel.present(BrewView(flow: brew, panel: panel)) }
+            else if hit == .resources, let panel { panel.present(ResourceView(flow: resources, panel: panel)) }
             else if let tool = hit.developerTool, let panel {
                 let input = fromHotkey ? "" : (hit.detectedInput ?? DeveloperTool.query(text)?.input ?? "")
                 panel.present(DeveloperView(panel: panel, tool: tool, input: input))

@@ -1252,6 +1252,23 @@ extern "C" __attribute__((visibility("default"))) int MirageSceneWallpaperMain(i
         }
         if (cmd != "attachDisplay") {
             if (it == sessions.end()) return nullptr;
+            if (cmd == "frameTiming") {
+                auto parsed = sr::ParseJson(line, { .allow_comments = true });
+                if (parsed.is_err()) return nullptr;
+                auto msg = parsed.unwrap();
+                auto token = msg.get("token");
+                if (token.is_none() || !(*token)->is_string()) return nullptr;
+                auto key = rstd::cppstd::to_string(*(*token)->as_str());
+                if (key.empty() || key.size() > 128) return nullptr;
+                double fps, gpu_ms;
+                const bool valid = SceneRendererMacDesktopTiming(it->second.state.desktop, &fps, &gpu_ms);
+                std::lock_guard lock(LifecycleOutputMutex());
+                std::cout << "{\"event\":\"frame-timing\",\"display\":" << display
+                          << ",\"token\":\"" << JsonEscaped(key) << "\"";
+                if (valid) std::cout << ",\"fps\":" << fps << ",\"gpuMS\":" << gpu_ms;
+                std::cout << "}\n" << std::flush;
+                return nullptr;
+            }
             if (it->second.mirror_of.has_value()) {
                 const std::uint32_t leader_id = *it->second.mirror_of;
                 if (cmd == "audioSpectrum" || cmd == "resetAudioSpectrum" ||

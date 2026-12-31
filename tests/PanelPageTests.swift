@@ -137,6 +137,14 @@ import Carbon.HIToolbox
     panel.sendEvent(key(kVK_Escape))
     precondition(panel.searchVisible && processes.task == nil)
 
+    launcher.openCommand(.resources)
+    expectEqual(panel.title, "Lumen · 资源监控")
+    precondition(SearchPanel.editableInput(in: panel.contentView!, excluding: launcher.field) != nil)
+    panel.dismissOnFocusLoss()
+    precondition(panel.isPresented && launcher.resources.task != nil)
+    panel.sendEvent(key(kVK_Escape))
+    precondition(panel.searchVisible && launcher.resources.task == nil && panel.frame == frame)
+
     let brew = BrewFlow(brew: BrewServices(executable: URL(fileURLWithPath: "/usr/bin/false")))
     panel.present(BrewView(flow: brew, panel: panel))
     precondition(SearchPanel.editableInput(in: panel.contentView!, excluding: launcher.field) != nil)

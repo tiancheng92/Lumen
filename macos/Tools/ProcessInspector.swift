@@ -63,15 +63,19 @@ struct ProcessEntry: Identifiable, Sendable {
 }
 
 enum ProcessInspector {
+    static func executablePath(_ pid: pid_t) -> String {
+        var buffer = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        return String(decoding: buffer.prefix(max(0, Int(length))).prefix { $0 != 0 }, as: UTF8.self)
+    }
+
     static func identity(_ pid: pid_t) -> ProcessIdentity? {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout.size(ofValue: info))
         guard pid > 0, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
               info.pbi_pid == pid, info.pbi_uid == info.pbi_ruid, info.pbi_start_tvsec != 0,
               info.pbi_status != SZOMB else { return nil }
-        var buffer = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 4)
-        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
-        let path = String(decoding: buffer.prefix(max(0, Int(length))).prefix { $0 != 0 }, as: UTF8.self)
+        let path = executablePath(pid)
         var name = (path as NSString).lastPathComponent
         if name.isEmpty {
             name = withUnsafeBytes(of: info.pbi_name) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }

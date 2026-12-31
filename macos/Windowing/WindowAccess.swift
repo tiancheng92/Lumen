@@ -4,33 +4,40 @@ import os
 
 final class WindowAccess {
     static let noWindow = "请先选中一个窗口"
+    let pid: pid_t
     private let app: AXUIElement
     let element: AXUIElement
     private(set) var frame: CGRect
     private(set) var resizable = true
-    private var last: CGRect
+    private(set) var last: CGRect
     private let enhanced = "AXEnhancedUserInterface" as CFString
     private var restoreEnhanced = false
     private var chrome: ChromeBounds?
     var slide = false
+    var slideSize = CGSize.zero
     private var constrainedSize = CGSize.zero
     private var checkedGrowth = false
     private let adjusted = OSAllocatedUnfairLock<(frame: CGRect, fixed: Bool)?>(initialState: nil)
     var usesChromeBounds: Bool { chrome != nil }
 
+    func fits(_ area: CGRect) -> Bool {
+        area.contains(frame) || (slideSize != .zero && area.contains(frame.origin))
+    }
+
     struct PermissionDenied: LocalizedError {
         var errorDescription: String? { "请在「系统设置 → 隐私与安全性 → 辅助功能」中允许 Lumen 控制当前应用。" }
     }
 
-    init(pid: pid_t) throws {
+    init(pid: pid_t, timeout: Float = 0.25) throws {
         guard AXIsProcessTrusted() else { throw PermissionDenied() }
+        self.pid = pid
         app = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(app, 0.25)
+        AXUIElementSetMessagingTimeout(app, timeout)
         var focused: CFTypeRef?
         try Self.check(AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &focused), Self.noWindow)
         guard let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { throw LumenError(Self.noWindow) }
         element = focused as! AXUIElement
-        AXUIElementSetMessagingTimeout(element, 0.25)
+        AXUIElementSetMessagingTimeout(element, timeout)
         frame = try Self.readFrame(element)
         last = frame
         guard try writable(kAXPositionAttribute) else { throw LumenError("当前窗口不支持移动") }
@@ -205,14 +212,27 @@ final class WindowAccess {
         return target.size == frame.size ? target : Self.aligned(target, size: frame.size, in: bounds)
     }
 
+    static func slidingFrame(_ rect: CGRect, minimum: CGSize) -> CGRect {
+        CGRect(origin: rect.origin, size: CGSize(width: max(rect.width, minimum.width),
+                                                height: max(rect.height, minimum.height)))
+    }
+
     func move(to target: CGRect, in bounds: CGRect, progress: CGFloat = 1) throws {
         let final = progress >= 1
         func step(_ end: CGRect) -> CGRect {
             WindowManager.interpolate(from: frame, to: end, progress: progress)
         }
-        let next = step(destination(target, in: bounds))
+        let visible = step(destination(target, in: bounds))
+        let next = final ? visible : Self.slidingFrame(visible, minimum: slideSize)
         if chrome != nil {
             guard final || next != last else { return }
+            // Chrome can present the new position a refresh before the new size.
+            if !final, last == frame, slideSize.width > frame.width || slideSize.height > frame.height {
+                let expanded = Self.slidingFrame(frame, minimum: slideSize)
+                try chrome?.update(expanded, final: false)
+                last = expanded
+                return
+            }
             try chrome?.update(next, final: final)
             last = next
             return
@@ -261,7 +281,8 @@ final class WindowAccess {
         last = CGRect(origin: origin, size: size)
     }
 
-    func apply(_ target: CGRect, in bounds: CGRect) throws {
+    @discardableResult
+    func apply(_ target: CGRect, in bounds: CGRect) throws -> CGRect {
         do { try move(to: target, in: bounds) }
         catch where chrome != nil {
             restore()
@@ -289,6 +310,7 @@ final class WindowAccess {
             let result = (actual, !resizable)
             adjusted.withLock { $0 = result }
         }
+        return actual
     }
 }
 
@@ -324,8 +346,8 @@ struct ChromeBounds {
 
     mutating func update(_ frame: CGRect, final: Bool) throws {
         guard let value = Self.rectangle(frame) else { throw LumenError("无效的窗口位置或大小。") }
-        // Bound the queue without waiting a full round trip on every display tick.
-        let wait = final || pending >= 4
+        // Leave room for the snapshot handoff before a synchronous round trip stalls the writer.
+        let wait = final || pending >= 8
         _ = try events.send("core", "setd", object: property, data: value, wait: wait)
         pending = wait ? 0 : pending + 1
     }

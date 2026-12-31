@@ -59,6 +59,8 @@ struct LMContext;
 LMContext* lumen_metal_create(void* layer, uint32_t* samples);
 void lumen_metal_destroy(LMContext*);
 bool lumen_metal_wait(LMContext*);
+// The callback borrows a command buffer and a CAMetalDrawable just before presentation.
+void lumen_metal_observe(void (*probe)(const void*, const void*));
 void lumen_metal_reset(LMContext*, bool keep_textures);
 uint32_t lumen_metal_reuse(LMContext*, const LMBytes* key);
 size_t lumen_metal_reuse_shared(LMContext*, const LMBytes* source_key, uint32_t* out_ids, size_t cap);

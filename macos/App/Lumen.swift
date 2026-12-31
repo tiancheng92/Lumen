@@ -11,6 +11,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
     private var session = SessionActivity.current
     private var keys: [UInt32: EventHotKeyRef] = [:]
     private var commandKeys: [UInt32: EventHotKeyRef] = [:]
+    private var windowMonitor: Any?
     private var quittingAfterRecording = false
     private var relaunching = false
     private var terminating = false
@@ -124,6 +125,8 @@ final class Lumen: NSObject, NSApplicationDelegate {
                 MainActor.assumeIsolated {
                     // Carbon can consume a chord before the event monitors see its keyDown.
                     delegate.panel.launcher.appShortcuts.resetTap()
+                    let command = WindowCommand.allCases.first { $0.hotKeyID == id.id }
+                    if command == nil { delegate.panel.launcher.windows.dismissSnapshot() }
                     guard !ShortcutRecorder.reportConflictIfRecording() else { return }
                     if id.id == LauncherKey.lockScreen.rawValue {
                         delegate.lockScreen()
@@ -143,7 +146,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
                     case LauncherKey.search.rawValue: delegate.toggle()
                     case LauncherKey.clipboard.rawValue: delegate.toggleClipboard()
                     default:
-                        if let command = WindowCommand.allCases.first(where: { $0.hotKeyID == id.id }) {
+                        if let command {
                             delegate.panel.launcher.arrange(command)
                         } else if let commandHit = CommandCatalog.hit(forHotKeyID: id.id) {
                             delegate.triggerCommandHotkey(commandHit)
@@ -159,6 +162,15 @@ final class Lumen: NSObject, NSApplicationDelegate {
                 { try register($0, for: $1, startup: true) },
                 restoreCommands: { try self.registerCommand($0, for: $1, startup: true) }
             )
+            windowMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+                guard let self, self.session.active else { return }
+                let manager = self.panel.launcher.windows
+                if event.type == .flagsChanged, !ScreenshotController.shared.isActive, !ShortcutRecorder.isRecording {
+                    manager.modifiersChanged(Shortcut.carbonFlags(event.modifierFlags))
+                } else {
+                    manager.dismissSnapshot()
+                }
+            }
         } catch {
             NSAlert(error: error).runModal()
             if panel == nil { NSApp.terminate(nil) }
@@ -222,12 +234,14 @@ final class Lumen: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         clipboardTimer?.invalidate()
+        if let windowMonitor { NSEvent.removeMonitor(windowMonitor) }
         for key in keys.values { UnregisterEventHotKey(key) }
         keys.removeAll()
         for key in commandKeys.values { UnregisterEventHotKey(key) }
         commandKeys.removeAll()
         panel?.launcher.widgets.checkStartupAccess(active: false)
         panel?.launcher.attendance.setActive(false)
+        panel?.launcher.resources.stop()
         panel?.launcher.wallpapers.terminate()
         panel?.launcher.clipboard.clearSensitive()
         panel?.launcher.music.disconnectAccount(clearSavedSession: false)
@@ -261,6 +275,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
     }
 
     @objc private func appActivated(_ notification: Notification) {
+        panel.launcher.windows.dismissSnapshot()
         panel.launcher.keyDisplay.clear()
         panel.launcher.clipboard.poll()
         panel.launcher.wallpapers.environmentChanged()
@@ -282,6 +297,8 @@ final class Lumen: NSObject, NSApplicationDelegate {
     @objc private func showSettings() { openSettings() }
 
     @objc private func browseUninstall() { panel.showUninstall(nil) }
+
+    @objc private func showResources() { panel.launcher.openCommand(.resources) }
 
     private func openSettings(_ page: SettingsPage? = nil) {
         if settings == nil {
@@ -395,10 +412,12 @@ final class Lumen: NSObject, NSApplicationDelegate {
     }
 
     @objc private func wallpaperEnvironmentChanged(_ notification: Notification) {
+        if notification.name == NSWorkspace.activeSpaceDidChangeNotification { panel?.launcher.windows.dismissSnapshot() }
         panel?.launcher.wallpapers.environmentChanged(mounted: notification.name == NSWorkspace.didMountNotification)
     }
 
     @objc private func displaysChanged() {
+        panel?.launcher.windows.dismissSnapshot()
         panel?.launcher.wallpapers.refreshDisplays()
     }
 
@@ -409,18 +428,18 @@ final class Lumen: NSObject, NSApplicationDelegate {
     @objc private func sessionChanged(_ notification: Notification) {
         let active = session.update(notification.name)
         guard !terminating else { return }
+        if !active { panel.launcher.windows.dismissSnapshot() }
         if notification.name == SessionActivity.locked || notification.name == SessionActivity.unlocked {
             panel.launcher.wallpapers.output.session(locked: notification.name == SessionActivity.locked)
         }
-        let brief = notification.name == SessionActivity.locked || notification.name == NSWorkspace.screensDidSleepNotification
-        if !active && !brief && (notification.name == NSWorkspace.willSleepNotification ||
-                                notification.name == NSWorkspace.sessionDidResignActiveNotification) {
+        if notification.name == NSWorkspace.sessionDidResignActiveNotification {
             panel.launcher.wallpapers.setActive(false)
         } else if active != panel.launcher.clipboard.sessionActive {
-            panel.launcher.wallpapers.setActive(active, brief: brief)
+            panel.launcher.wallpapers.setActive(active, keepPlayers: !active)
         }
         guard active != panel.launcher.clipboard.sessionActive else { return }
         panel.launcher.clipboard.sessionActive = active
+        panel.launcher.resources.setActive(active)
         panel.launcher.attendance.setActive(active)
         panel.launcher.widgets.checkStartupAccess(active: active)
         if active {
@@ -590,6 +609,7 @@ final class Lumen: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: menuTitle("画框翻译…", panel.launcher.binding(for: .imageTranslation)), action: #selector(translateImage), keyEquivalent: "").target = self
         menu.addItem(withTitle: menuTitle("锁定屏幕", panel.launcher.binding(for: .lockScreen)), action: #selector(lockScreen), keyEquivalent: "").target = self
         menu.addItem(withTitle: menuTitle("卸载应用…", panel.launcher.commandShortcut(for: .uninstall)), action: #selector(browseUninstall), keyEquivalent: "").target = self
+        menu.addItem(withTitle: menuTitle("资源监控…", panel.launcher.commandShortcut(for: .resources)), action: #selector(showResources), keyEquivalent: "").target = self
         menu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",").target = self
         let presets = NSMenu()
         menu.addItem(withTitle: "搜索快捷键预设", action: nil, keyEquivalent: "").submenu = presets

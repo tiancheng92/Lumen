@@ -160,6 +160,7 @@ final class Store {
             "attendance_calendar": "",
             "scope": "0",
             "pop_to_root_seconds": "90",
+            "resource_sort": "cpu.desc",
             "onepassword_accounts": "",
             "app_switcher_enabled": "1",
             "app_switcher_style": SwitcherStyle.ring.rawValue,

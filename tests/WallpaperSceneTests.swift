@@ -70,6 +70,9 @@ func wallpaperSceneTests() async throws {
         echo '{"display":8,"event":"first-frame-presented"}'
         read -r cmd && test "$cmd" = '{"cmd":"activate","display":8}' || exit 51
         echo '{"display":8,"event":"activated"}'
+        read -r cmd && test "$(printf %s "$cmd" | /usr/bin/plutil -extract cmd raw -o - -)" = frameTiming || exit 96
+        token="$(printf %s "$cmd" | /usr/bin/plutil -extract token raw -o - -)" || exit 97
+        printf '{"display":8,"event":"frame-timing","token":"%s","fps":59.9,"gpuMS":1.25}\n' "$token"
         read -r cmd && test "$cmd" = '{"cmd":"attachDisplay","display":9,"metalfx":true,"msaa":4,"preload":true,"scale":0.75,"screen":2}' || exit 52
         echo '{"display":9,"event":"first-frame-presented"}'
         read -r cmd && test "$cmd" = '{"cmd":"fps","display":9,"value":60}' || exit 64
@@ -124,6 +127,9 @@ func wallpaperSceneTests() async throws {
     let leader = try await WallpaperScene.launch(shared, timeout: .seconds(3), display: 8, sharing: ["same"]) {
         stoppedChannels.append(8)
     }
+    let unrelated = await WallpaperScene.frameTimings(for: [getpid()])
+    let timings = await WallpaperScene.frameTimings(for: [shared.processIdentifier])
+    precondition(unrelated.isEmpty && timings.count == 1 && timings[0].hasSuffix("59.9 FPS  ·  GPU 1.25 ms/帧"))
     // When the main monitor changes, a surviving desktop can move without resizing.
     let store = try Store(directory: dir)
     let wallpapers = Wallpapers(store: store, widgets: try Widgets(store: store))

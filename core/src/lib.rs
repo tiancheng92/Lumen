@@ -1,6 +1,7 @@
 mod arithmetic;
 mod files;
 mod json;
+mod resources;
 mod scroll;
 mod uninstall;
 mod units;

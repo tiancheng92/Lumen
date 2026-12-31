@@ -93,7 +93,7 @@ enum CommandCatalog {
         .screenAnnotate, .keyDisplay, .translate, .google, .ipLookup, .tlsInspect, .whoisLookup,
         .redactClipboard, .subjectCutout, .switchApps, .cloudMusic, .bilibili, .brew, .processes,
         .uninstall, .passwords, .restartLumen, .quitLumen
-    ] + DeveloperTool.allCases.map(\.hit) + [.yunshu, .wallpaper]
+    ] + DeveloperTool.allCases.map(\.hit) + [.yunshu, .wallpaper, .resources]
 
     private static let hotKeyIDByPath: [String: UInt32] = Dictionary(
         uniqueKeysWithValues: customHotkeyCommands.enumerated().map { ($0.element.path, 50 + UInt32($0.offset)) }
@@ -131,6 +131,7 @@ enum CommandCatalog {
             (.uninstall, .productivity, nil, nil, ["uninstall", "卸载"]),
             (.switchApps, .productivity, nil, nil, ["switch", "切换应用"]),
             // 截图与系统
+            (.resources, .captureSystem, nil, nil, Search.resourceAliases),
             (.screenshot, .captureSystem, nil, nil, ["capture", "screenshot", "截图"]),
             (.recording, .captureSystem, nil, nil, ["record", "录屏"]),
             (.screenAnnotate, .captureSystem, nil, nil, ["draw", "laser", "annotate", "画笔", "激光笔"]),

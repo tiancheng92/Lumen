@@ -43,6 +43,7 @@ final class WallpaperScene: WallpaperPlayback, WallpaperAudioClient {
         let event: String
         let display: UInt32?
         let needed, ok, timeline, mirrored: Bool?
+        let fps, gpuMS: Double?
         let name, value, token: String?
         let values: [String: String]?
     }
@@ -545,7 +546,7 @@ final class WallpaperScene: WallpaperPlayback, WallpaperAudioClient {
             guard !paused, onFailure != nil, let key = message.name, let value = message.value,
                   shortcuts[key] == .string(value), let url = Self.shortcutURL(value) else { return }
             NSWorkspace.shared.open(url)
-        case "snapshot-done", "script-storage":
+        case "snapshot-done", "script-storage", "frame-timing":
             if let token = message.token { replies.removeValue(forKey: token)?.resume(returning: message) }
         default:
             break
@@ -706,6 +707,26 @@ final class WallpaperScene: WallpaperPlayback, WallpaperAudioClient {
             throw LumenError("场景快照生成失败")
         }
         try files.moveItem(at: frame, to: url)
+    }
+
+    static func frameTimings(for pids: Set<pid_t>) async -> [String] {
+        var readings: [String] = []
+        for renderer in renderers.allObjects where renderer.process.isRunning && pids.contains(renderer.process.processIdentifier) {
+            for case let scene as WallpaperScene in renderer.scenes.objectEnumerator()?.allObjects ?? [] {
+                guard !Task.isCancelled, !scene.paused, renderer.outgoing.isEmpty, scene.replies.isEmpty,
+                      let display = scene.display,
+                      let sample = try? await scene.request("frameTiming"),
+                      let fps = sample.fps, fps >= 0, fps.isFinite,
+                      let ms = sample.gpuMS, ms > 0, ms.isFinite else { continue }
+                let screen = NSScreen.screens.first {
+                    ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display
+                }
+                let name = screen?.localizedName ?? "显示器 \(display)"
+                let rate = fps > 0 ? String(format: "%.1f", fps) : "—"
+                readings.append(name + "  " + rate + String(format: " FPS  ·  GPU %.2f ms/帧", ms))
+            }
+        }
+        return readings.sorted()
     }
 
     private func request(_ command: String, _ fields: [String: Any] = [:]) async throws -> Message {

@@ -155,10 +155,14 @@ struct Shortcut: Equatable, Sendable {
         }
     }
 
-    init?(event: NSEvent) {
+    static func carbonFlags(_ modifiers: NSEvent.ModifierFlags) -> Int {
         var flags = 0
-        for (flag, mask, _) in Self.modifierKeys where event.modifierFlags.contains(flag) { flags |= mask }
-        self.init(key: Int(event.keyCode), flags: flags)
+        for (flag, mask, _) in modifierKeys where modifiers.contains(flag) { flags |= mask }
+        return flags
+    }
+
+    init?(event: NSEvent) {
+        self.init(key: Int(event.keyCode), flags: Self.carbonFlags(event.modifierFlags))
     }
 
     init?(key: Int, flags: Int) {

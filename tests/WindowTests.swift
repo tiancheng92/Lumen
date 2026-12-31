@@ -24,6 +24,8 @@ import AppKit
     let commands = WindowCommand.allCases
     let launcher = try store.get("hotkey")
     precondition(Shortcut(rawValue: launcher) == .standard && manager.shortcuts[.maximize] == nil)
+    precondition(Shortcut.carbonFlags([.option, .control, .numericPad, .function]) == Int(Shortcut.standard.modifiers))
+    precondition(Shortcut.carbonFlags([.command, .shift]) == Int(Shortcut(rawValue: "commandShift")!.modifiers))
     precondition(commands.count == 9 && Set(manager.shortcuts.values.map(\.rawValue)).count == 8)
     precondition(!manager.shortcuts.values.contains(.standard))
     precondition(commands.allSatisfy { $0.hit.windowCommand == $0 && NSImage(systemSymbolName: $0.symbol, accessibilityDescription: nil) != nil })
@@ -76,6 +78,33 @@ import AppKit
     precondition(!WindowManager.canSlide(from: full, to: quarter.insetBy(dx: 16, dy: 16), display: display))
     let dock = CGSize(width: full.maxX, height: full.maxY + 60)
     precondition(!WindowManager.canSlide(from: full, to: quarter, display: dock))
+    let edge = CGPoint(x: full.maxX, y: full.maxY)
+    let neighbor = CGPoint(x: full.maxX + 1440, y: full.maxY)
+    precondition(WindowManager.slideSize(from: full, to: rightHalf, edge: neighbor) == .zero)
+    precondition(WindowManager.slideSize(from: full, to: quarter, edge: neighbor) == CGSize(width: 0, height: full.height))
+    precondition(WindowManager.slideSize(from: full, to: rightHalf.insetBy(dx: 8, dy: 8), edge: edge) == .zero)
+    precondition(WindowManager.slideSize(from: left, to: rightHalf, edge: edge) == .zero)
+    let interrupted = full.offsetBy(dx: 87, dy: 34)
+    precondition(WindowManager.slideSize(from: interrupted, to: full, edge: edge) == full.size)
+    precondition(WindowManager.slideSize(from: interrupted, to: quarter, edge: edge) == full.size)
+    // Chrome can present either write one refresh late. Both combinations must still cover the pinned edges.
+    for tile in [rightHalf, quarter, WindowCommand.bottom.frame(in: full, gap: 0)] {
+        for (from, to) in [(full, tile), (tile, full)] {
+            let size = WindowManager.slideSize(from: from, to: to, edge: edge)
+            for ticks in [17, 34] {
+                var last = WindowAccess.slidingFrame(from, minimum: size)
+                precondition(last.intersection(full) == from)
+                for i in 1...ticks {
+                    let visible = WindowManager.interpolate(from: from, to: to, progress: Double(i) / Double(ticks))
+                    let current = WindowAccess.slidingFrame(visible, minimum: size)
+                    precondition(CGRect(origin: last.origin, size: current.size).intersection(full) == last.intersection(full))
+                    precondition(CGRect(origin: current.origin, size: last.size).intersection(full) == visible)
+                    last = current
+                }
+                precondition(last.intersection(full) == to)
+            }
+        }
+    }
     let minimum = CGSize(width: 1040, height: 645)
     precondition(WindowAccess.position(quarter, fitting: minimum, in: full) == CGPoint(x: 760, y: 524))
     precondition(WindowAccess.position(quarter, fitting: quarter.size, in: full) == quarter.origin)
@@ -109,6 +138,51 @@ import AppKit
     let halfway = WindowManager.interpolate(from: normal, to: destination, progress: 0.5)
     precondition(WindowManager.interpolate(from: halfway, to: screen, progress: 0) == halfway)
     precondition(WindowManager.interpolate(from: halfway, to: screen, progress: 1.1) == screen)
+    // The window moved right and up between the bounds query and the capture.
+    let canvas = CGContext(data: nil, width: 240, height: 192, bitsPerComponent: 8, bytesPerRow: 0,
+                           space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    canvas.setFillColor(gray: 0, alpha: 0.2)
+    canvas.fill(CGRect(x: 0, y: 0, width: 240, height: 192))
+    precondition(WindowSnapshot.croppedWindow(canvas.makeImage()!, margin: 32) == nil)
+    canvas.setFillColor(gray: 1, alpha: 1)
+    canvas.fill(CGRect(x: 48, y: 40, width: 176, height: 128))
+    let face = WindowSnapshot.croppedWindow(canvas.makeImage()!, margin: 32)
+    precondition(face?.width == 176 && face?.height == 128)
+    canvas.fill(CGRect(x: 0, y: 40, width: 48, height: 128))
+    precondition(WindowSnapshot.croppedWindow(canvas.makeImage()!, margin: 32) == nil)
+
+    let moveRight = WindowSpring(from: left, to: rightHalf)
+    precondition(moveRight.frame(at: 0) == left && moveRight.frame(at: duration) == rightHalf)
+    precondition(moveRight.frame(at: 0.1).minX > rightHalf.minX * 0.6)
+    precondition(moveRight.velocity(at: duration) == .zero)
+    let turn = WindowSpring(from: moveRight.frame(at: 0.05), to: left, velocity: moveRight.velocity(at: 0.05))
+    precondition(turn.velocity(at: 0) == .zero)
+    // Retarget a downward slide to the bottom half without disturbing its right edge.
+    for hz in [60, 120] {
+        let ticks = Int(ceil(moveRight.duration * Double(hz)))
+        for scale: CGFloat in [1, 2] {
+            let frames = moveRight.keyframes(in: full, scale: scale, ticks: ticks)
+            precondition(frames.last == rightHalf.offsetBy(dx: 0, dy: -full.minY))
+            precondition(frames.allSatisfy { $0.size == left.size && $0.minY == 0 && ($0.minX * scale).rounded() == $0.minX * scale })
+            let resize = WindowSpring(from: screen, to: destination).keyframes(in: screen, scale: scale, ticks: ticks)
+            precondition(resize.allSatisfy { $0.maxX == screen.width && $0.maxY == screen.height })
+        }
+        let down = WindowSpring(from: WindowCommand.topRight.frame(in: full, gap: 0), to: quarter)
+        let bottom = WindowCommand.bottom.frame(in: full, gap: 0)
+        for time in [1 / Double(hz), 0.05, 0.12] {
+            let current = down.frame(at: time)
+            let path = WindowSpring(from: current, to: bottom, velocity: down.velocity(at: time))
+            precondition(current.size == quarter.size && path.velocity(at: 0)[1] > 0)
+            var last = current
+            for tick in 1...Int(ceil(path.duration * Double(hz))) {
+                let frame = path.frame(at: Double(tick) / Double(hz))
+                precondition(abs(frame.maxX - full.maxX) < 1e-8 && frame.minX <= last.minX)
+                precondition(frame.minY >= last.minY && frame.maxY >= last.maxY && frame.maxY <= full.maxY + 1e-8)
+                last = frame
+            }
+            precondition(last == bottom)
+        }
+    }
     try manager.setGaps(window: 8, screen: 16)
     let bounds = screen.insetBy(dx: 16, dy: 16)
     func place(_ command: WindowCommand, _ frame: CGRect) throws -> CGRect {

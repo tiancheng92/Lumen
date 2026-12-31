@@ -33,7 +33,10 @@ struct CaptureSource {
 
     private static func shareableContent() async throws -> SCShareableContent {
         try Task.checkCancellation()
-        guard CGPreflightScreenCaptureAccess() else {
+        // A permission check can take longer than a display refresh.
+        let allowed = await Task.detached(priority: .userInitiated) { CGPreflightScreenCaptureAccess() }.value
+        try Task.checkCancellation()
+        guard allowed else {
             throw LumenError("请在「系统设置 → 隐私与安全性」中允许 Lumen 录制屏幕。")
         }
         let content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
@@ -157,12 +160,17 @@ struct CaptureSource {
                       width: rect.width, height: rect.height)
     }
 
-    private static func isUnchanged(_ window: SCWindow) -> Bool {
-        let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, window.windowID) as? [[String: Any]]
+    nonisolated static func currentFrame(of id: CGWindowID, pid: pid_t) -> CGRect? {
+        let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, id) as? [[String: Any]]
         guard let info = list?.first, info[kCGWindowIsOnscreen as String] as? Bool == true,
-              info[kCGWindowOwnerPID as String] as? pid_t == window.owningApplication?.processID,
-              let bounds = info[kCGWindowBounds as String] as? NSDictionary,
-              let frame = CGRect(dictionaryRepresentation: bounds) else { return false }
+              info[kCGWindowOwnerPID as String] as? pid_t == pid,
+              let bounds = info[kCGWindowBounds as String] as? NSDictionary else { return nil }
+        return CGRect(dictionaryRepresentation: bounds)
+    }
+
+    private static func isUnchanged(_ window: SCWindow) -> Bool {
+        guard let pid = window.owningApplication?.processID,
+              let frame = currentFrame(of: window.windowID, pid: pid) else { return false }
         // WindowServer may add or remove a one-point border as focus changes.
         return window.frame.insetBy(dx: -1, dy: -1).contains(frame) && frame.insetBy(dx: -1, dy: -1).contains(window.frame)
     }
